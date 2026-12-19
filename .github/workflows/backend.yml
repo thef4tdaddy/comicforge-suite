@@ -1,0 +1,29 @@
+name: Backend CI
+
+on:
+  pull_request:
+    branches:
+      - develop
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install backend
+        run: python -m pip install --editable "backend[dev]"
+      - name: Verify package imports
+        run: python -c "import comicforge; import comicforge.core"
+      - name: Check Ruff lint
+        working-directory: backend
+        run: python -m ruff check .
+      - name: Check Ruff formatting
+        working-directory: backend
+        run: python -m ruff format --check .
