@@ -1,0 +1,84 @@
+"""Built-in flow adapters delegate archive and metadata work to module services."""
+
+from __future__ import annotations
+
+from typing import Annotated
+
+from pydantic import Field
+
+from comicforge.core.flows import Plugin, Registry, StrictModel
+from comicforge.core.jobs import JobContext
+from comicforge.modules.optimize.cbr import convert_cbr, plan_conversion
+from comicforge.modules.tag import plan
+
+
+class InspectSettings(StrictModel):
+    pass
+
+
+class TagSettings(StrictModel):
+    relative_path: Annotated[str, Field(min_length=1, max_length=4096)]
+    title: Annotated[str, Field(min_length=1, max_length=256)]
+    year: Annotated[int, Field(gt=0, le=9999)]
+    comicvine_id: Annotated[int, Field(gt=0)]
+    issue_number: Annotated[str, Field(min_length=1, max_length=64)]
+
+
+class ConvertSettings(StrictModel):
+    # No source removal through v1 flows: it is a separate explicit action.
+    pass
+
+
+def inspect(context: JobContext, settings: InspectSettings) -> dict:
+    snapshot = context.inspect()
+    return {"sha256": snapshot.source.digest, "members": len(snapshot.members)}
+
+
+def tag(context: JobContext, settings: TagSettings) -> dict:
+    values = settings.model_dump()
+    number = values.pop("issue_number")
+    if values.pop("relative_path") != context.job.relative_path:
+        raise ValueError("Explicit mapping belongs to another archive")
+    mapping = {
+        **values,
+        "issues": [{"issue_number": number, "files": [{"filepath": str(context.path)}]}],
+    }
+    [proposal] = plan([mapping], context.root)
+    if proposal.status == "review":
+        raise ValueError("Metadata mapping requires review")
+    if proposal.status == "unchanged":
+        return {"action": "unchanged"}
+    if context.job.mode == "preview":
+        return {"action": "proposed", "fields": [field for field, _, _ in proposal.changes]}
+    if proposal.metadata_plan is None:
+        raise ValueError("Expected reviewed metadata proposal")
+    result = context.apply_metadata(proposal.metadata_plan)
+    if not result.directory_synced:
+        raise ValueError("Publication durability requires review")
+    return {"action": "written", "sha256": result.after_sha256}
+
+
+def convert(context: JobContext, settings: ConvertSettings) -> dict:
+    proposed = plan_conversion(context.path, context.root)
+    if context.job.mode == "preview":
+        return {"action": "proposed", "members": len(proposed.members)}
+    result = convert_cbr(
+        proposed,
+        context.root,
+        context.state_directory,
+        write=True,
+        before_publish=context.before_publish,
+    )
+    if not result.directory_synced:
+        raise ValueError("Publication durability requires review")
+    return {"action": "converted", "sha256": result.target_sha256}
+
+
+def builtins() -> Registry:
+    return Registry(
+        {
+            "archive.inspect": Plugin(InspectSettings, inspect),
+            "metadata.tag": Plugin(TagSettings, tag, mutates=True),
+            "archive.convert_cbr": Plugin(ConvertSettings, convert, mutates=True),
+        }
+    )
