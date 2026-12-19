@@ -39,23 +39,43 @@ authoritative libraries table and rejects overlaps/symlinks or remapping of
 existing roots. Library removal/remapping requires a future explicit migration
 procedure to avoid orphaning jobs.
 
-The UI supports configuring library roots, scheduling/reconciliation defaults,
-worker concurrency, opt-in CBR preference, Kapowarr/Kavita endpoints, and
-protected credentials for available and planned adapters. Connection tests
-are explicit and operate only on saved settings; tests use mocked adapters.
-No connections or archive operations occur when saving settings.
+Each library keeps its local ComicForge root and optional absolute Kapowarr and
+Kavita roots. Translation is relative to the configured library root and rejects
+paths outside it. Roots for different libraries in the same path namespace may
+not overlap. Kapowarr volume filters are optional. Reconciliation may be disabled
+with a null interval. Polling, settling, concurrency and module enablement are
+saved defaults; they do not start background processing.
 
-Module orchestration (#14, #15, #11 and #12) must consume the shared service
-and pin applicable settings in a reviewed queued job; no background workers,
-automatic archive writes or retention are enabled by this PR. Until those
-modules are wired, saved preferences are not active processing. Quality
-compression, retention and future module settings must be added with those
-modules, not invented as fake functional controls here.
+The settings contract persists preview/write preference, CBR conversion and
+source removal as separate options, Discord enablement, module flags, and
+retention mode/age (retention defaults to off). Source removal requires CBR
+conversion to be enabled. These preferences are not an execution mechanism:
+no automatic processing, live library writes, notifications, or retention runs
+are started by saving settings. Every write job still requires explicit
+authorization. Retention remains unimplemented and off by default.
+
+`SettingsStore.cycle_snapshot()` reads a settings revision and its server-side
+credentials together for a processing cycle. `SettingsStore.enqueue()` pins
+the nonsecret settings, revision, library root and confirmed identities to a
+queued job; it never places credentials in job data. If a pinned write job is
+claimed or reaches publication after the settings revision changes, it moves to
+review instead of using changed endpoints, credentials or identities.
+
+The UI distinguishes saved settings from staged edits. Connection tests are
+explicit and operate only on saved settings. Credential replacement/removal is
+staged and secrets are never returned; exports omit credentials. Imported
+configuration is staged in preview mode with source removal and retention
+disabled, regardless of the imported values. ComicVine and Discord credentials
+can be stored, but service connection tests are unavailable until their
+adapters are implemented.
 
 GET /api/settings returns settings, revision and credential presence only.
 PUT /api/settings accepts revision, settings, and optional credential
 replacements/removals (null removes). GET /api/settings/export returns the
 versioned portable settings without credentials; import is staged in the UI
 and uses the same validated update. API test endpoints require authorization.
-Legacy configuration/state migration is coordinated by #8; never import old
-destructive preferences automatically.
+The minimal Compose deployment uses only deployment/bootstrap options such as
+the persistent state and library mount locations. Runtime feature settings
+belong in the Settings page rather than mandatory per-feature environment
+variables. Legacy configuration/state migration is coordinated by #8; never
+import old destructive preferences automatically.
