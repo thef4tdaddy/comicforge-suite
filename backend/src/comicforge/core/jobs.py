@@ -1,0 +1,616 @@
+"""Filesystem-first inventory and durable single-host jobs (issue #7).
+
+Core owns scheduling and persistence; module handlers own domain operations and
+must use the shared archive transaction for writes.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import sqlite3
+import struct
+import time
+import unicodedata
+import uuid
+import zipfile
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from comicforge.core import archive, scheduling
+
+SCHEMA_VERSION = 1
+MAX_JSON = 64 * 1024
+ARCHIVES = {".cbz", ".cbr"}
+JobMode = Literal["preview", "write"]
+JobStatus = Literal["queued", "running", "completed", "failed", "review", "cancelled"]
+OutcomeStatus = Literal["completed", "review"]
+
+SCHEMA = (
+    """CREATE TABLE libraries (
+        id TEXT PRIMARY KEY, root TEXT NOT NULL UNIQUE, scan_revision INTEGER NOT NULL DEFAULT 0
+    )""",
+    """CREATE TABLE inventory (
+        library_id TEXT NOT NULL REFERENCES libraries(id), relative_path TEXT NOT NULL,
+        fingerprint TEXT, first_seen REAL, status TEXT NOT NULL, digest TEXT, reason TEXT,
+        PRIMARY KEY(library_id, relative_path)
+    )""",
+    """CREATE TABLE jobs (
+        id TEXT PRIMARY KEY, library_id TEXT NOT NULL REFERENCES libraries(id),
+        relative_path TEXT NOT NULL, resource TEXT NOT NULL, kind TEXT NOT NULL,
+        mode TEXT NOT NULL CHECK(mode IN ('preview','write')), payload TEXT NOT NULL,
+        expected TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN
+        ('queued','running','completed','failed','review','cancelled')),
+        created REAL NOT NULL, available REAL NOT NULL, updated REAL NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL,
+        owner TEXT, cancel_requested INTEGER NOT NULL DEFAULT 0,
+        result TEXT, error TEXT
+    )""",
+    """CREATE UNIQUE INDEX one_running_per_archive ON jobs(resource)
+        WHERE status = 'running'""",
+    "CREATE INDEX eligible_jobs ON jobs(status, available, created)",
+)
+
+
+def _json(value: Any) -> str:
+    result = json.dumps(value, allow_nan=False, separators=(",", ":"))
+    if len(result.encode()) > MAX_JSON:
+        raise ValueError("Job data exceeds size limit")
+    return result
+
+
+def _fp(value: str) -> scheduling.Fingerprint:
+    return scheduling.Fingerprint(**json.loads(value))
+
+
+def _relative(root: Path, value: str | Path) -> tuple[Path, str]:
+    relative = Path(value)
+    if relative.is_absolute() or not relative.parts or ".." in relative.parts:
+        raise ValueError("Archive path must be relative to its library")
+    path = root / relative
+    for parent in (path, *path.parents):
+        if parent == root:
+            break
+        if parent.is_symlink():
+            raise ValueError("Symlink in archive path")
+    if not path.resolve().is_relative_to(root) or path.suffix.lower() not in ARCHIVES:
+        raise ValueError("Unsupported or unsafe archive path")
+    return path, relative.as_posix()
+
+
+@dataclass(frozen=True)
+class InventoryItem:
+    library_id: str
+    relative_path: str
+    status: str
+    fingerprint: scheduling.Fingerprint | None
+    digest: str | None
+    reason: str | None
+
+
+@dataclass(frozen=True)
+class Job:
+    id: str
+    library_id: str
+    relative_path: str
+    kind: str
+    mode: JobMode
+    payload: dict[str, Any]
+    expected: scheduling.Fingerprint
+    status: JobStatus
+    attempts: int
+    max_attempts: int
+    cancel_requested: bool
+    result: dict[str, Any] | None
+    error: str | None
+
+
+@dataclass(frozen=True)
+class JobOutcome:
+    status: OutcomeStatus
+    result: dict[str, Any]
+
+
+class RetryJob(Exception):
+    """Handler asserts a transient failure before any publication."""
+
+
+class ReviewJob(Exception):
+    """Handler needs operator review rather than another automatic attempt."""
+
+
+class CancelledJob(Exception):
+    """Raised at a cooperative safe point before publication."""
+
+
+class JobStore:
+    def __init__(self, state_directory: Path, *, clock: Callable[[], float] = time.time):
+        self.directory = state_directory.resolve()
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.path = self.directory / "core.sqlite3"
+        self.archive_state = self.directory / "archive-state"
+        self.clock = clock
+        if self.path.is_symlink():
+            raise ValueError("Unsafe database path")
+        with self._connect() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("BEGIN IMMEDIATE")
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version == 0:
+                for statement in SCHEMA:
+                    db.execute(statement)
+                db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            elif version != SCHEMA_VERSION:
+                raise ValueError("Unsupported Core database schema")
+        os.chmod(self.path, 0o600)
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        db = sqlite3.connect(self.path, timeout=10)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA synchronous=FULL")
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def register_library(self, library_id: str, root: Path) -> None:
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", library_id):
+            raise ValueError("Invalid library identifier")
+        if not root.is_absolute() or root.is_symlink():
+            raise ValueError("Library root must be an absolute regular directory")
+        root = root.resolve(strict=True)
+        if not root.is_dir() or root == Path(root.anchor):
+            raise ValueError("Library root must be a dedicated directory")
+        if self.directory.is_relative_to(root) or root.is_relative_to(self.directory):
+            raise ValueError("Core state and library roots must be separate")
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute("SELECT id, root FROM libraries").fetchall()
+            for row in rows:
+                other = Path(row["root"])
+                if row["id"] == library_id and root == other:
+                    return
+                if (
+                    row["id"] == library_id
+                    or root.is_relative_to(other)
+                    or other.is_relative_to(root)
+                ):
+                    raise ValueError("Library identifier or root overlaps existing library")
+            db.execute("INSERT INTO libraries(id,root) VALUES (?,?)", (library_id, str(root)))
+
+    def library_root(self, library_id: str) -> Path:
+        with self._connect() as db:
+            row = db.execute("SELECT root FROM libraries WHERE id=?", (library_id,)).fetchone()
+        if row is None:
+            raise KeyError("Unknown library")
+        root = Path(row["root"])
+        if not root.is_dir() or root.is_symlink() or root.resolve(strict=True) != root:
+            raise ValueError("Library root unavailable or changed")
+        return root
+
+    def scan_library(
+        self, library_id: str, *, settle: float = 300, inspect: bool = False
+    ) -> list[InventoryItem]:
+        """Read-only files, persistent observations; no implicit jobs or mutations."""
+        if not math.isfinite(settle) or settle < 0:
+            raise ValueError("Invalid settling interval")
+        root = self.library_root(library_id)
+        with self._connect() as db:
+            revision = db.execute(
+                "SELECT scan_revision FROM libraries WHERE id=?", (library_id,)
+            ).fetchone()[0]
+            prior = {
+                row["relative_path"]: row
+                for row in db.execute("SELECT * FROM inventory WHERE library_id=?", (library_id,))
+            }
+        now = self.clock()
+        records: list[tuple] = []
+        seen: set[str] = set()
+
+        def failed_walk(exc: OSError) -> None:
+            raise exc
+
+        for directory, dirs, files in os.walk(root, followlinks=False, onerror=failed_walk):
+            dirs[:] = sorted(d for d in dirs if not (Path(directory) / d).is_symlink())
+            for name in sorted(files):
+                # Interrupted same-filesystem staging artifacts are never new library books.
+                if name.startswith(".comicforge-") or Path(name).suffix.lower() not in ARCHIVES:
+                    continue
+                path = Path(directory) / name
+                relative = path.relative_to(root).as_posix()
+                seen.add(relative)
+                current = None
+                first_seen = None
+                digest = None
+                reason = None
+                status = "review"
+                try:
+                    path, _ = _relative(root, relative)
+                    current = scheduling.fingerprint(path)
+                    previous = prior.get(relative)
+                    old = None
+                    if (
+                        previous is not None
+                        and previous["fingerprint"]
+                        and previous["first_seen"] is not None
+                        and previous["status"] != "missing"
+                    ):
+                        old = scheduling.Observation(
+                            _fp(previous["fingerprint"]), previous["first_seen"]
+                        )
+                    decision = scheduling.observe(current, old, "inventory", now=now, settle=settle)
+                    first_seen = decision.observation.first_seen
+                    status = decision.status
+                    if decision.status == "ready" and inspect and path.suffix.lower() == ".cbz":
+                        snapshot = archive.inspect_archive(path, root)
+                        if scheduling.fingerprint(path) != current:
+                            raise ValueError("Source changed during scan")
+                        digest = snapshot.source.digest
+                        status = "verified"
+                    elif (
+                        decision.status == "ready"
+                        and previous is not None
+                        and previous["fingerprint"] == _json(asdict(current))
+                        and previous["status"] in ("verified", "review")
+                    ):
+                        status, digest, reason = (
+                            previous["status"],
+                            previous["digest"],
+                            previous["reason"],
+                        )
+                except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, struct.error) as exc:
+                    status, reason = "review", type(exc).__name__
+                records.append(
+                    (
+                        library_id,
+                        relative,
+                        _json(asdict(current)) if current else None,
+                        first_seen,
+                        status,
+                        digest,
+                        reason,
+                    )
+                )
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            changed = db.execute(
+                "UPDATE libraries SET scan_revision=scan_revision+1 WHERE id=? AND scan_revision=?",
+                (library_id, revision),
+            ).rowcount
+            if changed != 1:
+                raise RuntimeError("Inventory changed during scan; retry")
+            db.executemany(
+                """INSERT INTO inventory VALUES (?,?,?,?,?,?,?)
+                ON CONFLICT(library_id,relative_path) DO UPDATE SET
+                fingerprint=excluded.fingerprint, first_seen=excluded.first_seen,
+                status=excluded.status,digest=excluded.digest,reason=excluded.reason""",
+                records,
+            )
+            db.executemany(
+                """UPDATE inventory SET status='missing', digest=NULL, reason=NULL
+                WHERE library_id=? AND relative_path=?""",
+                [(library_id, relative) for relative in prior.keys() - seen],
+            )
+        return self.inventory(library_id)
+
+    def inventory(self, library_id: str) -> list[InventoryItem]:
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT * FROM inventory WHERE library_id=? ORDER BY relative_path", (library_id,)
+            ).fetchall()
+        return [
+            InventoryItem(
+                row["library_id"],
+                row["relative_path"],
+                row["status"],
+                _fp(row["fingerprint"]) if row["fingerprint"] else None,
+                row["digest"],
+                row["reason"],
+            )
+            for row in rows
+        ]
+
+    def enqueue(
+        self,
+        library_id: str,
+        relative_path: str,
+        kind: str,
+        payload: Mapping[str, Any],
+        *,
+        mode: JobMode = "preview",
+        authorized: bool = False,
+        max_attempts: int = 3,
+    ) -> Job:
+        if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", kind):
+            raise ValueError("Invalid job kind")
+        if (
+            mode not in ("preview", "write")
+            or type(max_attempts) is not int
+            or not 1 <= max_attempts <= 10
+        ):
+            raise ValueError("Invalid job mode or retry limit")
+        if mode == "write" and authorized is not True:
+            raise PermissionError("Write jobs require explicit authorization")
+        root = self.library_root(library_id)
+        path, relative = _relative(root, relative_path)
+        expected = scheduling.fingerprint(path)
+        resource = unicodedata.normalize("NFC", str(path)).casefold()
+        job_id = uuid.uuid4().hex
+        now = self.clock()
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if mode == "write":
+                current = db.execute(
+                    """SELECT status,fingerprint FROM inventory
+                    WHERE library_id=? AND relative_path=?""",
+                    (library_id, relative),
+                ).fetchone()
+                if (
+                    current is None
+                    or current["status"] not in ("ready", "verified")
+                    or _fp(current["fingerprint"]) != expected
+                ):
+                    raise ValueError("Write source is not settled; scan again")
+            db.execute(
+                """INSERT INTO jobs(id,library_id,relative_path,resource,kind,mode,payload,
+                expected,status,created,available,updated,max_attempts)
+                VALUES (?,?,?,?,?,?,?,?,'queued',?,?,?,?)""",
+                (
+                    job_id,
+                    library_id,
+                    relative,
+                    resource,
+                    kind,
+                    mode,
+                    _json(dict(payload)),
+                    _json(asdict(expected)),
+                    now,
+                    now,
+                    now,
+                    max_attempts,
+                ),
+            )
+        return self.get(job_id)
+
+    @staticmethod
+    def _job(row: sqlite3.Row) -> Job:
+        return Job(
+            row["id"],
+            row["library_id"],
+            row["relative_path"],
+            row["kind"],
+            row["mode"],
+            json.loads(row["payload"]),
+            _fp(row["expected"]),
+            row["status"],
+            row["attempts"],
+            row["max_attempts"],
+            bool(row["cancel_requested"]),
+            json.loads(row["result"]) if row["result"] else None,
+            row["error"],
+        )
+
+    def get(self, job_id: str) -> Job:
+        with self._connect() as db:
+            row = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if row is None:
+            raise KeyError("Unknown job")
+        return self._job(row)
+
+    def list_jobs(self, *, limit: int = 100) -> list[Job]:
+        if not 1 <= limit <= 1000:
+            raise ValueError("Invalid job list limit")
+        with self._connect() as db:
+            return [
+                self._job(row)
+                for row in db.execute(
+                    "SELECT * FROM jobs ORDER BY created DESC,id LIMIT ?", (limit,)
+                )
+            ]
+
+    def cancel(self, job_id: str) -> Job:
+        with self._connect() as db:
+            db.execute(
+                """UPDATE jobs SET cancel_requested=1,
+                status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END,updated=?
+                WHERE id=? AND status IN ('queued','running')""",
+                (self.clock(), job_id),
+            )
+        return self.get(job_id)
+
+    @contextmanager
+    def _worker_lock(self, *, exclusive: bool) -> Iterator[None]:
+        import fcntl
+
+        fd = os.open(self.directory / "workers.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+            fcntl.flock(fd, operation | fcntl.LOCK_NB)
+            yield
+        finally:
+            os.close(fd)
+
+    @contextmanager
+    def worker(self) -> Iterator[Worker]:
+        """Hold shared process ownership while executing or claiming jobs."""
+        with self._worker_lock(exclusive=False):
+            worker = Worker(self, uuid.uuid4().hex)
+            try:
+                yield worker
+            finally:
+                worker.active = False
+
+    def recover_interrupted(self) -> int:
+        """Run only when no worker session is active. Never replay uncertain writes."""
+        with self._worker_lock(exclusive=True), self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = self.clock()
+            return db.execute(
+                """UPDATE jobs SET status=CASE
+                WHEN mode='write' THEN 'review'
+                WHEN cancel_requested=1 THEN 'cancelled'
+                WHEN attempts>=max_attempts THEN 'failed' ELSE 'queued' END,
+                owner=NULL,available=?,updated=?,error='interrupted'
+                WHERE status='running'""",
+                (now, now),
+            ).rowcount
+
+    def _claim(self, owner: str) -> Job | None:
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = self.clock()
+            row = db.execute(
+                """SELECT * FROM jobs AS candidate
+                WHERE status='queued' AND available<=? AND attempts<max_attempts
+                AND NOT EXISTS(SELECT 1 FROM jobs active
+                    WHERE active.resource=candidate.resource AND active.status='running')
+                ORDER BY created,id LIMIT 1""",
+                (now,),
+            ).fetchone()
+            if row is None:
+                return None
+            db.execute(
+                """UPDATE jobs SET status='running',owner=?,attempts=attempts+1,updated=?
+                WHERE id=?""",
+                (owner, now, row["id"]),
+            )
+            return self._job(db.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone())
+
+    def _finish(
+        self,
+        owner: str,
+        job_id: str,
+        status: JobStatus,
+        *,
+        result: dict[str, Any] | None = None,
+        error: str | None = None,
+        delay: float = 0,
+    ) -> Job:
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = self.clock()
+            changed = db.execute(
+                """UPDATE jobs SET status=CASE WHEN ?='queued' AND cancel_requested=1
+                THEN 'cancelled' ELSE ? END,result=?,error=?,owner=NULL,
+                available=?,updated=? WHERE id=? AND owner=? AND status='running'""",
+                (
+                    status,
+                    status,
+                    _json(result) if result is not None else None,
+                    error,
+                    now + delay,
+                    now,
+                    job_id,
+                    owner,
+                ),
+            ).rowcount
+            if changed != 1:
+                raise RuntimeError("Job ownership lost")
+        return self.get(job_id)
+
+
+@dataclass
+class JobContext:
+    store: JobStore
+    job: Job
+    root: Path
+    path: Path
+    publishing: bool = False
+
+    @property
+    def state_directory(self) -> Path:
+        """Shared directory for all archive primitive locks and metadata backups."""
+        return self.store.archive_state
+
+    def safe_point(self) -> None:
+        if self.store.get(self.job.id).cancel_requested:
+            raise CancelledJob
+
+    def before_publish(self) -> None:
+        """Trusted handlers call before invoking any filesystem mutation."""
+        if self.job.mode != "write":
+            raise PermissionError("Preview job cannot publish")
+        self.safe_point()
+        path, _ = _relative(self.root, self.job.relative_path)
+        if (
+            path.stat(follow_symlinks=False).st_nlink != 1
+            or scheduling.fingerprint(path) != self.job.expected
+        ):
+            raise ReviewJob("Source changed")
+        self.publishing = True
+
+    def inspect(self) -> archive.ArchiveSnapshot:
+        return archive.inspect_archive(self.path, self.root)
+
+    def plan_metadata(self, values: Mapping[str, str]) -> archive.MetadataPlan:
+        self.safe_point()
+        return archive.plan_metadata(self.path, self.root, values)
+
+    def apply_metadata(self, plan: archive.MetadataPlan) -> archive.WriteResult:
+        if plan.path != self.path:
+            raise ReviewJob("Plan refers to a different archive")
+        self.before_publish()
+        return archive.apply_metadata(plan, self.root, self.state_directory, write=True)
+
+
+class Worker:
+    def __init__(self, store: JobStore, owner: str):
+        self.store = store
+        self.owner = owner
+        self.active = True
+
+    def claim(self) -> Job | None:
+        if not self.active:
+            raise RuntimeError("Worker session ended")
+        return self.store._claim(self.owner)
+
+    def run_one(self, handlers: Mapping[str, Callable[[JobContext], JobOutcome]]) -> Job | None:
+        job = self.claim()
+        if job is None:
+            return None
+        context = None
+        try:
+            root = self.store.library_root(job.library_id)
+            path, _ = _relative(root, job.relative_path)
+            if scheduling.fingerprint(path) != job.expected:
+                raise ReviewJob("Source changed while queued")
+            context = JobContext(self.store, job, root, path)
+            context.safe_point()
+            if job.kind not in handlers:
+                raise ReviewJob("Unknown job kind")
+            outcome = handlers[job.kind](context)
+            if outcome.status not in ("completed", "review") or not isinstance(
+                outcome.result, dict
+            ):
+                raise ValueError("Invalid handler outcome")
+            if not context.publishing:
+                context.safe_point()
+            return self.store._finish(self.owner, job.id, outcome.status, result=outcome.result)
+        except CancelledJob:
+            status = "review" if context and context.publishing else "cancelled"
+            return self.store._finish(self.owner, job.id, status, error="cancel_requested")
+        except ReviewJob:
+            return self.store._finish(self.owner, job.id, "review", error="review_required")
+        except RetryJob:
+            if context and context.publishing:
+                return self.store._finish(self.owner, job.id, "review", error="uncertain_write")
+            if self.store.get(job.id).cancel_requested:
+                return self.store._finish(self.owner, job.id, "cancelled", error="cancel_requested")
+            if job.attempts >= job.max_attempts:
+                return self.store._finish(self.owner, job.id, "failed", error="retry_limit")
+            delay = scheduling.next_delay(True, [], scheduling.PendingWork(), job.mode, failed=True)
+            return self.store._finish(
+                self.owner, job.id, "queued", error="retry_pending", delay=delay or 300
+            )
+        except Exception:
+            # No exception text (may contain API credentials/private paths) enters the queue.
+            status = "review" if job.mode == "write" else "failed"
+            return self.store._finish(self.owner, job.id, status, error="handler_failed")
