@@ -28,6 +28,9 @@ with store.worker() as worker:
 
 Preview is the default and never grants write authority. Write enqueue requires
 `mode="write", authorized=True` and a settled, unchanged inventory entry.
+ForgeTag's confirmed-write service additionally requires saved write mode and
+pins the current settings revision; a changed revision is held for review before
+publication.
 Handlers must use Core archive transactions such as `ctx.apply_metadata(plan)`,
 and use the shared `ctx.state_directory` for writer locks/backups.
 A custom write handler must check `ctx.before_publish()` before mutation,
@@ -52,6 +55,11 @@ Interrupted previews can be requeued; all interrupted writes require review.
 Recovery takes an exclusive worker lock; never recover while workers are active.
 Inspect stored results before manually submitting a replacement job. Low-level
 claim is intended for orchestration/testing; use run_one for normal execution.
+Before a trusted handler publishes, Core persists a publication intent. Verified
+completion records a pending downstream refresh event; uncertain outcomes and
+interrupted publication are recorded as review. Read these durable records with
+`JobStore.publication_events()`; pending means delivery is requested, not that an
+external scan or import has completed.
 
 Keep the SQLite database, WAL and archive-state backups on a local durable
 Linux filesystem with working POSIX locking, not a shared SMB/NFS volume.

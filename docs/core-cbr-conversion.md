@@ -28,6 +28,13 @@ Optional metadata_values use Core's existing metadata transaction;
 existing ComicInfo content is copied unless a specific update is requested.
 The metadata backup stores original ComicInfo bytes, not a full CBR backup.
 
+Confirmed ForgeTag jobs can supply the three grouping fields during conversion.
+The Settings page must separately enable write mode, CBR conversion, and (if
+desired) CBR source removal. The job pins that settings revision and records a
+durable Core publication intent before the replacement is made. A changed
+source, existing target, uncertain publication, or failed verification retains
+the original and results in review.
+
 The converter streams members without extracting paths, preserves page bytes
 and order, non-image entries and ComicInfo, and verifies member hashes and
 the final archive. ZIP-mislabeled CBRs retain the ZIP comment. Native RAR

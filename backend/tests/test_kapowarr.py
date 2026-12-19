@@ -267,3 +267,17 @@ def test_invalid_and_duplicate_ids_are_rejected():
     assert not opener.requests
     with pytest.raises(KapowarrAPIError, match="invalid volume/issue mapping"):
         client.list_volumes()
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"id": 7},
+        {"id": 7, "issues": [{"id": 8, "issue_number": "1"}]},
+    ],
+)
+def test_volume_snapshot_requires_issue_and_file_lists(response):
+    client = KapowarrClient("http://kapowarr:5656", "key", opener=SequenceOpener(response))
+
+    with pytest.raises(KapowarrAPIError, match="invalid volume/issue mapping"):
+        client.get_volume(7)
