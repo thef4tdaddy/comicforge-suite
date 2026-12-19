@@ -1,15 +1,40 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
 
-  type Library = { id: string; root: string };
-  type Integration = { url: string; enabled: boolean };
+  type Library = {
+    id: string;
+    root: string;
+    kapowarr_root: string | null;
+    kavita_root: string | null;
+    kapowarr_volume_ids: number[] | null;
+  };
+  type Integration = {
+    url: string;
+    enabled: boolean;
+    confirmed_identity: string | null;
+  };
+  type Modules = {
+    forgetag: boolean;
+    forgeoptimize: boolean;
+    forgeaudit: boolean;
+    forgelists: boolean;
+    forgesync: boolean;
+  };
   type Config = {
     libraries: Library[];
     settle_seconds: number;
     poll_seconds: number;
-    reconcile_seconds: number;
+    reconcile_seconds: number | null;
     concurrency: number;
+    processing_mode: 'preview' | 'write';
     convert_cbr: boolean;
+    remove_cbr_source: boolean;
+    modules: Modules;
+    discord_enabled: boolean;
+    retention: {
+      mode: 'off' | 'preview' | 'write';
+      minimum_age_days: number;
+    };
     kapowarr: Integration;
     kavita: Integration;
   };
@@ -17,7 +42,8 @@
     | 'kapowarr_api_key'
     | 'kavita_api_key'
     | 'comicvine_api_key'
-    | 'discord_webhook';
+    | 'discord_webhook'
+    | 'webhook_token';
   type Snapshot = {
     revision: number;
     settings: Config;
@@ -31,15 +57,25 @@
     { key: 'kavita_api_key', label: 'Kavita API key' },
     { key: 'comicvine_api_key', label: 'ComicVine API key' },
     { key: 'discord_webhook', label: 'Discord webhook URL' },
+    { key: 'webhook_token', label: 'Webhook token' },
   ];
   let token = $state('');
   let data = $state<Snapshot | null>(null);
+  let savedSettings = $state('');
   let pending = $state<Partial<Record<Credential, string | null>>>({});
   let libraryId = $state('');
   let libraryRoot = $state('');
+  let volumeIds = $state<Record<string, string>>({});
   let notice = $state('');
   let busy = $state(false);
   let portable = $state('');
+  let hasChanges = $derived(
+    Boolean(
+      data &&
+      (JSON.stringify(data.settings) !== savedSettings ||
+        Object.keys(pending).length > 0),
+    ),
+  );
 
   async function request(
     path = '',
@@ -64,7 +100,9 @@
       const response = await request();
       if (!response.ok) throw new Error('Could not unlock settings.');
       data = (await response.json()) as Snapshot;
+      savedSettings = JSON.stringify(data.settings);
       pending = {};
+      volumeIds = {};
     } catch {
       data = null;
       notice =
@@ -79,6 +117,9 @@
     data.settings.libraries.push({
       id: libraryId.trim(),
       root: libraryRoot.trim(),
+      kapowarr_root: null,
+      kavita_root: null,
+      kapowarr_volume_ids: null,
     });
     libraryId = '';
     libraryRoot = '';
@@ -86,6 +127,16 @@
 
   async function save() {
     if (!data) return;
+    if (
+      Object.values(volumeIds).some(
+        (raw) =>
+          raw.trim() &&
+          raw.split(',').some((value) => !/^\d+$/.test(value.trim())),
+      )
+    ) {
+      notice = 'Volume filters must contain positive comma-separated IDs.';
+      return;
+    }
     busy = true;
     notice = '';
     try {
@@ -102,7 +153,9 @@
         return;
       }
       data = (await response.json()) as Snapshot;
+      savedSettings = JSON.stringify(data.settings);
       pending = {};
+      volumeIds = {};
       notice = 'Settings saved.';
     } catch {
       notice = 'Could not save settings. No success was confirmed.';
@@ -150,7 +203,16 @@
           (library: Library) =>
             library &&
             typeof library.id === 'string' &&
-            typeof library.root === 'string',
+            typeof library.root === 'string' &&
+            (library.kapowarr_root === undefined ||
+              library.kapowarr_root === null ||
+              typeof library.kapowarr_root === 'string') &&
+            (library.kavita_root === undefined ||
+              library.kavita_root === null ||
+              typeof library.kavita_root === 'string') &&
+            (library.kapowarr_volume_ids === undefined ||
+              library.kapowarr_volume_ids === null ||
+              Array.isArray(library.kapowarr_volume_ids)),
         ) ||
         !services.every(
           (service) =>
@@ -158,19 +220,61 @@
             typeof parsed.settings[service].url === 'string' &&
             typeof parsed.settings[service].enabled === 'boolean',
         ) ||
-        ![
-          'settle_seconds',
-          'poll_seconds',
-          'reconcile_seconds',
-          'concurrency',
-        ].every((field) => Number.isInteger(parsed.settings[field])) ||
-        typeof parsed.settings.convert_cbr !== 'boolean'
+        !['settle_seconds', 'poll_seconds', 'concurrency'].every((field) =>
+          Number.isInteger(parsed.settings[field]),
+        ) ||
+        (parsed.settings.reconcile_seconds !== null &&
+          !Number.isInteger(parsed.settings.reconcile_seconds)) ||
+        (parsed.settings.processing_mode !== undefined &&
+          !['preview', 'write'].includes(parsed.settings.processing_mode)) ||
+        (parsed.settings.convert_cbr !== undefined &&
+          typeof parsed.settings.convert_cbr !== 'boolean') ||
+        (parsed.settings.remove_cbr_source !== undefined &&
+          typeof parsed.settings.remove_cbr_source !== 'boolean') ||
+        (parsed.settings.discord_enabled !== undefined &&
+          typeof parsed.settings.discord_enabled !== 'boolean') ||
+        (parsed.settings.modules !== undefined &&
+          (!parsed.settings.modules ||
+            typeof parsed.settings.modules !== 'object' ||
+            Object.values(parsed.settings.modules).some(
+              (value) => typeof value !== 'boolean',
+            ))) ||
+        (parsed.settings.retention !== undefined &&
+          (!parsed.settings.retention ||
+            !['off', 'preview', 'write'].includes(
+              parsed.settings.retention.mode,
+            ) ||
+            !Number.isInteger(parsed.settings.retention.minimum_age_days)))
       )
         throw new Error();
-      data.settings = parsed.settings as Config;
+      const defaults = JSON.parse(savedSettings) as Config;
+      const imported = parsed.settings as Partial<Config>;
+      data.settings = {
+        ...defaults,
+        ...imported,
+        libraries: imported.libraries!.map((library) => ({
+          ...library,
+          kapowarr_root: library.kapowarr_root ?? null,
+          kavita_root: library.kavita_root ?? null,
+          kapowarr_volume_ids: library.kapowarr_volume_ids ?? null,
+        })),
+        kapowarr: { ...defaults.kapowarr, ...imported.kapowarr },
+        kavita: { ...defaults.kavita, ...imported.kavita },
+        modules: {
+          ...defaults.modules,
+          ...imported.modules,
+        },
+        processing_mode: 'preview',
+        remove_cbr_source: false,
+        retention: {
+          ...defaults.retention,
+          ...imported.retention,
+          mode: 'off',
+        },
+      };
       pending = {};
       notice =
-        'Imported configuration staged. Review and save to validate and apply.';
+        'Imported configuration staged in preview mode; source removal and retention remain off. Review and save to apply.';
     } catch {
       notice = 'Invalid settings export.';
     }
@@ -178,8 +282,10 @@
 
   function lock() {
     data = null;
+    savedSettings = '';
     token = '';
     pending = {};
+    volumeIds = {};
     portable = '';
     notice = '';
   }
@@ -221,7 +327,48 @@
       </p>
       {#each data.settings.libraries as library (library.id)}
         <div class="library">
-          <strong>{library.id}</strong><code>{library.root}</code>
+          <strong>{library.id}</strong><code>ComicForge: {library.root}</code>
+          <label>
+            Kapowarr path root <input
+              value={library.kapowarr_root ?? ''}
+              oninput={(event) => {
+                const value = event.currentTarget.value.trim();
+                library.kapowarr_root = value || null;
+              }}
+              placeholder="/kapowarr/comics"
+            />
+          </label>
+          <label>
+            Kavita path root <input
+              value={library.kavita_root ?? ''}
+              oninput={(event) => {
+                const value = event.currentTarget.value.trim();
+                library.kavita_root = value || null;
+              }}
+              placeholder="/kavita/comics"
+            />
+          </label>
+          <label>
+            Kapowarr volume IDs (optional, comma-separated) <input
+              value={volumeIds[library.id] ??
+                library.kapowarr_volume_ids?.join(', ') ??
+                ''}
+              oninput={(event) => {
+                const raw = event.currentTarget.value;
+                volumeIds[library.id] = raw;
+                const values = raw
+                  .split(',')
+                  .map((value) => value.trim())
+                  .filter(Boolean);
+                library.kapowarr_volume_ids =
+                  values.length && values.every((value) => /^\d+$/.test(value))
+                    ? values.map(Number)
+                    : values.length
+                      ? null
+                      : null;
+              }}
+            />
+          </label>
         </div>
       {/each}
       <label>
@@ -234,6 +381,15 @@
     </section>
     <section>
       <h2>Processing defaults</h2>
+      <label>
+        Default processing mode
+        <select bind:value={data.settings.processing_mode}>
+          <option value="preview">Preview only</option>
+          <option value="write">
+            Write (still requires per-job authorization)
+          </option>
+        </select>
+      </label>
       <label>
         Settling seconds <input
           type="number"
@@ -255,8 +411,23 @@
           type="number"
           min="60"
           max="604800"
-          bind:value={data.settings.reconcile_seconds}
+          value={data.settings.reconcile_seconds ?? ''}
+          oninput={(event) => {
+            const value = event.currentTarget.value;
+            data!.settings.reconcile_seconds = value ? Number(value) : null;
+          }}
         />
+      </label>
+      <label class="check">
+        <input
+          type="checkbox"
+          checked={data.settings.reconcile_seconds !== null}
+          onchange={(event) => {
+            data!.settings.reconcile_seconds = event.currentTarget.checked
+              ? 3600
+              : null;
+          }}
+        /> Enable reconciliation
       </label>
       <label>
         Worker concurrency <input
@@ -270,10 +441,51 @@
         <input type="checkbox" bind:checked={data.settings.convert_cbr} /> Allow CBR
         conversion in explicitly authorized jobs
       </label>
+      <label class="check">
+        <input
+          type="checkbox"
+          bind:checked={data.settings.remove_cbr_source}
+          disabled={!data.settings.convert_cbr}
+        /> Remove CBR source after verified conversion
+      </label>
       <p>
-        These are saved defaults. Automatic processing is not active until flow
-        and module wiring is implemented. Source removal and retention remain
-        separately gated.
+        These are saved defaults; automatic processing and source removal are
+        not active in this release.
+      </p>
+      <h3>Modules</h3>
+      {#each Object.entries(data.settings.modules) as [module, enabled] (module)}
+        <label class="check">
+          <input
+            type="checkbox"
+            checked={enabled}
+            onchange={(event) => {
+              data!.settings.modules[module as keyof Modules] =
+                event.currentTarget.checked;
+            }}
+          />
+          Enable {module}
+        </label>
+      {/each}
+      <h3>Retention</h3>
+      <label>
+        Retention mode
+        <select bind:value={data.settings.retention.mode}>
+          <option value="off">Off</option>
+          <option value="preview">Preview only</option>
+          <option value="write">Write</option>
+        </select>
+      </label>
+      <label>
+        Minimum age in days <input
+          type="number"
+          min="1"
+          max="36500"
+          bind:value={data.settings.retention.minimum_age_days}
+        />
+      </label>
+      <p>
+        Retention is not supported yet; it remains off unless explicitly
+        configured.
       </p>
     </section>
     <section>
@@ -293,11 +505,26 @@
               bind:checked={data.settings[service].enabled}
             /> Enable preference for future job integration
           </label>
+          <label>
+            Confirmed account identity (optional)
+            <input
+              value={data.settings[service].confirmed_identity ?? ''}
+              oninput={(event) => {
+                const value = event.currentTarget.value.trim();
+                data!.settings[service].confirmed_identity = value || null;
+              }}
+              placeholder="Confirm this identity against the connected service"
+            />
+          </label>
           <button disabled={busy} onclick={() => connection(service)}>
             Test saved connection
           </button>
         </div>
       {/each}
+      <label class="check">
+        <input type="checkbox" bind:checked={data.settings.discord_enabled} />
+        Enable Discord notifications (not supported yet)
+      </label>
       {#each credentials as item (item.key)}
         <div class="credential">
           <label>
@@ -345,6 +572,11 @@
       </div>
     </section>
     <div class="actions">
+      <span>
+        {hasChanges
+          ? 'Unsaved changes staged'
+          : `Saved revision ${data.revision}`}
+      </span>
       <button class="primary" disabled={busy} onclick={save}>
         Save settings
       </button><button disabled={busy} onclick={load}>
