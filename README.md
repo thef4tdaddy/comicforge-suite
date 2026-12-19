@@ -46,7 +46,25 @@ ForgeTag and ForgeOptimize are the initial priorities. Other modules are propose
 
 ComicForge is in its initial planning stage. There is not yet an installable release.
 
-The intended technology stack is Python, FastAPI, and SvelteKit with TypeScript. Implementation details and compatibility will be documented as development progresses.
+The initial backend and frontend foundations are under development. The frontend is a statically built SvelteKit application and checks its backend connection through `/api/health` and `/api/version`.
+
+### Frontend setup and checks
+
+Install dependencies and run the frontend checks from the `frontend` directory:
+
+```sh
+cd frontend
+npm ci
+npm run check
+npm run lint
+npm run format:check
+npm test
+npm run build
+```
+
+Start FastAPI at `http://127.0.0.1:8000` using the backend setup in [CONTRIBUTING.md](CONTRIBUTING.md). Run `npm run dev` in `frontend` in a separate terminal. Vite proxies `/api` to FastAPI in development and preview. For production, serve the frontend and `/api` on the same origin. The static site
+is generated in `frontend/build` for serving alongside the backend; deploy
+those files directly without a production Node.js server.
 
 ## Contributing
 
