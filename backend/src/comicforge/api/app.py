@@ -1,28 +1,93 @@
 import logging
 import os
+from collections.abc import Callable
+from contextlib import asynccontextmanager
+from functools import lru_cache
 from importlib.metadata import version
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI
 
 from comicforge.api.settings import settings_router
 from comicforge.core.config import Settings
+from comicforge.core.jobs import JobStore
+from comicforge.core.lifecycle import DynamicImportWebhook, RuntimeLifecycle
 from comicforge.core.logging import configure_logging
+from comicforge.core.settings import SettingsStore
 
 
-def create_app(settings: Settings | None = None, *, state_directory: Path | None = None) -> FastAPI:
+class _LazyWebhookMount:
+    """Mount /hooks without creating state directories until a request arrives."""
+
+    def __init__(self, get_lifecycle: Callable[[], RuntimeLifecycle]) -> None:
+        self._get_lifecycle = get_lifecycle
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            return
+        webhook = DynamicImportWebhook(self._get_lifecycle())
+        await webhook(scope, receive, send)
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    state_directory: Path | None = None,
+    start_lifecycle: bool = False,
+    reconciler_factory: Callable[..., Any] | None = None,
+    client_factory: Callable[..., Any] | None = None,
+    clock: Callable[[], float] | None = None,
+) -> FastAPI:
     application_settings = settings or Settings.from_environment()
     configure_logging(application_settings)
     logging.getLogger("comicforge").info("Application initialized")
-    application = FastAPI(title="ComicForge")
     state = state_directory or Path(
         os.environ.get("COMICFORGE_STATE_DIR", str(Path.home() / ".local/state/comicforge"))
     )
-    external = os.environ.get("COMICFORGE_SECRETS_DIR")
-    application.include_router(settings_router(state, Path(external) if external else None))
+    external_env = os.environ.get("COMICFORGE_SECRETS_DIR")
+    external = Path(external_env) if external_env else None
+    lifecycle_holder: list[RuntimeLifecycle] = []
+
+    @lru_cache(maxsize=1)
+    def get_lifecycle() -> RuntimeLifecycle:
+        state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if state.is_symlink() or state.stat().st_uid != os.getuid():
+            raise ValueError("Unsafe state directory")
+        state.chmod(0o700)
+        jobs = JobStore(state, clock=clock) if clock is not None else JobStore(state)
+        store = SettingsStore(jobs, external)
+        service = RuntimeLifecycle(
+            jobs,
+            store,
+            reconciler_factory=reconciler_factory,
+            client_factory=client_factory,
+            clock=clock,
+        )
+        lifecycle_holder.append(service)
+        return service
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if start_lifecycle:
+            get_lifecycle().start()
+        try:
+            yield
+        finally:
+            if lifecycle_holder:
+                lifecycle_holder[0].stop()
+
+    application = FastAPI(title="ComicForge", lifespan=lifespan)
+    application.state.get_lifecycle = get_lifecycle
+    application.include_router(settings_router(state, external))
+    application.mount("/hooks", _LazyWebhookMount(get_lifecycle), name="hooks")
 
     @application.get("/api/health")
     def health() -> dict[str, str]:
+        if lifecycle_holder:
+            status = lifecycle_holder[0].status()
+            if not status["healthy"]:
+                return {"status": "degraded"}
         return {"status": "ok"}
 
     @application.get("/api/version")

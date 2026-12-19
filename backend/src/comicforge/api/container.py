@@ -12,8 +12,8 @@ from comicforge.api.app import create_app
 
 class PrerenderedPages(StaticFiles):
     async def get_response(self, path: str, scope: Scope):
-        # API routes must retain the normal 404, never receive a static HTML fallback.
-        if path.split("/", 1)[0] == "api":
+        # API and webhook routes must retain normal 404/403, never a static HTML fallback.
+        if path.split("/", 1)[0] in ("api", "hooks"):
             raise HTTPException(status_code=404)
         try:
             return await super().get_response(path, scope)
@@ -24,7 +24,9 @@ class PrerenderedPages(StaticFiles):
             return await super().get_response(path.rstrip("/") + ".html", scope)
 
 
-def create_container_app(frontend: Path = Path("/app/frontend")) -> FastAPI:
-    application = create_app()
+def create_container_app(
+    frontend: Path = Path("/app/frontend"), *, start_lifecycle: bool = True
+) -> FastAPI:
+    application = create_app(start_lifecycle=start_lifecycle)
     application.mount("/", PrerenderedPages(directory=frontend, html=True), name="frontend")
     return application
