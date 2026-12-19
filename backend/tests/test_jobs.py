@@ -124,8 +124,8 @@ def test_core_database_migrates_job_idempotency_column(tmp_path):
 
     with sqlite3.connect(state / "core.sqlite3") as db:
         columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
-    assert "idempotency_key" in columns
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert {"idempotency_key", "settings_revision"} <= columns
 
 
 def test_preview_and_authorized_metadata(library):
@@ -248,6 +248,32 @@ def test_future_schema_rejected(library):
         db.execute("PRAGMA user_version=999")
     with pytest.raises(ValueError, match="schema"):
         JobStore(store.directory)
+
+
+def test_v1_database_migrates_for_pinned_settings_and_events(tmp_path):
+    from comicforge.core.jobs import SCHEMA
+
+    state = tmp_path / "state"
+    state.mkdir()
+    with sqlite3.connect(state / "core.sqlite3") as db:
+        for statement in SCHEMA[:-1]:
+            old_statement = statement.replace(
+                "expected TEXT NOT NULL, settings_revision INTEGER, status TEXT",
+                "expected TEXT NOT NULL, status TEXT",
+            )
+            db.execute(old_statement)
+        db.execute("PRAGMA user_version=2")
+
+    JobStore(state)
+
+    with sqlite3.connect(state / "core.sqlite3") as db:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
+        event_table = db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='publication_events'"
+        ).fetchone()
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert "settings_revision" in columns
+    assert event_table == ("publication_events",)
 
 
 def test_concurrent_workers_claim_one_archive_once(library):

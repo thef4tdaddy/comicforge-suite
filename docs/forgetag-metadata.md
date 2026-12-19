@@ -69,3 +69,23 @@ their source nor a CBZ target is changed.
 The service does not start a scheduler, authorize writes, or request a Kapowarr
 refresh/scan. `run_one()` claims only `forgetag.preview` jobs; other job types,
 including assigned flows, remain queued for their owning worker.
+
+## Confirmed jobs
+
+The saved Settings page defaults to preview-only behavior. Enable write mode
+before queuing confirmed automatic work. `ForgeTagJobService.enqueue_confirmed`
+accepts exactly one confirmed title, run year, ComicVine ID, and issue number
+for one library-relative file; Core requires a settled inventory fingerprint
+and stores the current settings revision with the write job. If settings change
+before publication, the job is held for review. A successful publication first
+records a durable intent; after verification it becomes a pending downstream
+refresh event in `JobStore.publication_events()`. Preview, no-op, failed, and
+uncertain writes do not produce a completed event.
+
+CBR conversion additionally requires its saved permission. Source removal is
+disabled by default and has a separate saved permission; a verified replacement
+and metadata backup are required before removal. Interrupted writes remain in
+review and are not replayed automatically. `ForgeTagJobService.enqueue_rollback`
+supports verified metadata-only rollback for completed CBZ metadata writes;
+it restores `ComicInfo.xml` bytes only and cannot restore original compressed
+archive bytes or removed CBR sources.
