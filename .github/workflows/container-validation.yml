@@ -1,0 +1,80 @@
+name: Container build validation
+
+on:
+  pull_request:
+    branches:
+      - develop
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Select Git object format
+        shell: bash
+        run: |
+          if [[ ${#GITHUB_SHA} == 64 ]]; then
+            echo 'GIT_DEFAULT_HASH=sha256' >> "$GITHUB_ENV"
+          fi
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      - name: Verify checked out commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: docker/setup-qemu-action@49b3bc8e6bdd4a60e6116a5414239cba5943d3cf # v3.2.0
+      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+      - name: Test release tag policy
+        run: |
+          python -m pip install "pytest>=8.4,<9"
+          python -m pytest tests/test_container_release_tags.py
+      - name: Validate Compose configuration
+        run: docker compose config --quiet
+      - name: Build both supported architectures without publishing
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          tags: comicforge:validation
+      - name: Build local image for startup smoke test
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: comicforge:smoke
+      - name: Start container and check health endpoint
+        run: |
+          docker run --detach --name comicforge-smoke \
+            --publish 127.0.0.1:8000:8000 comicforge:smoke
+          trap 'docker rm --force comicforge-smoke >/dev/null 2>&1 || true' EXIT
+          for attempt in {1..30}; do
+            if curl --fail --silent http://127.0.0.1:8000/api/health \
+                | grep --fixed-strings --quiet '"status":"ok"'; then
+              break
+            fi
+            sleep 2
+          done
+          curl --fail --silent http://127.0.0.1:8000/api/health \
+            | grep --fixed-strings --quiet '"status":"ok"'
+          curl --fail --silent http://127.0.0.1:8000/ | grep --fixed-strings --quiet ComicForge
+          docker exec comicforge-smoke python -c "import libarchive; from comicforge.modules.optimize.cbr import plan_conversion"
+          test "$(docker exec comicforge-smoke id -u)" = 10001
+          for attempt in {1..30}; do
+            if [ "$(docker inspect --format '{{.State.Health.Status}}' comicforge-smoke)" = healthy ]; then
+              break
+            fi
+            sleep 2
+          done
+          test "$(docker inspect --format '{{.State.Health.Status}}' comicforge-smoke)" = healthy

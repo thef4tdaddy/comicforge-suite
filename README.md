@@ -68,6 +68,11 @@ those files directly without a production Node.js server.
 
 Ideas, feedback, and pull requests are welcome. Use [GitHub Issues](https://github.com/thef4tdaddy/comicforge-suite/issues) to discuss proposed improvements or report problems.
 
+## Container deployment
+
+See [container deployment](docs/deployment.md) for the Compose example,
+preview and stable image tags, NAS permissions, and backup/rollback guidance.
+
 ## License
 
 ComicForge is source-available under the [PolyForm Noncommercial License 1.0.0](LICENSE).
