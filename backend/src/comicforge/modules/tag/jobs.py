@@ -29,7 +29,7 @@ class ForgeTagJobService:
     ):
         snapshot = self.settings.snapshot()
         config = snapshot["settings"]
-        if config["write_mode"] is not True:
+        if config["processing_mode"] != "write":
             raise PermissionError("Saved write mode is disabled")
         if not isinstance(confirmation, Mapping) or set(confirmation) != {
             "title",
@@ -73,7 +73,7 @@ class ForgeTagJobService:
         """Queue a verified metadata-only rollback for a completed CBZ metadata write job."""
         snapshot = self.settings.snapshot()
         config = snapshot["settings"]
-        if config["write_mode"] is not True:
+        if config["processing_mode"] != "write":
             raise PermissionError("Saved write mode is disabled")
         source_job = self.jobs.get(source_job_id)
         result = source_job.result or {}
@@ -125,7 +125,7 @@ class ForgeTagJobService:
         config = current["settings"]
         if (
             current["revision"] != job.settings_revision
-            or config["write_mode"] is not True
+            or config["processing_mode"] != "write"
             or (context.path.suffix.casefold() == ".cbr" and config["convert_cbr"] is not True)
             or payload.get("remove_cbr_source") != (config["remove_cbr_source"] is True)
         ):
@@ -203,7 +203,7 @@ class ForgeTagJobService:
         current = self.settings.snapshot()
         if (
             current["revision"] != job.settings_revision
-            or current["settings"]["write_mode"] is not True
+            or current["settings"]["processing_mode"] != "write"
         ):
             raise ReviewJob("Saved write settings changed; review the rollback again")
         try:

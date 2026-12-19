@@ -67,7 +67,7 @@ def test_saved_write_mode_and_confirmed_job_preserve_metadata_and_pages(tmp_path
     with pytest.raises(PermissionError, match="write mode"):
         ForgeTagJobService(jobs, settings).enqueue_confirmed("comics", path.name, CONFIRMATION)
 
-    _save(settings, write_mode=True)
+    _save(settings, processing_mode="write")
     _settle(jobs)
     service = ForgeTagJobService(jobs, settings)
     job = service.enqueue_confirmed("comics", path.name, CONFIRMATION)
@@ -98,7 +98,7 @@ def test_noop_does_not_create_publication_event(tmp_path):
         b"<Number>1.5</Number></ComicInfo>"
     )
     jobs, settings, _, path = _setup(tmp_path, metadata=metadata)
-    _save(settings, write_mode=True)
+    _save(settings, processing_mode="write")
     _settle(jobs)
     original = path.read_bytes()
     service = ForgeTagJobService(jobs, settings)
@@ -116,7 +116,7 @@ def test_grouping_override_is_persisted_for_review(tmp_path):
     jobs, settings, _, path = _setup(
         tmp_path, metadata=b"<ComicInfo><SeriesSort>Custom</SeriesSort></ComicInfo>"
     )
-    _save(settings, write_mode=True)
+    _save(settings, processing_mode="write")
     _settle(jobs)
     service = ForgeTagJobService(jobs, settings)
     service.enqueue_confirmed("comics", path.name, CONFIRMATION)
@@ -134,16 +134,15 @@ def test_grouping_override_is_persisted_for_review(tmp_path):
 
 def test_settings_revision_change_holds_queued_write(tmp_path):
     jobs, settings, _, path = _setup(tmp_path)
-    _save(settings, write_mode=True)
+    _save(settings, processing_mode="write")
     _settle(jobs)
     service = ForgeTagJobService(jobs, settings)
-    service.enqueue_confirmed("comics", path.name, CONFIRMATION)
-    _save(settings, write_mode=False)
+    job = service.enqueue_confirmed("comics", path.name, CONFIRMATION)
+    _save(settings, processing_mode="preview")
     original = path.read_bytes()
 
-    result = _run(jobs, service)
-
-    assert result.status == "review"
+    assert _run(jobs, service) is None
+    assert jobs.get(job.id).status == "review"
     assert path.read_bytes() == original
     assert jobs.publication_events() == []
 
@@ -151,7 +150,7 @@ def test_settings_revision_change_holds_queued_write(tmp_path):
 @pytest.mark.parametrize("remove_source", [False, True])
 def test_cbr_job_applies_grouping_and_requires_separate_removal_permission(tmp_path, remove_source):
     jobs, settings, root, path = _setup(tmp_path, cbr=True)
-    _save(settings, write_mode=True, convert_cbr=True, remove_cbr_source=remove_source)
+    _save(settings, processing_mode="write", convert_cbr=True, remove_cbr_source=remove_source)
     _settle(jobs)
     service = ForgeTagJobService(jobs, settings)
     original_digest = archive.sha256(path)
@@ -177,7 +176,7 @@ def test_cbr_job_applies_grouping_and_requires_separate_removal_permission(tmp_p
 
 def test_interrupted_publication_persists_review_instead_of_completion(tmp_path, monkeypatch):
     jobs, settings, _, path = _setup(tmp_path)
-    _save(settings, write_mode=True)
+    _save(settings, processing_mode="write")
     _settle(jobs)
     service = ForgeTagJobService(jobs, settings)
     service.enqueue_confirmed("comics", path.name, CONFIRMATION)
@@ -199,7 +198,7 @@ def test_interrupted_publication_persists_review_instead_of_completion(tmp_path,
 
 def test_cbr_target_collision_never_publishes_or_removes_source(tmp_path):
     jobs, settings, root, path = _setup(tmp_path, cbr=True)
-    _save(settings, write_mode=True, convert_cbr=True, remove_cbr_source=True)
+    _save(settings, processing_mode="write", convert_cbr=True, remove_cbr_source=True)
     _settle(jobs)
     service = ForgeTagJobService(jobs, settings)
     service.enqueue_confirmed("comics", path.name, CONFIRMATION)
@@ -219,7 +218,7 @@ def test_verified_metadata_rollback_restores_original_tags_and_preserves_pages(t
         tmp_path,
         metadata=b"<ComicInfo><Series>Old Name</Series><Summary>Keep me</Summary></ComicInfo>",
     )
-    _save(settings, write_mode=True)
+    _save(settings, processing_mode="write")
     _settle(jobs)
     service = ForgeTagJobService(jobs, settings)
     service.enqueue_confirmed("comics", path.name, CONFIRMATION)
@@ -252,7 +251,7 @@ def test_verified_metadata_rollback_restores_original_tags_and_preserves_pages(t
 
 def test_rollback_rejects_cbr_conversions_and_cancelled_writes_do_not_mutate(tmp_path):
     jobs, settings, root, path = _setup(tmp_path, cbr=True)
-    _save(settings, write_mode=True, convert_cbr=True, remove_cbr_source=False)
+    _save(settings, processing_mode="write", convert_cbr=True, remove_cbr_source=False)
     _settle(jobs)
     service = ForgeTagJobService(jobs, settings)
     service.enqueue_confirmed("comics", path.name, CONFIRMATION)

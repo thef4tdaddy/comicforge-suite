@@ -24,7 +24,7 @@ from typing import Any, Literal
 
 from comicforge.core import archive, scheduling
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 MAX_JSON = 64 * 1024
 ARCHIVES = {".cbz", ".cbr"}
 JobMode = Literal["preview", "write"]
@@ -49,11 +49,13 @@ SCHEMA = (
         created REAL NOT NULL, available REAL NOT NULL, updated REAL NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL,
         owner TEXT, cancel_requested INTEGER NOT NULL DEFAULT 0,
-        result TEXT, error TEXT
+        result TEXT, error TEXT, idempotency_key TEXT
     )""",
     """CREATE UNIQUE INDEX one_running_per_archive ON jobs(resource)
         WHERE status = 'running'""",
     "CREATE INDEX eligible_jobs ON jobs(status, available, created)",
+    """CREATE UNIQUE INDEX unique_job_idempotency_key ON jobs(idempotency_key)
+        WHERE idempotency_key IS NOT NULL""",
     """CREATE TABLE publication_events (
         job_id TEXT PRIMARY KEY REFERENCES jobs(id), library_id TEXT NOT NULL,
         relative_path TEXT NOT NULL, state TEXT NOT NULL
@@ -153,6 +155,15 @@ class JobStore:
                     db.execute(statement)
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             elif version == 1:
+                db.execute("ALTER TABLE jobs ADD COLUMN idempotency_key TEXT")
+                db.execute(
+                    """CREATE UNIQUE INDEX unique_job_idempotency_key ON jobs(idempotency_key)
+                    WHERE idempotency_key IS NOT NULL"""
+                )
+                db.execute("ALTER TABLE jobs ADD COLUMN settings_revision INTEGER")
+                db.execute(SCHEMA[-1])
+                db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            elif version == 2:
                 db.execute("ALTER TABLE jobs ADD COLUMN settings_revision INTEGER")
                 db.execute(SCHEMA[-1])
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
@@ -340,6 +351,8 @@ class JobStore:
         authorized: bool = False,
         settings_revision: int | None = None,
         max_attempts: int = 3,
+        idempotency_key: str | None = None,
+        settings_pin: Mapping[str, Any] | None = None,
     ) -> Job:
         if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", kind):
             raise ValueError("Invalid job kind")
@@ -356,12 +369,24 @@ class JobStore:
             raise ValueError("Invalid job mode or retry limit")
         if mode == "write" and authorized is not True:
             raise PermissionError("Write jobs require explicit authorization")
+        if idempotency_key is not None and (
+            not isinstance(idempotency_key, str)
+            or not re.fullmatch(r"[a-f0-9]{64}", idempotency_key)
+        ):
+            raise ValueError("Invalid job idempotency key")
         root = self.library_root(library_id)
         path, relative = _relative(root, relative_path)
         expected = scheduling.fingerprint(path)
         resource = unicodedata.normalize("NFC", str(path)).casefold()
         job_id = uuid.uuid4().hex
         now = self.clock()
+        job_payload = dict(payload)
+        if "__settings_pin" in job_payload:
+            raise ValueError("Reserved settings pin key")
+        if settings_pin is not None:
+            job_payload["__settings_pin"] = dict(settings_pin)
+        serialized_payload = _json(job_payload)
+        expected_json = _json(asdict(expected))
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if settings_revision is not None:
@@ -371,9 +396,60 @@ class JobStore:
                 if (
                     settings is None
                     or settings["revision"] != settings_revision
-                    or json.loads(settings["data"]).get("write_mode") is not True
+                    or json.loads(settings["data"]).get("processing_mode") != "write"
                 ):
                     raise ValueError("Write settings are not saved at the requested revision")
+            if settings_pin is not None:
+                current = self._settings_snapshot(db)
+                identities = (
+                    {
+                        name: current["settings"][name]["confirmed_identity"]
+                        for name in ("kapowarr", "kavita")
+                        if current["settings"][name]["confirmed_identity"] is not None
+                    }
+                    if current
+                    else {}
+                )
+                if (
+                    current is None
+                    or current["revision"] != settings_pin.get("revision")
+                    or current["settings"] != settings_pin.get("settings")
+                    or identities != settings_pin.get("confirmed_identities")
+                    or settings_pin.get("library_id") != library_id
+                    or settings_pin.get("library_root") != str(root)
+                ):
+                    raise RuntimeError("Settings changed before job was queued")
+            elif mode == "write":
+                current = self._settings_snapshot(db)
+                if current is not None:
+                    identities = {
+                        name: current["settings"][name]["confirmed_identity"]
+                        for name in ("kapowarr", "kavita")
+                        if current["settings"][name]["confirmed_identity"] is not None
+                    }
+                    job_payload["__settings_pin"] = {
+                        "revision": current["revision"],
+                        "settings": current["settings"],
+                        "library_id": library_id,
+                        "library_root": str(root),
+                        "confirmed_identities": identities,
+                    }
+                    serialized_payload = _json(job_payload)
+            if idempotency_key is not None:
+                existing = db.execute(
+                    "SELECT * FROM jobs WHERE idempotency_key=?", (idempotency_key,)
+                ).fetchone()
+                if existing is not None:
+                    if (
+                        existing["library_id"] != library_id
+                        or existing["relative_path"] != relative
+                        or existing["kind"] != kind
+                        or existing["mode"] != mode
+                        or existing["payload"] != serialized_payload
+                        or existing["expected"] != expected_json
+                    ):
+                        raise ValueError("Job idempotency key was reused for different work")
+                    return self._job(existing)
             if mode == "write":
                 current = db.execute(
                     """SELECT status,fingerprint FROM inventory
@@ -388,8 +464,9 @@ class JobStore:
                     raise ValueError("Write source is not settled; scan again")
             db.execute(
                 """INSERT INTO jobs(id,library_id,relative_path,resource,kind,mode,payload,
-                expected,settings_revision,status,created,available,updated,max_attempts)
-                VALUES (?,?,?,?,?,?,?,?,?,'queued',?,?,?,?)""",
+                expected,settings_revision,status,created,available,updated,max_attempts,
+                idempotency_key)
+                VALUES (?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?)""",
                 (
                     job_id,
                     library_id,
@@ -397,16 +474,69 @@ class JobStore:
                     resource,
                     kind,
                     mode,
-                    _json(dict(payload)),
-                    _json(asdict(expected)),
+                    serialized_payload,
+                    expected_json,
                     settings_revision,
                     now,
                     now,
                     now,
                     max_attempts,
+                    idempotency_key,
                 ),
             )
         return self.get(job_id)
+
+    @staticmethod
+    def _settings_snapshot(db) -> dict[str, Any] | None:
+        try:
+            row = db.execute("SELECT revision,data FROM settings WHERE singleton=1").fetchone()
+        except sqlite3.OperationalError:
+            return None
+        if row is None:
+            return None
+        from comicforge.core.settings import Library, RuntimeSettings
+
+        config = RuntimeSettings.model_validate_json(row["data"])
+        libraries = db.execute("SELECT id,root FROM libraries ORDER BY id").fetchall()
+        configured = {library.id: library for library in config.libraries}
+        config.libraries = [
+            configured[item["id"]].model_copy(update={"root": item["root"]})
+            if item["id"] in configured
+            else Library(id=item["id"], root=item["root"])
+            for item in libraries
+        ]
+        return {
+            "revision": row["revision"],
+            "settings": config.model_dump(mode="json"),
+        }
+
+    def settings_pin_is_current(self, job: Job) -> bool:
+        if job.mode != "write" or "__settings_pin" not in job.payload:
+            return True
+        pin = job.payload["__settings_pin"]
+        if not isinstance(pin, dict):
+            return False
+        with self._connect() as db:
+            current = self._settings_snapshot(db)
+            root = db.execute("SELECT root FROM libraries WHERE id=?", (job.library_id,)).fetchone()
+        identities = (
+            {
+                name: current["settings"][name]["confirmed_identity"]
+                for name in ("kapowarr", "kavita")
+                if current["settings"][name]["confirmed_identity"] is not None
+            }
+            if current
+            else {}
+        )
+        return bool(
+            current
+            and root
+            and current["revision"] == pin.get("revision")
+            and current["settings"] == pin.get("settings")
+            and identities == pin.get("confirmed_identities")
+            and root["root"] == pin.get("library_root")
+            and pin.get("library_id") == job.library_id
+        )
 
     @staticmethod
     def _job(row: sqlite3.Row) -> Job:
@@ -528,7 +658,7 @@ class JobStore:
         if (
             row is None
             or row["revision"] != revision
-            or json.loads(row["data"]).get("write_mode") is not True
+            or json.loads(row["data"]).get("processing_mode") != "write"
         ):
             raise ReviewJob("Saved write settings changed; review the job again")
 
@@ -556,17 +686,32 @@ class JobStore:
                 (job.id, job.library_id, job.relative_path, now, now),
             )
 
-    def _claim(self, owner: str) -> Job | None:
+    def _claim(self, owner: str, kinds: tuple[str, ...] | None = None) -> Job | None:
+        if kinds is not None and (
+            not isinstance(kinds, tuple)
+            or not kinds
+            or any(
+                not isinstance(kind, str) or not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", kind)
+                for kind in kinds
+            )
+        ):
+            raise ValueError("Invalid job kind filter")
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             now = self.clock()
+            kind_filter = ""
+            values: tuple[Any, ...] = (now,)
+            if kinds is not None:
+                kind_filter = "AND candidate.kind IN (" + ",".join("?" for _ in kinds) + ")"
+                values += kinds
             row = db.execute(
-                """SELECT * FROM jobs AS candidate
+                f"""SELECT * FROM jobs AS candidate
                 WHERE status='queued' AND available<=? AND attempts<max_attempts
+                {kind_filter}
                 AND NOT EXISTS(SELECT 1 FROM jobs active
                     WHERE active.resource=candidate.resource AND active.status='running')
                 ORDER BY created,id LIMIT 1""",
-                (now,),
+                values,
             ).fetchone()
             if row is None:
                 return None
@@ -630,6 +775,8 @@ class JobContext:
         return self.store.archive_state
 
     def safe_point(self) -> None:
+        if not self.store.settings_pin_is_current(self.job):
+            raise ReviewJob("Runtime settings changed while queued")
         if self.store.get(self.job.id).cancel_requested:
             raise CancelledJob
 
@@ -676,19 +823,26 @@ class Worker:
         self.owner = owner
         self.active = True
 
-    def claim(self) -> Job | None:
+    def claim(self, *, kinds: tuple[str, ...] | None = None) -> Job | None:
         if not self.active:
             raise RuntimeError("Worker session ended")
-        return self.store._claim(self.owner)
+        return self.store._claim(self.owner, kinds)
 
-    def run_one(self, handlers: Mapping[str, Callable[[JobContext], JobOutcome]]) -> Job | None:
-        job = self.claim()
+    def run_one(
+        self,
+        handlers: Mapping[str, Callable[[JobContext], JobOutcome]],
+        *,
+        kinds: tuple[str, ...] | None = None,
+    ) -> Job | None:
+        job = self.claim(kinds=kinds)
         if job is None:
             return None
         context = None
         try:
             root = self.store.library_root(job.library_id)
             path, _ = _relative(root, job.relative_path)
+            if not self.store.settings_pin_is_current(job):
+                raise ReviewJob("Runtime settings changed while queued")
             if scheduling.fingerprint(path) != job.expected:
                 raise ReviewJob("Source changed while queued")
             context = JobContext(self.store, job, root, path)
