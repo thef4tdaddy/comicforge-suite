@@ -6,6 +6,9 @@ on:
       - develop
       - main
 
+  push:
+    branches: [develop]
+
 permissions:
   contents: read
 
@@ -13,7 +16,17 @@ jobs:
   checks:
     runs-on: ubuntu-latest
     steps:
+      - name: Select Git object format
+        shell: bash
+        run: |
+          if [[ ${#GITHUB_SHA} == 64 ]]; then
+            echo 'GIT_DEFAULT_HASH=sha256' >> "$GITHUB_ENV"
+          fi
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          # Explicit named ref avoids treating a SHA-256 commit ID as a branch.
+          ref: ${{ github.ref }}
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
@@ -21,6 +34,9 @@ jobs:
         run: python -m pip install --editable "backend[dev]"
       - name: Verify package imports
         run: python -c "import comicforge; import comicforge.core"
+      - name: Run pytest
+        working-directory: backend
+        run: python -m pytest
       - name: Check Ruff lint
         working-directory: backend
         run: python -m ruff check .
