@@ -131,11 +131,12 @@ def _read_regular_json(path: Path) -> tuple[Any, str]:
 
 def _parse_history_artifact(
     data: Any,
-) -> tuple[str | None, list[dict[str, Any]], int, list[Any]]:
+) -> tuple[str | None, list[dict[str, Any]], int, list[tuple[str | None, Any]], int, int]:
     """Parse real legacy historical-log.json object shape (or legacy list fixture).
 
-    Real retention.py writes an object with keys:
-      schema, scope, candidates, records, restorations
+    Real kapowarr-tagger retention.py writes an object with keys:
+      schema, scope, candidates, records, restorations (dict),
+      and optionally notification_outbox (dict) and pending_scan_libraries (list).
     """
     if isinstance(data, dict):
         schema = data.get("schema")
@@ -144,22 +145,39 @@ def _parse_history_artifact(
         scope = data.get("scope") if isinstance(data.get("scope"), str) else None
         records = data.get("records", [])
         candidates = data.get("candidates", {})
-        restorations = data.get("restorations", [])
+        raw_restorations = data.get("restorations", {})
+        outbox = data.get("notification_outbox", {})
+        pending_scan_libs = data.get("pending_scan_libraries", [])
         if (
             not isinstance(records, list)
             or any(not isinstance(r, dict) for r in records)
             or not isinstance(candidates, dict)
-            or not isinstance(restorations, list)
+            or not isinstance(raw_restorations, (dict, list))
+            or not isinstance(outbox, dict)
+            or not isinstance(pending_scan_libs, list)
         ):
             raise ValueError("Invalid legacy historical-log.json object shape")
-        return scope, records, len(candidates), restorations
+        if isinstance(raw_restorations, dict):
+            restorations: list[tuple[str | None, Any]] = [
+                (k, v) for k, v in raw_restorations.items()
+            ]
+        else:
+            restorations = [(None, v) for v in raw_restorations]
+        return (
+            scope,
+            records,
+            len(candidates),
+            restorations,
+            len(outbox),
+            len(pending_scan_libs),
+        )
     if isinstance(data, list) and all(isinstance(r, dict) for r in data):
-        return None, data, 0, []
+        return None, data, 0, [], 0, 0
     raise ValueError("Invalid legacy historical-log.json")
 
 
 def _extract_history_record(entry: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Normalize a legacy historical-log record safely; never raise on malformed IDs."""
+    """Normalize a legacy historical-log record safely; supports nested retention.py objects."""
     sha = entry.get("sha256") or entry.get("file_sha256")
     cv_vol = entry.get("comicvine_volume_id")
     cv_iss = entry.get("comicvine_issue_id")
@@ -170,8 +188,49 @@ def _extract_history_record(entry: Mapping[str, Any]) -> dict[str, Any] | None:
     sessions = entry.get("series_reading_history")
     if sessions is None:
         sessions = entry.get("sessions", [])
-    kav_series = _non_negative_int(entry.get("kavita_series_id"))
-    kav_chapter = _non_negative_int(entry.get("kavita_chapter_id"))
+
+    # Extract Kavita series ID from flat field or nested retention.py `series: {"id": ...}`.
+    if "kavita_series_id" in entry:
+        kav_series = _non_negative_int(entry.get("kavita_series_id"))
+    elif "series" in entry and entry["series"] is not None:
+        if not isinstance(entry["series"], dict):
+            return None
+        kav_series = _non_negative_int(entry["series"].get("id"))
+    else:
+        kav_series = 0
+
+    # Extract Kavita chapter ID from flat field or nested retention.py `chapter: {"id": ...}`.
+    if "kavita_chapter_id" in entry:
+        kav_chapter = _non_negative_int(entry.get("kavita_chapter_id"))
+    elif "chapter" in entry and entry["chapter"] is not None:
+        if not isinstance(entry["chapter"], dict):
+            return None
+        kav_chapter = _non_negative_int(entry["chapter"].get("id"))
+    else:
+        kav_chapter = 0
+
+    # Extract file path without stringifying nested `file: {"id": ..., "filepath": ...}` dicts.
+    if isinstance(entry.get("relative_path"), str):
+        rel_path = entry["relative_path"]
+    elif "file" in entry and entry["file"] is not None:
+        raw_file = entry["file"]
+        if isinstance(raw_file, str):
+            rel_path = raw_file
+        elif isinstance(raw_file, dict):
+            fp = raw_file.get("filepath")
+            if fp is None:
+                fp = raw_file.get("filePath")
+            if fp is None:
+                rel_path = ""
+            elif isinstance(fp, str):
+                rel_path = fp
+            else:
+                return None
+        else:
+            return None
+    else:
+        rel_path = ""
+
     if (
         not isinstance(sha, str)
         or not sha
@@ -201,7 +260,7 @@ def _extract_history_record(entry: Mapping[str, Any]) -> dict[str, Any] | None:
         "comicvine_volume_id": cv_vol,
         "comicvine_issue_id": cv_iss,
         "issue_number": str(issue_num),
-        "relative_path": str(entry.get("relative_path") or entry.get("file") or ""),
+        "relative_path": rel_path,
         "kavita_series_id": kav_series,
         "kavita_chapter_id": kav_chapter,
         "sessions": sessions,
@@ -214,12 +273,18 @@ def _extract_history_record(entry: Mapping[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def _extract_restoration_record(entry: Any) -> dict[str, Any] | None:
-    """Validate and canonicalize a legacy restoration record for lossless archival."""
-    if not isinstance(entry, dict) or not entry:
-        return None
+def _extract_restoration_record(rest_key: str | None, entry: Any) -> dict[str, Any] | None:
+    """Validate and canonicalize a legacy restoration record (dict entry or list item)."""
+    if rest_key is not None:
+        if not isinstance(rest_key, str) or not rest_key or not isinstance(entry, dict):
+            return None
+        payload: Any = {"key": rest_key, "value": entry}
+    else:
+        if not isinstance(entry, dict) or not entry:
+            return None
+        payload = entry
     try:
-        raw_json = _canonical_json(entry)
+        raw_json = _canonical_json(payload)
     except (TypeError, ValueError):
         return None
     return {
@@ -272,7 +337,9 @@ class _LoadedBundle:
     history_scope: str | None
     history_records: list[dict[str, Any]]
     history_candidates_count: int
-    history_restorations: list[Any]
+    history_restorations: list[tuple[str | None, Any]]
+    history_outbox_count: int
+    history_pending_scan_libraries_count: int
     source_hashes: dict[str, str]
     proposed_numeric_settings: dict[str, int]
     invalid_numeric_settings: list[str]
@@ -503,7 +570,9 @@ class LegacyMigrationImporter:
         history_scope: str | None = None
         history_records: list[dict[str, Any]] = []
         history_candidates_count = 0
-        history_restorations: list[Any] = []
+        history_restorations: list[tuple[str | None, Any]] = []
+        history_outbox_count = 0
+        history_pending_scan_libraries_count = 0
         if history_file is not None:
             hist_data, hist_hash = _read_regular_json(history_file)
             (
@@ -511,6 +580,8 @@ class LegacyMigrationImporter:
                 history_records,
                 history_candidates_count,
                 history_restorations,
+                history_outbox_count,
+                history_pending_scan_libraries_count,
             ) = _parse_history_artifact(hist_data)
             hashes["history"] = hist_hash
 
@@ -535,6 +606,8 @@ class LegacyMigrationImporter:
             history_records=history_records,
             history_candidates_count=history_candidates_count,
             history_restorations=history_restorations,
+            history_outbox_count=history_outbox_count,
+            history_pending_scan_libraries_count=history_pending_scan_libraries_count,
             source_hashes=hashes,
             proposed_numeric_settings=proposed_numeric,
             invalid_numeric_settings=invalid_numeric,
@@ -579,8 +652,8 @@ class LegacyMigrationImporter:
 
         valid_restorations = 0
         malformed_restorations = 0
-        for raw_rest in bundle.history_restorations:
-            if _extract_restoration_record(raw_rest) is None:
+        for rest_key, raw_rest in bundle.history_restorations:
+            if _extract_restoration_record(rest_key, raw_rest) is None:
                 malformed_restorations += 1
             else:
                 valid_restorations += 1
@@ -625,6 +698,8 @@ class LegacyMigrationImporter:
             "history_restorations_found": len(bundle.history_restorations),
             "history_restorations_valid": valid_restorations,
             "history_restorations_malformed": malformed_restorations,
+            "history_notification_outbox_found": bundle.history_outbox_count,
+            "history_pending_scan_libraries_found": bundle.history_pending_scan_libraries_count,
             "unsupported_fields": bundle.unsupported_fields,
             "external_artifacts_note": EXTERNAL_ARTIFACTS_NOTE,
             "rollback_limitations": ROLLBACK_LIMITATIONS,
@@ -716,8 +791,8 @@ class LegacyMigrationImporter:
                 else:
                     hist_verified += 1
 
-            for idx, raw_rest in enumerate(bundle.history_restorations):
-                parsed_r = _extract_restoration_record(raw_rest)
+            for idx, (rest_key, raw_rest) in enumerate(bundle.history_restorations):
+                parsed_r = _extract_restoration_record(rest_key, raw_rest)
                 if parsed_r is None:
                     rest_malformed += 1
                     continue
@@ -790,6 +865,10 @@ class LegacyMigrationImporter:
                 "reading_sessions": sessions_found,
                 "restorations": len(bundle.history_restorations),
                 "candidates_held_for_review": bundle.history_candidates_count,
+                "notification_outbox_held_for_review": bundle.history_outbox_count,
+                "pending_scan_libraries_held_for_review": (
+                    bundle.history_pending_scan_libraries_count
+                ),
                 "pending_refreshes": len(bundle.state.get("pending_refresh", [])),
                 "pending_folders": len(bundle.state.get("pending_folders", [])),
                 "discord_dedupe_entries": len(valid_discord),
@@ -831,6 +910,8 @@ class LegacyMigrationImporter:
             held_for_review={
                 "unverified_done": sum("done" in v for v in files.values()),
                 "candidates": bundle.history_candidates_count,
+                "notification_outbox": bundle.history_outbox_count,
+                "pending_scan_libraries": bundle.history_pending_scan_libraries_count,
                 "pending_refreshes": len(bundle.state.get("pending_refresh", [])),
                 "pending_folders": len(bundle.state.get("pending_folders", [])),
                 "pending_scan": 1 if bundle.state.get("pending_scan", False) else 0,
@@ -930,6 +1011,16 @@ class LegacyMigrationImporter:
         if bundle.history_candidates_count:
             review_items.append(
                 f"{bundle.history_candidates_count} legacy retention countdowns held for review"
+            )
+        if bundle.history_outbox_count:
+            review_items.append(
+                f"{bundle.history_outbox_count} legacy retention notification outbox entries "
+                "held for review"
+            )
+        if bundle.history_pending_scan_libraries_count:
+            review_items.append(
+                f"{bundle.history_pending_scan_libraries_count} legacy pending Kavita library "
+                "scans held for review"
             )
         if bundle.state.get("pending_scan", False):
             review_items.append("legacy_pending_scan_requires_manual_reconcile")
@@ -1201,8 +1292,8 @@ class LegacyMigrationImporter:
                 )
 
             # Preserve legacy restoration records losslessly without synthesizing Kavita sessions.
-            for idx, raw_rest in enumerate(bundle.history_restorations):
-                parsed_r = _extract_restoration_record(raw_rest)
+            for idx, (rest_key, raw_rest) in enumerate(bundle.history_restorations):
+                parsed_r = _extract_restoration_record(rest_key, raw_rest)
                 if parsed_r is None:
                     review_items.append(f"restoration_entry_{idx}_malformed_held_for_review")
                     continue
@@ -1347,6 +1438,7 @@ def format_verification_summary(report: LegacyVerificationReport) -> str:
         f"  Discord dedupe: expected={d['expected']} verified={d['verified']} "
         f"missing={d['missing']} conflicting={d['conflicting']} malformed={d['malformed']}\n"
         f"  Held for review: done={held['unverified_done']} candidates={held['candidates']} "
+        f"outbox={held['notification_outbox']} scan_libs={held['pending_scan_libraries']} "
         f"refreshes={held['pending_refreshes']} folders={held['pending_folders']} "
         f"pending_scan={held['pending_scan']}"
     )

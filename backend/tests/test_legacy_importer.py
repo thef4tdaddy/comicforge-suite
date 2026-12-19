@@ -523,3 +523,155 @@ def test_atomic_rollback_and_cli_exit_codes(tmp_path, capsys):
     )
     assert rc_ver == 0
     assert json.loads(capsys.readouterr().out)["overall_status"] == "verified"
+
+
+def test_actual_kapowarr_tagger_nested_schema_dict_restorations_outbox_and_scans(tmp_path):
+    """Representative fixture matching actual kapowarr-tagger/retention.py historical-log.json."""
+    lib_root = tmp_path / "comics"
+    lib_root.mkdir()
+    src = tmp_path / "legacy"
+    src.mkdir()
+
+    state_file = src / "state.json"
+    state_file.write_text(
+        json.dumps(
+            {"files": {}, "pending_refresh": [], "pending_folders": [], "pending_scan": False}
+        ),
+        encoding="utf-8",
+    )
+    discord_file = src / "discord-state.json"
+    discord_file.write_text(json.dumps({"events": {"evt-real": "sig-1"}}), encoding="utf-8")
+
+    # Exact top-level and nested record shape produced by kapowarr-tagger/retention.py!
+    history_file = src / "historical-log.json"
+    history_file.write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "scope": "f" * 64,
+                "candidates": {
+                    "123:9002": {
+                        "since": 1700000000.0,
+                        "marker": {"chapter_id": 102, "file": "/comics/Series A/issue2.cbz"},
+                        "notice_token": "tok-1",
+                        "notice_stages": ["preview:countdown_started"],
+                    }
+                },
+                "records": [
+                    {
+                        "id": "rec-uuid-1",
+                        "identity": "123:9001",
+                        "sha256": "a" * 64,
+                        "exported_at": 1700100000.0,
+                        "completed_observed_at": 1697500000.0,
+                        "series": {"id": 10, "libraryId": 2, "name": "Series A"},
+                        "chapter": {
+                            "id": 101,
+                            "pages": 24,
+                            "pagesRead": 24,
+                            "files": [{"filePath": "/kavita/comics/Series A/issue1.cbz"}],
+                        },
+                        "file": {"id": 55, "filepath": "/comics/Series A/issue1.cbz"},
+                        "comicvine_volume_id": 123,
+                        "comicvine_issue_id": 9001,
+                        "kapowarr_volume": {
+                            "id": 1,
+                            "title": "Series A",
+                            "year": 2024,
+                            "comicvine_id": 123,
+                        },
+                        "kapowarr_issue": {
+                            "id": 20,
+                            "issue_number": "1",
+                            "title": "Issue One",
+                            "date": "2024-01-01",
+                            "comicvine_id": 9001,
+                        },
+                        "series_reading_history": [{"sessionId": 1, "pagesRead": 24}],
+                        "outcome": "deleted",
+                        "events": [],
+                        "deleted_at": 1700100005.0,
+                    }
+                ],
+                "restorations": {"123:9001:101:12345": {"time": 1700500000.0, "chapter_id": 101}},
+                "notification_outbox": {
+                    "deleted:rec-uuid-1": {
+                        "file": "issue1.cbz",
+                        "status": "deleted",
+                        "mode": "write",
+                    }
+                },
+                "pending_scan_libraries": [2],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    jobs = JobStore(tmp_path / "state")
+    settings = SettingsStore(jobs)
+    importer = LegacyMigrationImporter(jobs, settings)
+
+    # 1. Preview accepts dict restorations, nested records, outbox & pending_scan_libraries!
+    prev = importer.preview(
+        state_file, {}, discord_state_file=discord_file, history_file=history_file
+    )
+    assert prev["history_records_found"] == 1
+    assert prev["history_records_valid"] == 1
+    assert prev["history_records_malformed"] == 0
+    assert prev["history_restorations_found"] == 1
+    assert prev["history_restorations_valid"] == 1
+    assert prev["history_candidates_found"] == 1
+    assert prev["history_notification_outbox_found"] == 1
+    assert prev["history_pending_scan_libraries_found"] == 1
+
+    # 2. Apply & verify normalize nested series/chapter/file cleanly and archive losslessly!
+    mapping = LegacyLibraryMapping(
+        library_id="comics",
+        comicforge_root=lib_root,
+        kapowarr_root="/comics",
+        kavita_root="/kavita/comics",
+        kapowarr_url="http://kapowarr.invalid",
+        kavita_url="http://kavita.invalid",
+        kapowarr_confirmed_identity="kap-1",
+        kavita_confirmed_identity="kav-1",
+    )
+    res = importer.import_legacy(
+        state_file, {}, mapping, discord_state_file=discord_file, history_file=history_file
+    )
+    assert res.verification.overall_status == "verified"
+    assert res.history_records_imported == 1
+    assert res.verification.restorations["inserted"] == 1
+    assert res.verification.restorations["verified"] == 1
+    assert res.verification.held_for_review["notification_outbox"] == 1
+    assert res.verification.held_for_review["pending_scan_libraries"] == 1
+    assert any("notification outbox" in item for item in res.review_items)
+    assert any("pending Kavita library scans" in item for item in res.review_items)
+
+    # Verify normalized retention_history row did NOT stringify file dict and got real Kavita IDs!
+    exported = importer.retention.export_reading_history()
+    assert len(exported) == 1
+    assert exported[0]["kavita_series_id"] == 10
+    assert exported[0]["kavita_chapter_id"] == 101
+    assert exported[0]["relative_path"] == "/comics/Series A/issue1.cbz"
+    assert exported[0]["deleted_at"] == 1700100005.0
+
+    # Verify lossless archival of dict restoration (both key and value preserved) and nested record!
+    with jobs._connect() as db:
+        rest_row = db.execute("SELECT raw_json FROM legacy_restorations_archive").fetchone()
+        hist_row = db.execute("SELECT raw_json FROM legacy_history_archive").fetchone()
+    assert json.loads(rest_row["raw_json"]) == {
+        "key": "123:9001:101:12345",
+        "value": {"chapter_id": 101, "time": 1700500000.0},
+    }
+    assert json.loads(hist_row["raw_json"])["completed_observed_at"] == 1697500000.0
+
+    # 3. Standalone verify & idempotent repeat import both succeed cleanly!
+    ver = importer.verify_import(
+        state_file, {}, mapping, discord_state_file=discord_file, history_file=history_file
+    )
+    assert ver.overall_status == "verified"
+    retry = importer.import_legacy(
+        state_file, {}, mapping, discord_state_file=discord_file, history_file=history_file
+    )
+    assert retry.already_imported is True
+    assert retry.verification.overall_status == "verified"
