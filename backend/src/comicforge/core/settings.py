@@ -17,8 +17,20 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, m
 
 from comicforge.core.jobs import JobStore
 
-SecretName = Literal["kapowarr_api_key", "kavita_api_key", "comicvine_api_key", "discord_webhook"]
-SECRET_NAMES = ("kapowarr_api_key", "kavita_api_key", "comicvine_api_key", "discord_webhook")
+SecretName = Literal[
+    "kapowarr_api_key",
+    "kavita_api_key",
+    "comicvine_api_key",
+    "discord_webhook",
+    "webhook_token",
+]
+SECRET_NAMES = (
+    "kapowarr_api_key",
+    "kavita_api_key",
+    "comicvine_api_key",
+    "discord_webhook",
+    "webhook_token",
+)
 
 
 class StrictModel(BaseModel):
@@ -99,7 +111,7 @@ class ModuleEnablement(StrictModel):
 
 
 class RetentionSettings(StrictModel):
-    mode: Literal["off", "quarantine", "delete"] = "off"
+    mode: Literal["off", "preview", "write"] = "off"
     minimum_age_days: Annotated[int, Field(ge=1, le=36500)] = 30
 
 

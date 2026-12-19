@@ -32,7 +32,7 @@
     modules: Modules;
     discord_enabled: boolean;
     retention: {
-      mode: 'off' | 'quarantine' | 'delete';
+      mode: 'off' | 'preview' | 'write';
       minimum_age_days: number;
     };
     kapowarr: Integration;
@@ -42,7 +42,8 @@
     | 'kapowarr_api_key'
     | 'kavita_api_key'
     | 'comicvine_api_key'
-    | 'discord_webhook';
+    | 'discord_webhook'
+    | 'webhook_token';
   type Snapshot = {
     revision: number;
     settings: Config;
@@ -56,6 +57,7 @@
     { key: 'kavita_api_key', label: 'Kavita API key' },
     { key: 'comicvine_api_key', label: 'ComicVine API key' },
     { key: 'discord_webhook', label: 'Discord webhook URL' },
+    { key: 'webhook_token', label: 'Webhook token' },
   ];
   let token = $state('');
   let data = $state<Snapshot | null>(null);
@@ -100,6 +102,7 @@
       data = (await response.json()) as Snapshot;
       savedSettings = JSON.stringify(data.settings);
       pending = {};
+      volumeIds = {};
     } catch {
       data = null;
       notice =
@@ -152,6 +155,7 @@
       data = (await response.json()) as Snapshot;
       savedSettings = JSON.stringify(data.settings);
       pending = {};
+      volumeIds = {};
       notice = 'Settings saved.';
     } catch {
       notice = 'Could not save settings. No success was confirmed.';
@@ -231,10 +235,13 @@
           typeof parsed.settings.discord_enabled !== 'boolean') ||
         (parsed.settings.modules !== undefined &&
           (!parsed.settings.modules ||
-            typeof parsed.settings.modules !== 'object')) ||
+            typeof parsed.settings.modules !== 'object' ||
+            Object.values(parsed.settings.modules).some(
+              (value) => typeof value !== 'boolean',
+            ))) ||
         (parsed.settings.retention !== undefined &&
           (!parsed.settings.retention ||
-            !['off', 'quarantine', 'delete'].includes(
+            !['off', 'preview', 'write'].includes(
               parsed.settings.retention.mode,
             ) ||
             !Number.isInteger(parsed.settings.retention.minimum_age_days)))
@@ -254,11 +261,8 @@
         kapowarr: { ...defaults.kapowarr, ...imported.kapowarr },
         kavita: { ...defaults.kavita, ...imported.kavita },
         modules: {
-          forgetag: false,
-          forgeoptimize: false,
-          forgeaudit: false,
-          forgelists: false,
-          forgesync: false,
+          ...defaults.modules,
+          ...imported.modules,
         },
         processing_mode: 'preview',
         remove_cbr_source: false,
@@ -326,13 +330,21 @@
           <strong>{library.id}</strong><code>ComicForge: {library.root}</code>
           <label>
             Kapowarr path root <input
-              bind:value={library.kapowarr_root}
+              value={library.kapowarr_root ?? ''}
+              oninput={(event) => {
+                const value = event.currentTarget.value.trim();
+                library.kapowarr_root = value || null;
+              }}
               placeholder="/kapowarr/comics"
             />
           </label>
           <label>
             Kavita path root <input
-              bind:value={library.kavita_root}
+              value={library.kavita_root ?? ''}
+              oninput={(event) => {
+                const value = event.currentTarget.value.trim();
+                library.kavita_root = value || null;
+              }}
               placeholder="/kavita/comics"
             />
           </label>
@@ -459,8 +471,8 @@
         Retention mode
         <select bind:value={data.settings.retention.mode}>
           <option value="off">Off</option>
-          <option value="quarantine">Quarantine</option>
-          <option value="delete">Delete</option>
+          <option value="preview">Preview only</option>
+          <option value="write">Write</option>
         </select>
       </label>
       <label>
@@ -496,7 +508,11 @@
           <label>
             Confirmed account identity (optional)
             <input
-              bind:value={data.settings[service].confirmed_identity}
+              value={data.settings[service].confirmed_identity ?? ''}
+              oninput={(event) => {
+                const value = event.currentTarget.value.trim();
+                data!.settings[service].confirmed_identity = value || null;
+              }}
               placeholder="Confirm this identity against the connected service"
             />
           </label>

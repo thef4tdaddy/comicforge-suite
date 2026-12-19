@@ -17,7 +17,8 @@ COMICFORGE_STATE_DIR is the optional bootstrap state volume (default
 the service restricts the state directory to owner-only access. Existing
 COMICFORGE_LOG_LEVEL remains a deployment logging override. Optional
 COMICFORGE_SECRETS_DIR points to pre-mounted secret files named
-kapowarr_api_key, kavita_api_key, comicvine_api_key and discord_webhook.
+kapowarr_api_key, kavita_api_key, comicvine_api_key, discord_webhook and
+webhook_token.
 External values override stored values and are shown as read-only. No
 per-feature environment variables are required for the settings implemented here.
 
@@ -47,8 +48,9 @@ with a null interval. Polling, settling, concurrency and module enablement are
 saved defaults; they do not start background processing.
 
 The settings contract persists preview/write preference, CBR conversion and
-source removal as separate options, Discord enablement, module flags, and
-retention mode/age (retention defaults to off). Source removal requires CBR
+source removal as separate options, Discord enablement, server-side webhook
+token secret, module flags, and retention mode/age (off/preview/write;
+retention defaults to off). Source removal requires CBR
 conversion to be enabled. These preferences are not an execution mechanism:
 no automatic processing, live library writes, notifications, or retention runs
 are started by saving settings. Every write job still requires explicit

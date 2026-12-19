@@ -374,6 +374,22 @@ class JobStore:
                     or settings_pin.get("library_root") != str(root)
                 ):
                     raise RuntimeError("Settings changed before job was queued")
+            elif mode == "write":
+                current = self._settings_snapshot(db)
+                if current is not None:
+                    identities = {
+                        name: current["settings"][name]["confirmed_identity"]
+                        for name in ("kapowarr", "kavita")
+                        if current["settings"][name]["confirmed_identity"] is not None
+                    }
+                    job_payload["__settings_pin"] = {
+                        "revision": current["revision"],
+                        "settings": current["settings"],
+                        "library_id": library_id,
+                        "library_root": str(root),
+                        "confirmed_identities": identities,
+                    }
+                    serialized_payload = _json(job_payload)
             if mode == "write":
                 current = db.execute(
                     """SELECT status,fingerprint FROM inventory

@@ -40,13 +40,19 @@ def test_settings_persistence_auth_and_redaction(tmp_path):
         "secrets": {
             "kapowarr_api_key": "secret-test",
             "discord_webhook": "discord-webhook-test",
+            "webhook_token": "webhook-secret-test",
         },
     }
     result = api.put("/api/settings", headers=headers, json=payload)
     assert result.status_code == 200
-    assert "secret-test" not in result.text and "discord-webhook-test" not in result.text
+    assert (
+        "secret-test" not in result.text
+        and "discord-webhook-test" not in result.text
+        and "webhook-secret-test" not in result.text
+    )
     assert result.json()["credentials"]["kapowarr_api_key"] == "configured"
     assert result.json()["credentials"]["discord_webhook"] == "configured"
+    assert result.json()["credentials"]["webhook_token"] == "configured"
     assert JobStore(state).library_root("comics") == library
     api = TestClient(create_app(state_directory=state))
     result = api.get("/api/settings", headers=headers)
@@ -55,11 +61,14 @@ def test_settings_persistence_auth_and_redaction(tmp_path):
     assert result.json()["settings"]["discord_enabled"]
     assert result.json()["settings"]["modules"]["forgetag"]
     assert result.json()["settings"]["retention"]["minimum_age_days"] == 90
-    assert "secret-test" not in api.get("/api/settings/export", headers=headers).text
-    assert "discord-webhook-test" not in api.get("/api/settings/export", headers=headers).text
+    export_text = api.get("/api/settings/export", headers=headers).text
+    assert "secret-test" not in export_text
+    assert "discord-webhook-test" not in export_text
+    assert "webhook-secret-test" not in export_text
     assert api.put("/api/settings", headers=headers, json=payload).status_code == 409
     assert SettingsStore(JobStore(state)).credential("kapowarr_api_key") == "secret-test"
     assert SettingsStore(JobStore(state)).credential("discord_webhook") == "discord-webhook-test"
+    assert SettingsStore(JobStore(state)).credential("webhook_token") == "webhook-secret-test"
     assert state.stat().st_mode & 0o077 == 0
 
 
@@ -293,3 +302,40 @@ def test_write_mode_requires_setting_and_explicit_authorization(tmp_path):
     store.update(SettingsUpdate(revision=current["revision"], settings=config))
     with pytest.raises(PermissionError):
         store.enqueue("comics", "book.cbz", "tag", {}, mode="write")
+
+
+def test_flow_write_jobs_pin_settings_and_pause_on_change(tmp_path):
+    from pydantic import BaseModel
+
+    from comicforge.core.flows import Flow, FlowStore, Plugin, Registry, Step
+
+    class EmptySettings(BaseModel):
+        pass
+
+    state = tmp_path / "state"
+    library = tmp_path / "books"
+    library.mkdir()
+    (library / "book.cbz").write_bytes(b"test archive")
+    jobs = JobStore(state)
+    jobs.register_library("comics", library)
+    store = SettingsStore(jobs)
+    jobs.scan_library("comics", settle=0)
+    jobs.scan_library("comics", settle=0, inspect=False)
+
+    registry = Registry(
+        {"noop_write": Plugin(EmptySettings, lambda ctx, cfg: {"ok": True}, mutates=True)}
+    )
+    flows = FlowStore(jobs, registry)
+    flows.save(Flow(id="tag-flow", version=1, steps=[Step(id="s1", plugin="noop_write")]))
+    flows.assign("comics", "tag-flow", 1)
+
+    job = flows.enqueue("comics", "book.cbz", mode="write", authorized=True)
+    assert "__settings_pin" in job.payload
+    assert job.payload["__settings_pin"]["revision"] == 0
+
+    current = store.snapshot()
+    updated = RuntimeSettings.model_validate(current["settings"]).model_copy(
+        update={"settle_seconds": 120}
+    )
+    store.update(SettingsUpdate(revision=current["revision"], settings=updated))
+    assert jobs.get(job.id).status == "review"
