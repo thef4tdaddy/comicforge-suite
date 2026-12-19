@@ -2,22 +2,39 @@
   import { resolve } from '$app/paths';
   import { onMount } from 'svelte';
   import logo from '../../../assets/comicforge.svg';
-  import { fetchBackendStatus, type BackendVersion } from '../lib/backend';
+  import {
+    BackendConnectionError,
+    fetchBackendStatus,
+    type BackendReadiness,
+    type BackendStatus,
+  } from '../lib/backend';
 
-  type ConnectionState = 'checking' | 'connected' | 'unavailable';
+  type ConnectionState =
+    'checking' | 'connected' | 'degraded' | 'not_ready' | 'unavailable';
 
   let connectionState = $state<ConnectionState>('checking');
-  let backend = $state<BackendVersion | null>(null);
+  let backend = $state<BackendStatus | null>(null);
+  let failedReadiness = $state<BackendReadiness | null>(null);
 
   async function refreshBackend() {
     connectionState = 'checking';
     backend = null;
+    failedReadiness = null;
 
     try {
-      backend = await fetchBackendStatus();
-      connectionState = 'connected';
-    } catch {
-      connectionState = 'unavailable';
+      const status = await fetchBackendStatus();
+      backend = status;
+      connectionState = status.status === 'degraded' ? 'degraded' : 'connected';
+    } catch (error) {
+      if (
+        error instanceof BackendConnectionError &&
+        error.kind === 'not_ready'
+      ) {
+        failedReadiness = error.readiness ?? null;
+        connectionState = 'not_ready';
+      } else {
+        connectionState = 'unavailable';
+      }
     }
   }
 
@@ -67,7 +84,10 @@
             'status-indicator',
             {
               connected: connectionState === 'connected',
-              unavailable: connectionState === 'unavailable',
+              degraded: connectionState === 'degraded',
+              unavailable:
+                connectionState === 'unavailable' ||
+                connectionState === 'not_ready',
             },
           ]}
           aria-hidden="true"
@@ -83,6 +103,33 @@
           <p class="status-detail">
             {backend.name} · version {backend.version}
           </p>
+        {:else if connectionState === 'degraded' && backend}
+          <p class="status-title">Connected (attention needed)</p>
+          <p class="status-detail">
+            {backend.name} · version {backend.version}
+          </p>
+          <p class="status-warning">
+            {#if backend.scheduler === 'disabled'}
+              Scheduler is currently disabled. Open Settings to finish setup or
+              review Operations for held items.
+            {:else}
+              Backend is ready, with operational items awaiting review in
+              Operations.
+            {/if}
+          </p>
+        {:else if connectionState === 'not_ready'}
+          <p class="status-title">Backend not ready</p>
+          <p class="status-detail">
+            {#if failedReadiness}
+              The backend responded but is not ready (storage:
+              {failedReadiness.storage}, scheduler:
+              {failedReadiness.scheduler}, cycle:
+              {failedReadiness.cycleStatus}).
+            {:else}
+              The backend responded with a readiness failure. Check Operations
+              or container logs, then try again.
+            {/if}
+          </p>
         {:else}
           <p class="status-title">Backend unavailable</p>
           <p class="status-detail">
@@ -92,11 +139,19 @@
         {/if}
       </div>
 
-      {#if connectionState === 'unavailable'}
-        <button class="retry-button" onclick={refreshBackend}>
-          Retry connection
-        </button>
-      {/if}
+      <div class="card-actions">
+        {#if connectionState === 'connected' || connectionState === 'degraded'}
+          <a class="action-link" href={resolve('/settings')}>Open Settings</a>
+          <a class="action-link" href={resolve('/operations')}>Operations</a>
+        {/if}
+        {#if connectionState === 'unavailable' || connectionState === 'not_ready' || connectionState === 'degraded'}
+          <button class="retry-button" onclick={refreshBackend}>
+            {connectionState === 'degraded'
+              ? 'Refresh status'
+              : 'Retry connection'}
+          </button>
+        {/if}
+      </div>
     </section>
   </main>
 
@@ -260,6 +315,11 @@
     box-shadow: 0 0 1rem rgb(118 217 165 / 45%);
   }
 
+  .status-indicator.degraded {
+    background: #ffd477;
+    box-shadow: 0 0 1rem rgb(255 212 119 / 50%);
+  }
+
   .status-indicator.unavailable {
     background: #ff887b;
     box-shadow: 0 0 1rem rgb(255 136 123 / 45%);
@@ -282,8 +342,26 @@
     line-height: 1.6;
   }
 
+  .status-warning {
+    margin: 0.7rem 0 0;
+    padding: 0.65rem 0.85rem;
+    border: 1px solid rgb(255 212 119 / 35%);
+    border-radius: 0.55rem;
+    background: rgb(255 212 119 / 8%);
+    color: #ffe3a3;
+    font-size: 0.88rem;
+    line-height: 1.5;
+  }
+
+  .card-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.65rem;
+    margin-top: 0.9rem;
+  }
+
+  .action-link,
   .retry-button {
-    margin-top: 0.7rem;
     padding: 0.65rem 0.9rem;
     border: 1px solid #555978;
     border-radius: 0.55rem;
@@ -291,12 +369,15 @@
     color: #f7f3eb;
     cursor: pointer;
     font-weight: 650;
+    text-decoration: none;
   }
 
+  .action-link:hover,
   .retry-button:hover {
     border-color: #ffd477;
   }
 
+  .action-link:focus-visible,
   .retry-button:focus-visible,
   .brand:focus-visible {
     outline: 2px solid #ffd477;
