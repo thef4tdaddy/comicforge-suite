@@ -18,6 +18,7 @@ from comicforge.core import archive
 _GROUPING_FIELDS = ("Series", "Volume", "Number")
 _OVERRIDE_FIELDS = ("LocalizedSeries", "SeriesSort")
 _SETTLING_SECONDS = 300
+_REVIEW_ERRORS = (OSError, ValueError, TypeError, RuntimeError, zipfile.BadZipFile, struct.error)
 
 
 @dataclass(frozen=True)
@@ -142,7 +143,7 @@ def plan(
                 "proposed" if metadata_plan.changes else "unchanged"
             )
             results.append(FilePlan(path, status, metadata_plan))
-        except (OSError, ValueError, TypeError, RuntimeError, zipfile.BadZipFile, struct.error) as exc:
+        except _REVIEW_ERRORS as exc:
             results.append(FilePlan(path, "review", reason=str(exc)))
     return results
 
