@@ -31,6 +31,8 @@ from comicforge.modules.tag.reconciliation import (
 _SCHEMA_VERSION = 1
 _REDACTED_PATH = "/hooks/[redacted]"
 _DEFAULT_STALE_SECONDS = 180.0
+_DEFAULT_STARTUP_GRACE_SECONDS = 30.0
+_DEFAULT_BUSY_GRACE_SECONDS = 600.0
 _MAX_PREVIEW_JOBS_PER_CYCLE = 100
 
 CycleStatus = Literal["idle", "running", "completed", "failed", "disabled"]
@@ -108,6 +110,8 @@ class RuntimeLifecycle:
         self._thread: threading.Thread | None = None
         self._owner_id: str | None = None
         self._wake_reason: str | None = None
+        self._started_once = False
+        self._started_at: float | None = None
 
         with self.jobs._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -159,6 +163,8 @@ class RuntimeLifecycle:
             self._wake_event.clear()
             self._owner_id = uuid.uuid4().hex
             self._wake_reason = "startup"
+            self._started_once = True
+            self._started_at = self._clock()
             self.recover_on_startup()
             with self.jobs._connect() as db:
                 db.execute(
@@ -273,6 +279,116 @@ class RuntimeLifecycle:
             "delay_reason": row["delay_reason"] if row else None,
             "webhook_verified": self.is_webhook_verified(),
         }
+
+    def readiness(self) -> tuple[int, dict[str, Any]]:
+        """Cheap, zero-network readiness check for Uptime Kuma / monitors (HTTP 200 vs 503)."""
+        now = self._clock()
+        try:
+            with self.jobs._connect() as db:
+                row = db.execute("SELECT * FROM runtime_lifecycle WHERE singleton=1").fetchone()
+                failed_deliveries = db.execute(
+                    """SELECT COUNT(*) FROM external_deliveries
+                    WHERE state IN ('failed','review')"""
+                ).fetchone()[0]
+        except Exception:
+            return (
+                503,
+                {
+                    "status": "unhealthy",
+                    "ready": False,
+                    "storage": "unavailable",
+                    "scheduler": "unknown",
+                    "cycle_status": "unknown",
+                },
+            )
+
+        last_heartbeat = row["last_heartbeat"] if row else None
+        last_cycle_started = row["last_cycle_started"] if row else None
+        last_status = row["last_status"] if row else "idle"
+        is_running = self.running
+        crashed = bool(self._started_once and not is_running and not self._stop_event.is_set())
+
+        if crashed:
+            return (
+                503,
+                {
+                    "status": "unhealthy",
+                    "ready": False,
+                    "storage": "ok",
+                    "scheduler": "crashed",
+                    "cycle_status": last_status,
+                },
+            )
+
+        if last_status == "failed":
+            return (
+                503,
+                {
+                    "status": "unhealthy",
+                    "ready": False,
+                    "storage": "ok",
+                    "scheduler": "running" if is_running else "not_started",
+                    "cycle_status": "failed",
+                },
+            )
+
+        # Allow startup grace before first heartbeat.
+        if (
+            is_running
+            and last_heartbeat is None
+            and self._started_at is not None
+            and (now - self._started_at) <= _DEFAULT_STARTUP_GRACE_SECONDS
+        ):
+            return (
+                200,
+                {
+                    "status": "ok",
+                    "ready": True,
+                    "storage": "ok",
+                    "scheduler": "starting",
+                    "cycle_status": last_status,
+                },
+            )
+
+        # Busy long-running cycle is healthy within busy grace window.
+        busy_ok = bool(
+            last_status == "running"
+            and last_cycle_started is not None
+            and (now - last_cycle_started) <= _DEFAULT_BUSY_GRACE_SECONDS
+        )
+        stale = bool(
+            is_running
+            and not busy_ok
+            and (last_heartbeat is None or (now - last_heartbeat) > self._stale_seconds)
+        )
+        if stale:
+            return (
+                503,
+                {
+                    "status": "unhealthy",
+                    "ready": False,
+                    "storage": "ok",
+                    "scheduler": "stalled",
+                    "cycle_status": last_status,
+                },
+            )
+
+        scheduler_state = (
+            "disabled"
+            if last_status == "disabled"
+            else ("running" if is_running else "not_started")
+        )
+        overall = "degraded" if failed_deliveries > 0 else "ok"
+        return (
+            200,
+            {
+                "status": overall,
+                "ready": True,
+                "storage": "ok",
+                "scheduler": scheduler_state,
+                "cycle_status": last_status,
+            },
+        )
 
     def run_cycle(self) -> CycleResult:
         """Run one bounded reconciliation + preview worker cycle using live saved settings."""
