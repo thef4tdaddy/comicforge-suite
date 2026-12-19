@@ -41,7 +41,10 @@ class ConversionResult:
 
 
 def _read_source(
-    source: Path, limits: archive.ArchiveLimits, output: zipfile.ZipFile | None = None
+    source: Path,
+    limits: archive.ArchiveLimits,
+    output: zipfile.ZipFile | None = None,
+    on_member_chunk: Callable[[str, bytes], None] | None = None,
 ) -> tuple[tuple[tuple[str, int, str], ...], bytes | None, bytes]:
     # Optional dependency: loading Core and ForgeTag never requires native libarchive.
     try:
@@ -136,6 +139,8 @@ def _read_source(
                         xml.extend(block)
                     if target is not None:
                         target.write(block)
+                    if on_member_chunk is not None:
+                        on_member_chunk(name, block)
             if count != declared:
                 raise ValueError("Incomplete archive member")
             if is_metadata:
@@ -163,6 +168,23 @@ def plan_conversion(
     if archive._identity(source) != identity:
         raise ValueError("Source changed during inspection")
     return ConversionPlan(source, target, identity, members, metadata, comment)
+
+
+def inspect_cbr(
+    source: Path,
+    root: Path,
+    *,
+    limits: archive.ArchiveLimits = archive.DEFAULT_LIMITS,
+    on_member_chunk: Callable[[str, bytes], None] | None = None,
+) -> archive.ArchiveSnapshot:
+    """Inspect a CBR through the shared conversion adapter without publishing a CBZ."""
+    source = archive._source(source, root, suffixes=(".cbr",))
+    identity = archive._identity(source)
+    members, metadata, comment = _read_source(source, limits, on_member_chunk=on_member_chunk)
+    tags = archive._tags(archive._xml(metadata))
+    if archive._identity(source) != identity:
+        raise ValueError("Source changed during inspection")
+    return archive.ArchiveSnapshot(identity, members, metadata, comment, tags)
 
 
 def convert_cbr(
