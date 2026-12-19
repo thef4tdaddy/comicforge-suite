@@ -40,7 +40,7 @@
       <img src={logo} alt="" />
       <span>ComicForge</span>
     </a>
-    <span class="topbar-label">SELF-HOSTED LIBRARY</span>
+    <a class="topbar-label" href={resolve('/settings')}>Settings</a>
   </header>
 
   <main>
