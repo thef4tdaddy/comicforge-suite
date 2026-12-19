@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import os
+import struct
 import time
 import zipfile
 from collections import defaultdict
@@ -53,10 +55,12 @@ def desired_tags(volume: Mapping[str, object], issue: Mapping[str, object]) -> d
     year = _positive_integer(volume.get("year"), "run year")
     comicvine_id = _positive_integer(volume.get("comicvine_id"), "Comic Vine identity")
     number = issue.get("issue_number")
-    if number is None:
+    if type(number) not in (str, int, float) or (
+        type(number) is float and not math.isfinite(number)
+    ):
         raise ValueError("Missing confirmed issue number")
     issue_number = str(number).strip()
-    if not issue_number:
+    if not issue_number or any(ord(char) < 32 for char in issue_number):
         raise ValueError("Missing confirmed issue number")
     return {
         "Series": f"{title.strip()} [CV-{comicvine_id}]",
@@ -104,6 +108,8 @@ def plan(
                 associations[path].append((volume, issue, len(issue.get("files", [])) != 1))
 
     timestamp = time.time() if now is None else now
+    if not math.isfinite(timestamp):
+        raise ValueError("Invalid planning timestamp")
     results: list[FilePlan] = []
     for path, matches in sorted(associations.items(), key=lambda item: str(item[0])):
         if len(matches) != 1:
@@ -136,7 +142,7 @@ def plan(
                 "proposed" if metadata_plan.changes else "unchanged"
             )
             results.append(FilePlan(path, status, metadata_plan))
-        except (OSError, ValueError, TypeError, zipfile.BadZipFile) as exc:
+        except (OSError, ValueError, TypeError, RuntimeError, zipfile.BadZipFile, struct.error) as exc:
             results.append(FilePlan(path, "review", reason=str(exc)))
     return results
 
@@ -149,7 +155,7 @@ def apply_plan(
     write: bool = False,
 ) -> archive.WriteResult:
     """Apply one reviewed proposal through ForgeCore after explicit authorization."""
-    if not write:
+    if write is not True:
         raise PermissionError("Explicit write authorization required")
     if file_plan.status != "proposed" or file_plan.metadata_plan is None:
         raise ValueError("Only a proposed metadata plan can be applied")
@@ -157,4 +163,11 @@ def apply_plan(
         field not in _GROUPING_FIELDS for field, _, _ in file_plan.metadata_plan.changes
     ):
         raise ValueError("Only ForgeTag grouping fields may be applied")
+    if file_plan.path != file_plan.metadata_plan.path:
+        raise ValueError("Plan refers to a different archive")
+    snapshot = archive.inspect_archive(file_plan.path, root)
+    if snapshot.source != file_plan.metadata_plan.source:
+        raise ValueError("Source no longer matches reviewed plan")
+    if any(snapshot.tags.get(field) for field in _OVERRIDE_FIELDS):
+        raise ValueError("Grouping override tag present; manual review required")
     return archive.apply_metadata(file_plan.metadata_plan, root, backups, write=True)
