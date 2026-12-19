@@ -129,11 +129,11 @@ def _identity(path: Path) -> SourceIdentity:
     return SourceIdentity(*before, digest)
 
 
-def _source(path: Path, root: Path) -> Path:
+def _source(path: Path, root: Path, *, suffixes: tuple[str, ...] = (".cbz",)) -> Path:
     root = root.resolve(strict=True)
     path = Path(os.path.abspath(path))
-    if not path.is_relative_to(root) or path.suffix.lower() != ".cbz":
-        raise ValueError("Unsafe or unsupported CBZ path")
+    if not path.is_relative_to(root) or path.suffix.lower() not in suffixes:
+        raise ValueError("Unsafe or unsupported archive path")
     relative = path.relative_to(root)
     current = root
     for part in relative.parts:
