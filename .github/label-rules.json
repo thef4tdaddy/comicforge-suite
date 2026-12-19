@@ -1,0 +1,178 @@
+{
+  "areas": {
+    "area: core": {
+      "paths": [
+        "backend/src/comicforge/core/**"
+      ],
+      "branches": [
+        "feature/forgecore/",
+        "feature/forge-core/",
+        "feature/core/",
+        "fix/forgecore/",
+        "fix/forge-core/",
+        "fix/core/",
+        "bugfix/forgecore/",
+        "bugfix/forge-core/",
+        "bugfix/core/"
+      ]
+    },
+    "area: tag": {
+      "paths": [
+        "backend/src/comicforge/modules/tag/**",
+        "migration/forgetag/**"
+      ],
+      "branches": [
+        "feature/forgetag/",
+        "feature/forge-tag/",
+        "feature/tag/",
+        "fix/forgetag/",
+        "fix/forge-tag/",
+        "fix/tag/",
+        "bugfix/forgetag/",
+        "bugfix/forge-tag/",
+        "bugfix/tag/"
+      ]
+    },
+    "area: optimize": {
+      "paths": [
+        "backend/src/comicforge/modules/optimize/**"
+      ],
+      "branches": [
+        "feature/forgeoptimize/",
+        "feature/forge-optimize/",
+        "feature/optimize/",
+        "fix/forgeoptimize/",
+        "fix/forge-optimize/",
+        "fix/optimize/",
+        "bugfix/forgeoptimize/",
+        "bugfix/forge-optimize/",
+        "bugfix/optimize/"
+      ]
+    },
+    "area: audit": {
+      "paths": [
+        "backend/src/comicforge/modules/audit/**"
+      ],
+      "branches": [
+        "feature/forgeaudit/",
+        "feature/forge-audit/",
+        "feature/audit/",
+        "fix/forgeaudit/",
+        "fix/forge-audit/",
+        "fix/audit/",
+        "bugfix/forgeaudit/",
+        "bugfix/forge-audit/",
+        "bugfix/audit/"
+      ]
+    },
+    "area: lists": {
+      "paths": [
+        "backend/src/comicforge/modules/lists/**"
+      ],
+      "branches": [
+        "feature/forgelists/",
+        "feature/forge-lists/",
+        "feature/lists/",
+        "fix/forgelists/",
+        "fix/forge-lists/",
+        "fix/lists/",
+        "bugfix/forgelists/",
+        "bugfix/forge-lists/",
+        "bugfix/lists/"
+      ]
+    },
+    "area: sync": {
+      "paths": [
+        "backend/src/comicforge/modules/sync/**"
+      ],
+      "branches": [
+        "feature/forgesync/",
+        "feature/forge-sync/",
+        "feature/sync/",
+        "fix/forgesync/",
+        "fix/forge-sync/",
+        "fix/sync/",
+        "bugfix/forgesync/",
+        "bugfix/forge-sync/",
+        "bugfix/sync/"
+      ]
+    },
+    "area: backend": {
+      "paths": [
+        "backend/**"
+      ],
+      "branches": [
+        "feature/backend/",
+        "fix/backend/"
+      ]
+    },
+    "area: frontend": {
+      "paths": [
+        "frontend/**",
+        "assets/**"
+      ],
+      "branches": [
+        "feature/frontend/",
+        "fix/frontend/"
+      ]
+    },
+    "area: mcp": {
+      "paths": [
+        "backend/src/comicforge/mcp/**",
+        "backend/src/comicforge/modules/mcp/**"
+      ],
+      "branches": [
+        "feature/forgemcp/",
+        "feature/forge-mcp/",
+        "feature/mcp/",
+        "fix/forgemcp/",
+        "fix/forge-mcp/",
+        "fix/mcp/",
+        "bugfix/forgemcp/",
+        "bugfix/forge-mcp/",
+        "bugfix/mcp/"
+      ]
+    },
+    "area: ci": {
+      "paths": [
+        ".github/**"
+      ],
+      "branches": [
+        "tooling/"
+      ]
+    },
+    "area: deployment": {
+      "paths": [
+        "Dockerfile*",
+        "docker/**",
+        "compose*.yml",
+        "compose*.yaml",
+        "deployment/**"
+      ],
+      "branches": [
+        "feature/deployment/",
+        "fix/deployment/"
+      ]
+    },
+    "area: security": {
+      "paths": [
+        "SECURITY.md",
+        "backend/src/comicforge/core/security/**"
+      ],
+      "branches": [
+        "security/"
+      ]
+    },
+    "documentation": {
+      "paths": [
+        "README.md",
+        "CONTRIBUTING.md",
+        "AGENTS.md",
+        "docs/**"
+      ],
+      "branches": [
+        "docs/"
+      ]
+    }
+  }
+}

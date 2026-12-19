@@ -20,16 +20,25 @@ python -m pip install --editable "backend[dev]"
 On Windows, create the environment with `py -3.13 -m venv .venv` and activate
 it with `.venv\Scripts\activate`.
 
-Run the configured lint and format checks from `backend/`:
+Start the development server from `backend/`:
+
+```sh
+python -m uvicorn comicforge.api.app:app --reload
+```
+
+The API is available at `http://127.0.0.1:8000`. Health and package version
+information are exposed at `/api/health` and `/api/version`. Configure the
+structured log level with `COMICFORGE_LOG_LEVEL` (`DEBUG`, `INFO`, `WARNING`,
+`ERROR`, or `CRITICAL`); it defaults to `INFO`.
+
+Run the backend tests and configured lint and format checks from `backend/`:
 
 ```sh
 cd backend
+python -m pytest
 python -m ruff check .
 python -m ruff format --check .
 ```
-
-There are no tests yet. When tests are added, run them from `backend/` with
-`python -m pytest`.
 
 ## Project conventions
 
@@ -46,15 +55,16 @@ There are no tests yet. When tests are added, run them from `backend/` with
   store; do not place them in source, tests, logs, or documentation.
 - Before adding or publishing dependencies, review their licenses and security
   advisories for compatibility with the project's PolyForm Noncommercial
-  license. The current build and development tools (setuptools, Ruff, pytest,
-  and pytest-cov) are MIT-licensed; there are no runtime dependencies.
+  license. The runtime dependencies are FastAPI, Uvicorn and Pydantic. Review both
+  direct and transitive dependencies when updating them.
 
 ## Branching and pull requests
 
 - `main` is the stable branch; routine development starts from `develop`.
 - Create one focused feature, fix, or chore branch from `develop` for each
   issue. Open its pull request against `develop`.
-- Use `main` only for approved release promotion or hotfix work. Do not push
+- Use `main` for approved releases, hotfixes, and repository automation,
+  as described in `AGENTS.md`. Do not push
   directly to protected branches.
 - Keep each pull request scoped to one issue, describe its changes, and report
   the checks actually run. Reference the issue and use `Closes #N` only when
