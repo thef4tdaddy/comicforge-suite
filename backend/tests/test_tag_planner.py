@@ -211,3 +211,56 @@ def test_write_wrapper_rejects_non_grouping_fields(tmp_path):
     with pytest.raises(ValueError, match="Only ForgeTag grouping fields"):
         apply_plan(unreviewed, root, tmp_path / "state", write=True)
     assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("number", [True, {}, [], float("nan"), float("inf"), "1\x00"])
+def test_malformed_issue_numbers_rejected(number):
+    volume = {"title": "Example", "year": 2024, "comicvine_id": 123}
+    with pytest.raises(ValueError, match="issue number"):
+        desired_tags(volume, {"issue_number": number})
+
+
+def test_write_requires_literal_authorization(tmp_path):
+    root = tmp_path / "library"
+    root.mkdir()
+    path = root / "book.cbz"
+    _archive(path)
+    original = path.read_bytes()
+    [result] = plan([_volume(path)], root)
+    with pytest.raises(PermissionError):
+        apply_plan(result, root, tmp_path / "state", write="false")
+    assert path.read_bytes() == original
+
+
+def test_unreviewed_grouping_override_cannot_be_applied(tmp_path):
+    root = tmp_path / "library"
+    root.mkdir()
+    path = root / "book.cbz"
+    _archive(path, xml=b"<ComicInfo><SeriesSort>Custom</SeriesSort></ComicInfo>")
+    original = path.read_bytes()
+    proposal = FilePlan(
+        path,
+        "proposed",
+        archive.plan_metadata(path, root, {"Series": "Example [CV-123]"}),
+    )
+    with pytest.raises(ValueError, match="Grouping override"):
+        apply_plan(proposal, root, tmp_path / "state", write=True)
+    assert path.read_bytes() == original
+
+
+def test_mismatched_file_plan_cannot_be_applied(tmp_path):
+    root = tmp_path / "library"
+    root.mkdir()
+    path = root / "book.cbz"
+    other = root / "other.cbz"
+    _archive(path)
+    _archive(other)
+    original = other.read_bytes()
+    proposal = FilePlan(
+        path,
+        "proposed",
+        archive.plan_metadata(other, root, {"Series": "Example [CV-123]"}),
+    )
+    with pytest.raises(ValueError, match="different archive"):
+        apply_plan(proposal, root, tmp_path / "state", write=True)
+    assert other.read_bytes() == original
