@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="ForgeCore icon">
+<defs>
+      <linearGradient id="core-metal" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#ffd477"/><stop offset="1" stop-color="#f39a35"/>
+      </linearGradient>
+    </defs>
+    <rect x="4" y="4" width="248" height="248" rx="54" fill="#171a32"/>
+    <rect x="8" y="8" width="240" height="240" rx="50" fill="none" stroke="#363951" stroke-width="2"/>
+    <path d="M128 22v15m-23-7 7 12m39-12-7 12" stroke="#ffd477" stroke-width="5" stroke-linecap="round"/>
+    <path d="M128 52 197 91v79l-69 39-69-39V91z" fill="url(#core-metal)" stroke="#171a32" stroke-width="6" stroke-linejoin="round"/>
+<path d="M128 80 171 105v50l-43 25-43-25v-50z" fill="#171a32" stroke="#ffedcb" stroke-width="5" stroke-linejoin="round"/>
+<path d="M128 104v51m-22-38 22 13 22-13m-44 25 22-12 22 12" fill="none" stroke="#ffedcb" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="128" cy="130" r="12" fill="#ffd477" stroke="#171a32" stroke-width="4"/>
+    <path d="M69 202h118l-13 14H82z" fill="#f39a35"/>
+    <path d="M99 198h58" stroke="#ffd477" stroke-width="4" stroke-linecap="round"/>
+</svg>

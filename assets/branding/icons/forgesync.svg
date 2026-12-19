@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="ForgeSync icon">
+<defs>
+      <linearGradient id="sync-metal" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#b9e594"/><stop offset="1" stop-color="#79b75c"/>
+      </linearGradient>
+    </defs>
+    <rect x="4" y="4" width="248" height="248" rx="54" fill="#171a32"/>
+    <rect x="8" y="8" width="240" height="240" rx="50" fill="none" stroke="#363951" stroke-width="2"/>
+    <path d="M128 22v15m-23-7 7 12m39-12-7 12" stroke="#b9e594" stroke-width="5" stroke-linecap="round"/>
+    <rect x="46" y="65" width="77" height="102" rx="10" fill="#ffedcb" stroke="#171a32" stroke-width="7"/>
+<rect x="133" y="91" width="77" height="102" rx="10" fill="#ffedcb" stroke="#171a32" stroke-width="7"/>
+<path d="M60 81h49v33H60zM60 125h49v25H60zM147 107h49v33h-49zM147 151h49v25h-49z" fill="#5d65a9"/>
+<path d="M80 56h68a28 28 0 0 1 28 28v5m-15-16 15 16 16-16M176 202h-68a28 28 0 0 1-28-28v-5m-16 16 16-16 16 16" stroke="#171a32" stroke-width="16" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M80 56h68a28 28 0 0 1 28 28v5m-15-16 15 16 16-16M176 202h-68a28 28 0 0 1-28-28v-5m-16 16 16-16 16 16" stroke="#b9e594" stroke-width="8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M69 202h118l-13 14H82z" fill="#79b75c"/>
+    <path d="M99 198h58" stroke="#b9e594" stroke-width="4" stroke-linecap="round"/>
+</svg>
