@@ -23,11 +23,16 @@ report = run_audit(store, "comics")
 json_text = report.to_json()
 ```
 
-Reports include page counts, image formats and supported image-header
+The inventory scan performs observations only; the audit inspects each settled
+archive once, rechecking its observed fingerprint before and after inspection.
+
+Reports include page counts, image formats detected from supported headers and supported image-header
 resolutions; unknown resolutions are marked for review. Exact archive hashes
 identify byte-identical duplicates. Matching ComicInfo series/number/volume/year
 identifies *potential* same-issue duplicates only; neither finding authorizes
 deletion or implies confirmed comic identity. Storage totals by image format
 use uncompressed page bytes, while totals by series use archive file sizes.
-Optimization candidates are suggestions for archives at or above the
+Mismatched filename/header formats or unreadable resolutions require review and
+are excluded from optimization candidates. Archive verification is not a full
+image decoder health check. Optimization candidates are suggestions for archives at or above the
 configurable size threshold (100 MiB by default); they are never modified.

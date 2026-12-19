@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from comicforge.core import archive
+from comicforge.core import archive, scheduling
 from comicforge.core.jobs import JobStore
 from comicforge.modules.optimize.cbr import IMAGE_SUFFIXES, inspect_cbr
 
@@ -175,6 +175,24 @@ def _dimensions(data: bytes) -> tuple[int, int] | None:
     return None
 
 
+def _header_format(data: bytes) -> str:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8"):
+        return "jpg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if data.startswith(b"BM"):
+        return "bmp"
+    if data.startswith((b"II*\x00", b"MM\x00*")):
+        return "tiff"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "webp"
+    if data[4:8] == b"ftyp" and data[8:12] in (b"avif", b"avis"):
+        return "avif"
+    return "unknown"
+
+
 def _image_format(name: str) -> str | None:
     if name.endswith("/"):
         return None
@@ -211,13 +229,14 @@ def run_audit(
     if type(optimization_threshold_bytes) is not int or optimization_threshold_bytes < 0:
         raise ValueError("Invalid optimization candidate threshold")
     root = store.library_root(library_id)
-    inventory = store.scan_library(library_id, settle=settle, inspect=True)
+    inventory = store.scan_library(library_id, settle=settle, inspect=False)
     archives: list[ArchiveReport] = []
     review_items: list[tuple[str, str]] = []
     missing_count = 0
     format_sizes: dict[str, int] = defaultdict(int)
     series_sizes: dict[str, int] = defaultdict(int)
     same_issue: dict[tuple[str, str, str, str], list[str]] = defaultdict(list)
+    uncertain_images: set[str] = set()
 
     for item in inventory:
         if item.status == "missing":
@@ -245,11 +264,14 @@ def run_audit(
         current_name: str | None = None
         current_data = bytearray()
         page_dimensions: dict[str, tuple[int, int] | None] = {}
+        page_formats: dict[str, str] = {}
 
         def finish_header() -> None:
             nonlocal current_name, current_data
             if current_name is not None:
-                page_dimensions[current_name] = _dimensions(bytes(current_data))
+                data = bytes(current_data)
+                page_dimensions[current_name] = _dimensions(data)
+                page_formats[current_name] = _header_format(data)
             current_name = None
             current_data = bytearray()
 
@@ -264,10 +286,14 @@ def run_audit(
                 current_data.extend(chunk[: HEADER_BYTES - len(current_data)])
 
         try:
+            if item.fingerprint is None or scheduling.fingerprint(path) != item.fingerprint:
+                raise ValueError("Source changed after inventory observation")
             if path.suffix.lower() == ".cbz":
                 snapshot = archive.inspect_archive(path, root, on_member_chunk=capture)
             else:
                 snapshot = inspect_cbr(path, root, on_member_chunk=capture)
+            if scheduling.fingerprint(path) != item.fingerprint:
+                raise ValueError("Source changed during audit")
             finish_header()
             page_members = [
                 (name, size)
@@ -277,7 +303,7 @@ def run_audit(
             pages = tuple(
                 PageReport(
                     name,
-                    _image_format(name) or "unknown",
+                    page_formats.get(name, "unknown"),
                     size,
                     *(page_dimensions.get(name) or (None, None)),
                 )
@@ -290,9 +316,13 @@ def run_audit(
             if not pages:
                 review_items.append((item.relative_path, "No image pages found"))
             if pages and any(page.width is None or page.height is None for page in pages):
+                uncertain_images.add(item.relative_path)
                 review_items.append(
                     (item.relative_path, "One or more image resolutions could not be read")
                 )
+            if any(page.format != _image_format(page.path) for page in pages):
+                uncertain_images.add(item.relative_path)
+                review_items.append((item.relative_path, "Image header and filename format differ"))
             if snapshot.tags.get("SeriesSort") or snapshot.tags.get("LocalizedSeries"):
                 review_items.append(
                     (item.relative_path, "Custom series grouping metadata needs review")
@@ -321,7 +351,9 @@ def run_audit(
             if issue_key is not None:
                 same_issue[issue_key].append(item.relative_path)
         except Exception as exc:
-            message = f"{type(exc).__name__}: {str(exc)[:400]}"
+            # Known archive validation errors have safe diagnostic text; unexpected
+            # failures may contain absolute paths or sensitive metadata.
+            message = str(exc)[:400] if isinstance(exc, ValueError) else type(exc).__name__
             review_items.append((item.relative_path, message))
             archives.append(
                 ArchiveReport(
@@ -367,6 +399,7 @@ def run_audit(
             for item in archives
             if item.status == "verified"
             and item.page_count
+            and item.path not in uncertain_images
             and item.size_bytes >= optimization_threshold_bytes
         )
     )

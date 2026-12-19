@@ -150,3 +150,40 @@ def test_audit_reads_tiff_resolution(tmp_path):
 
     page = report.archives[0].pages[0]
     assert (page.width, page.height) == (1200, 1800)
+
+
+def test_changed_after_inventory_is_not_verified(tmp_path, monkeypatch):
+    root = tmp_path / "library"
+    root.mkdir()
+    path = root / "book.cbz"
+    _book(path, page=_png(100, 200))
+    store = _store(tmp_path, root)
+    store.scan_library("comics", settle=0)
+    original = store.scan_library
+
+    def replace_after_scan(*args, **kwargs):
+        assert kwargs["inspect"] is False
+        items = original(*args, **kwargs)
+        _book(path, page=_png(300, 400))
+        return items
+
+    monkeypatch.setattr(store, "scan_library", replace_after_scan)
+    report = run_audit(store, "comics", settle=0, optimization_threshold_bytes=0)
+    assert report.archives[0].status == "review"
+    assert "changed after inventory" in report.archives[0].error
+    assert not report.optimization_candidates
+
+
+def test_mislabeled_page_not_optimization_candidate(tmp_path):
+    root = tmp_path / "library"
+    root.mkdir()
+    path = root / "book.cbz"
+    with zipfile.ZipFile(path, "w") as book:
+        book.writestr("001.jpg", _png(320, 480))
+    store = _store(tmp_path, root)
+    store.scan_library("comics", settle=0)
+    report = run_audit(store, "comics", settle=0, optimization_threshold_bytes=0)
+    assert report.archives[0].pages[0].format == "png"
+    assert report.storage_by_image_format == {"png": len(_png(320, 480))}
+    assert not report.optimization_candidates
+    assert any("filename format differ" in message for _, message in report.review_items)
