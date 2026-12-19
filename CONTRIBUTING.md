@@ -76,13 +76,16 @@ The CodeQL checks are:
 - `CodeQL / Analyze (javascript-typescript)`
 - `CodeQL / Analyze (python)`
 
-Dependency Review is opt-in while the repository API returns HTTP 403.
-Enable the repository dependency graph in Settings → Code security, then set
-the repository Actions variable `COMICFORGE_DEPENDENCY_REVIEW_ENABLED` to
-`true` and open a test PR. When enabled, the job runs on PRs to `develop` and
-`main` and fails on new moderate-or-higher vulnerabilities. Until enabled the
-job is explicitly skipped, not a verified scan. Never require the skipped
-check. The check name is `Dependency Review / review`.
+Dependency Review uses the repository dependency graph and the Actions
+variable `COMICFORGE_DEPENDENCY_REVIEW_ENABLED=true`. Both settings are
+enabled for the upstream ComicForge repository. For a new repository or
+fork, enable the dependency graph in Settings → Advanced Security, set the
+variable in Settings → Secrets and variables → Actions → Variables, and
+verify a test PR. When enabled, the job runs on PRs to `develop` and
+`main` and fails on new moderate-or-higher vulnerabilities. If the variable
+is unset, the job is explicitly skipped, not a verified scan. Never require
+a skipped check; confirm an actual successful scan first. The check name is
+`Dependency Review / review`.
 
 Dependabot checks Python and npm manifests on `develop` and GitHub Actions
 on the default branch weekly; the configuration becomes active when
