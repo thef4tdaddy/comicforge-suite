@@ -50,6 +50,8 @@ class CycleResult:
     report: ReconciliationReport | None = None
     jobs_run: int = 0
     error: str | None = None
+    retention_status: str | None = None
+    retention_error: str | None = None
 
 
 class RuntimeLifecycle:
@@ -290,6 +292,10 @@ class RuntimeLifecycle:
                     """SELECT COUNT(*) FROM external_deliveries
                     WHERE state IN ('failed','review')"""
                 ).fetchone()[0]
+                ret_row = db.execute(
+                    "SELECT status FROM retention_last_run WHERE singleton=1"
+                ).fetchone()
+                ret_last_status = ret_row["status"] if ret_row else "off"
         except Exception:
             return (
                 503,
@@ -320,7 +326,7 @@ class RuntimeLifecycle:
                 },
             )
 
-        if last_status == "failed":
+        if last_status == "failed" or ret_last_status == "failed":
             return (
                 503,
                 {
@@ -328,7 +334,7 @@ class RuntimeLifecycle:
                     "ready": False,
                     "storage": "ok",
                     "scheduler": "running" if is_running else "not_started",
-                    "cycle_status": "failed",
+                    "cycle_status": "failed" if last_status == "failed" else last_status,
                 },
             )
 
@@ -378,7 +384,8 @@ class RuntimeLifecycle:
             if last_status == "disabled"
             else ("running" if is_running else "not_started")
         )
-        overall = "degraded" if failed_deliveries > 0 else "ok"
+        degraded = failed_deliveries > 0 or ret_last_status in ("review", "skipped")
+        overall = "degraded" if degraded else "ok"
         return (
             200,
             {
@@ -522,13 +529,71 @@ class RuntimeLifecycle:
 
                 # Opt-in retention (off by default; preview cannot delete; write uses #81 guards).
                 ret_mode = config["retention"]["mode"]
-                if ret_mode != "off" and self._retention_mappings_provider is not None:
-                    ret_mappings = self._retention_mappings_provider()
-                    if ret_mode == "preview":
-                        self.retention.preview_cycle(ret_mappings)
-                    elif ret_mode == "write" and mode == "write":
-                        self.retention.write_cycle(ret_mappings, authorized=True)
-                        delivery_report = self.deliveries.deliver_pending()
+                retention_status: str = "off"
+                retention_error: str | None = None
+                if ret_mode == "off":
+                    self.retention.record_run_status(status="off", mode="off")
+                elif ret_mode == "write" and mode != "write":
+                    retention_status = "skipped"
+                    retention_error = "processing_mode_is_preview"
+                    self.retention.record_run_status(
+                        status="skipped",
+                        mode="write",
+                        error=retention_error,
+                    )
+                else:
+                    mapping_failed = False
+                    mapping_review: tuple[dict[str, Any], ...] = ()
+                    kavita_inv: list[dict[str, Any]] | None = None
+                    ret_mappings: list[ConfirmedRetentionMapping] = []
+                    if self._retention_mappings_provider is not None:
+                        ret_mappings = list(self._retention_mappings_provider())
+                    else:
+                        mapping_res = self.retention.resolve_mappings(cycle=cycle, kapowarr=client)
+                        if mapping_res.status != "completed":
+                            mapping_failed = True
+                            retention_status = "failed"
+                            retention_error = mapping_res.error or "retention_mapping_failed"
+                            self.retention.record_run_status(
+                                status="failed",
+                                mode=ret_mode,
+                                error=retention_error,
+                                review=mapping_res.review,
+                            )
+                        else:
+                            ret_mappings = list(mapping_res.mappings)
+                            mapping_review = mapping_res.review
+                            kavita_inv = mapping_res.kavita_inventory
+
+                    if not mapping_failed:
+                        if ret_mode == "preview":
+                            ret_report: Any = self.retention.preview_cycle(
+                                ret_mappings, kavita_inventory=kavita_inv
+                            )
+                        else:
+                            ret_report = self.retention.write_cycle(
+                                ret_mappings, authorized=True, kavita_inventory=kavita_inv
+                            )
+                            delivery_report = self.deliveries.deliver_pending()
+
+                        if ret_report.status == "failed":
+                            retention_status = "failed"
+                            retention_error = ret_report.error or "retention_failed"
+                            self.retention.record_run_status(
+                                status="failed",
+                                mode=ret_mode,
+                                error=retention_error,
+                                review=mapping_review,
+                            )
+                        else:
+                            combined_review = tuple(mapping_review) + tuple(ret_report.review)
+                            retention_status = "review" if combined_review else "completed"
+                            self.retention.record_run_status(
+                                status=retention_status,
+                                mode=ret_mode,
+                                error=None,
+                                review=combined_review,
+                            )
 
                 # Compute real PendingWork for adaptive retry/poll scheduling.
                 eligible_deliveries = self.deliveries.list_deliveries(state="eligible", limit=500)
@@ -551,8 +616,11 @@ class RuntimeLifecycle:
                 webhook_token = webhook_secret.get_secret_value() if webhook_secret else None
                 webhook_seen = self.is_webhook_verified(webhook_token)
 
-                failed = report.status == "failed" or any(
-                    outcome.status == "failed" for outcome in report.outcomes
+                retention_failed = retention_status == "failed"
+                failed = (
+                    report.status == "failed"
+                    or any(outcome.status == "failed" for outcome in report.outcomes)
+                    or retention_failed
                 )
                 work_reports = [
                     scheduling.WorkReport(
@@ -586,9 +654,13 @@ class RuntimeLifecycle:
 
                 if failed:
                     reason = "retry"
-                    error = next(
-                        (outcome.reason for outcome in report.outcomes if outcome.reason),
-                        "reconciliation_failed",
+                    error = (
+                        retention_error
+                        if retention_failed and retention_error
+                        else next(
+                            (outcome.reason for outcome in report.outcomes if outcome.reason),
+                            "reconciliation_failed",
+                        )
                     )
                     return self._finish_cycle(
                         status="failed",
@@ -597,6 +669,8 @@ class RuntimeLifecycle:
                         report=report,
                         jobs_run=jobs_run,
                         error=error,
+                        retention_status=retention_status,
+                        retention_error=retention_error,
                     )
                 if report.status == "disabled":
                     return self._finish_cycle(
@@ -623,6 +697,8 @@ class RuntimeLifecycle:
                     delay_reason=reason,
                     report=report,
                     jobs_run=jobs_run,
+                    retention_status=retention_status,
+                    retention_error=retention_error,
                 )
             except Exception:
                 return self._finish_cycle(
@@ -723,6 +799,8 @@ class RuntimeLifecycle:
         report: ReconciliationReport | None = None,
         jobs_run: int = 0,
         error: str | None = None,
+        retention_status: str | None = None,
+        retention_error: str | None = None,
     ) -> CycleResult:
         completed = self._clock()
         next_at = completed + delay_seconds if delay_seconds is not None else None
@@ -750,6 +828,8 @@ class RuntimeLifecycle:
             report=report,
             jobs_run=jobs_run,
             error=error,
+            retention_status=retention_status,
+            retention_error=retention_error,
         )
 
     def _loop(self) -> None:

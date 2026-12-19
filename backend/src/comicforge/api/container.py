@@ -1,6 +1,8 @@
 """Serve the prerendered Svelte application and backend from one container."""
 
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
@@ -25,8 +27,22 @@ class PrerenderedPages(StaticFiles):
 
 
 def create_container_app(
-    frontend: Path = Path("/app/frontend"), *, start_lifecycle: bool = True
+    frontend: Path = Path("/app/frontend"),
+    *,
+    state_directory: Path | None = None,
+    start_lifecycle: bool = True,
+    client_factory: Callable[..., Any] | None = None,
+    kavita_factory: Callable[..., Any] | None = None,
+    notifier_factory: Callable[..., Any] | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> FastAPI:
-    application = create_app(start_lifecycle=start_lifecycle)
+    application = create_app(
+        state_directory=state_directory,
+        start_lifecycle=start_lifecycle,
+        client_factory=client_factory,
+        kavita_factory=kavita_factory,
+        notifier_factory=notifier_factory,
+        clock=clock,
+    )
     application.mount("/", PrerenderedPages(directory=frontend, html=True), name="frontend")
     return application
