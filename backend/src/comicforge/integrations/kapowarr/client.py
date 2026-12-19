@@ -75,12 +75,19 @@ def _normalize_issue(issue: Any, endpoint: str) -> dict[str, Any]:
         raise _invalid_mapping(endpoint)
     if issue.get("issue_number") is None:
         raise _invalid_mapping(endpoint)
-    result = {
+    result: dict[str, Any] = {
         "issue_number": issue["issue_number"],
         "files": [_normalize_file(file, endpoint) for file in issue["files"]],
     }
     if "id" in issue:
         result["id"] = _response_id(issue, endpoint)
+    if issue.get("comicvine_id") is not None:
+        try:
+            result["comicvine_id"] = _positive_id(issue["comicvine_id"])
+        except ValueError:
+            raise _invalid_mapping(endpoint) from None
+    if isinstance(issue.get("monitored"), bool):
+        result["monitored"] = issue["monitored"]
     return result
 
 
