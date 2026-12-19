@@ -1,0 +1,452 @@
+<script lang="ts">
+  import { resolve } from '$app/paths';
+
+  type Library = { id: string; root: string };
+  type Integration = { url: string; enabled: boolean };
+  type Config = {
+    libraries: Library[];
+    settle_seconds: number;
+    poll_seconds: number;
+    reconcile_seconds: number;
+    concurrency: number;
+    convert_cbr: boolean;
+    kapowarr: Integration;
+    kavita: Integration;
+  };
+  type Credential =
+    | 'kapowarr_api_key'
+    | 'kavita_api_key'
+    | 'comicvine_api_key'
+    | 'discord_webhook';
+  type Snapshot = {
+    revision: number;
+    settings: Config;
+    credentials: Record<Credential, 'configured' | 'external' | 'missing'>;
+    setup_complete: boolean;
+  };
+
+  const services = ['kapowarr', 'kavita'] as const;
+  const credentials: { key: Credential; label: string }[] = [
+    { key: 'kapowarr_api_key', label: 'Kapowarr API key' },
+    { key: 'kavita_api_key', label: 'Kavita API key' },
+    { key: 'comicvine_api_key', label: 'ComicVine API key' },
+    { key: 'discord_webhook', label: 'Discord webhook URL' },
+  ];
+  let token = $state('');
+  let data = $state<Snapshot | null>(null);
+  let pending = $state<Partial<Record<Credential, string | null>>>({});
+  let libraryId = $state('');
+  let libraryRoot = $state('');
+  let notice = $state('');
+  let busy = $state(false);
+  let portable = $state('');
+
+  async function request(
+    path = '',
+    method = 'GET',
+    body?: unknown,
+  ): Promise<Response> {
+    return fetch('/api/settings' + path, {
+      method,
+      headers: {
+        Authorization: 'Bearer ' + token,
+        'Content-Type': 'application/json',
+      },
+      cache: 'no-store',
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  }
+
+  async function load() {
+    busy = true;
+    notice = '';
+    try {
+      const response = await request();
+      if (!response.ok) throw new Error('Could not unlock settings.');
+      data = (await response.json()) as Snapshot;
+      pending = {};
+    } catch {
+      data = null;
+      notice =
+        'Could not unlock settings. Check the local admin token and backend.';
+    } finally {
+      busy = false;
+    }
+  }
+
+  function addLibrary() {
+    if (!data || !libraryId.trim() || !libraryRoot.trim()) return;
+    data.settings.libraries.push({
+      id: libraryId.trim(),
+      root: libraryRoot.trim(),
+    });
+    libraryId = '';
+    libraryRoot = '';
+  }
+
+  async function save() {
+    if (!data) return;
+    busy = true;
+    notice = '';
+    try {
+      const response = await request('', 'PUT', {
+        revision: data.revision,
+        settings: data.settings,
+        secrets: pending,
+      });
+      if (!response.ok) {
+        notice =
+          response.status === 409
+            ? 'Settings changed or a registered library cannot be remapped. Reload and try again.'
+            : 'Settings not saved. Check numeric limits, endpoints and mounted library paths.';
+        return;
+      }
+      data = (await response.json()) as Snapshot;
+      pending = {};
+      notice = 'Settings saved.';
+    } catch {
+      notice = 'Could not save settings. No success was confirmed.';
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function connection(service: 'kapowarr' | 'kavita') {
+    busy = true;
+    try {
+      const response = await request('/test/' + service, 'POST');
+      const result = response.ok ? await response.json() : null;
+      notice =
+        result?.status === 'connected'
+          ? 'Connection verified.'
+          : 'Connection unavailable; save the endpoint and credential first.';
+    } catch {
+      notice = 'Connection test unavailable.';
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function exportConfig() {
+    try {
+      const response = await request('/export');
+      if (!response.ok) throw new Error();
+      portable = JSON.stringify(await response.json(), null, 2);
+      notice = 'Export generated without credentials.';
+    } catch {
+      notice = 'Export unavailable.';
+    }
+  }
+
+  function stageImport() {
+    if (!data) return;
+    try {
+      const parsed = JSON.parse(portable);
+      if (
+        parsed.schema_version !== 1 ||
+        !parsed.settings ||
+        !Array.isArray(parsed.settings.libraries) ||
+        !parsed.settings.libraries.every(
+          (library: Library) =>
+            library &&
+            typeof library.id === 'string' &&
+            typeof library.root === 'string',
+        ) ||
+        !services.every(
+          (service) =>
+            parsed.settings[service] &&
+            typeof parsed.settings[service].url === 'string' &&
+            typeof parsed.settings[service].enabled === 'boolean',
+        ) ||
+        ![
+          'settle_seconds',
+          'poll_seconds',
+          'reconcile_seconds',
+          'concurrency',
+        ].every((field) => Number.isInteger(parsed.settings[field])) ||
+        typeof parsed.settings.convert_cbr !== 'boolean'
+      )
+        throw new Error();
+      data.settings = parsed.settings as Config;
+      pending = {};
+      notice =
+        'Imported configuration staged. Review and save to validate and apply.';
+    } catch {
+      notice = 'Invalid settings export.';
+    }
+  }
+
+  function lock() {
+    data = null;
+    token = '';
+    pending = {};
+    portable = '';
+    notice = '';
+  }
+</script>
+
+<svelte:head><title>Settings · ComicForge</title></svelte:head>
+
+<main>
+  <header>
+    <a href={resolve('/')}>ComicForge</a>
+    <h1>Settings</h1>
+    {#if data}<button onclick={lock}>Lock settings</button>{/if}
+  </header>
+  {#if !data}
+    <section>
+      <h2>Unlock configuration</h2>
+      <p>
+        Enter the local administrator token from the persistent state directory.
+        It is not saved in the browser.
+      </p>
+      <label>
+        Admin token <input
+          type="password"
+          bind:value={token}
+          autocomplete="off"
+        />
+      </label>
+      <button disabled={busy || !token} onclick={load}>Unlock</button>
+    </section>
+  {:else}
+    {#if !data.setup_complete}<p>
+        Add your first mounted comic library to finish setup.
+      </p>{/if}
+    <section>
+      <h2>Libraries</h2>
+      <p>
+        Paths are inside the server or container. Registered roots cannot be
+        removed or remapped yet.
+      </p>
+      {#each data.settings.libraries as library (library.id)}
+        <div class="library">
+          <strong>{library.id}</strong><code>{library.root}</code>
+        </div>
+      {/each}
+      <label>
+        Library ID <input bind:value={libraryId} placeholder="comics" />
+      </label>
+      <label>
+        Mounted path <input bind:value={libraryRoot} placeholder="/comics" />
+      </label>
+      <button onclick={addLibrary}>Add to configuration</button>
+    </section>
+    <section>
+      <h2>Processing defaults</h2>
+      <label>
+        Settling seconds <input
+          type="number"
+          min="0"
+          max="86400"
+          bind:value={data.settings.settle_seconds}
+        />
+      </label>
+      <label>
+        Polling seconds <input
+          type="number"
+          min="60"
+          max="86400"
+          bind:value={data.settings.poll_seconds}
+        />
+      </label>
+      <label>
+        Reconciliation seconds <input
+          type="number"
+          min="60"
+          max="604800"
+          bind:value={data.settings.reconcile_seconds}
+        />
+      </label>
+      <label>
+        Worker concurrency <input
+          type="number"
+          min="1"
+          max="16"
+          bind:value={data.settings.concurrency}
+        />
+      </label>
+      <label class="check">
+        <input type="checkbox" bind:checked={data.settings.convert_cbr} /> Allow CBR
+        conversion in explicitly authorized jobs
+      </label>
+      <p>
+        These are saved defaults. Automatic processing is not active until flow
+        and module wiring is implemented. Source removal and retention remain
+        separately gated.
+      </p>
+    </section>
+    <section>
+      <h2>Integrations</h2>
+      {#each services as service (service)}
+        <div class="integration">
+          <h3>{service === 'kapowarr' ? 'Kapowarr' : 'Kavita'}</h3>
+          <label>
+            Server URL <input
+              bind:value={data.settings[service].url}
+              placeholder="http://server:port"
+            />
+          </label>
+          <label class="check">
+            <input
+              type="checkbox"
+              bind:checked={data.settings[service].enabled}
+            /> Enable preference for future job integration
+          </label>
+          <button disabled={busy} onclick={() => connection(service)}>
+            Test saved connection
+          </button>
+        </div>
+      {/each}
+      {#each credentials as item (item.key)}
+        <div class="credential">
+          <label>
+            {item.label} ({data.credentials[item.key]})
+            <input
+              type="password"
+              autocomplete="off"
+              disabled={data.credentials[item.key] === 'external'}
+              value={pending[item.key] ?? ''}
+              oninput={(e) => {
+                const value = e.currentTarget.value;
+                if (value) pending[item.key] = value;
+                else delete pending[item.key];
+              }}
+            />
+          </label>
+          <button
+            disabled={data.credentials[item.key] === 'external'}
+            onclick={() => {
+              pending[item.key] = null;
+            }}
+          >
+            Remove on save
+          </button>
+          {#if pending[item.key] === null}<span>Removal staged</span>{/if}
+        </div>
+      {/each}
+      <p>
+        ComicVine and notification credentials are stored for future module
+        wiring; connection tests are available for Kapowarr and Kavita only.
+      </p>
+    </section>
+    <section>
+      <h2>Configuration import / export</h2>
+      <p>
+        Exports omit credentials. Imported settings are staged until you save.
+      </p>
+      <label>
+        Settings JSON <textarea rows="7" bind:value={portable}></textarea>
+      </label>
+      <div class="actions">
+        <button onclick={exportConfig}>
+          Export saved configuration
+        </button><button onclick={stageImport}>Stage import</button>
+      </div>
+    </section>
+    <div class="actions">
+      <button class="primary" disabled={busy} onclick={save}>
+        Save settings
+      </button><button disabled={busy} onclick={load}>
+        Reload saved settings
+      </button>
+    </div>
+  {/if}
+  <p role="status">{notice}</p>
+</main>
+
+<style>
+  :global(body) {
+    margin: 0;
+    background: #101222;
+    color: #f7f3eb;
+    font-family: system-ui, sans-serif;
+  }
+  main {
+    max-width: 54rem;
+    margin: 0 auto;
+    padding: 2rem 1.25rem 4rem;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 1rem;
+  }
+  header a {
+    color: #ffd477;
+    text-decoration: none;
+    font-weight: 750;
+  }
+  h1 {
+    flex: 1;
+    margin: 0;
+  }
+  section {
+    background: #191c31;
+    border: 1px solid #373a55;
+    border-radius: 0.8rem;
+    padding: 1.25rem;
+    margin: 1rem 0;
+  }
+  h2 {
+    margin-top: 0;
+  }
+  p {
+    color: #b6b8cb;
+    line-height: 1.5;
+  }
+  label {
+    display: grid;
+    gap: 0.4rem;
+    margin: 0.85rem 0;
+  }
+  input:not([type='checkbox']),
+  textarea {
+    box-sizing: border-box;
+    width: 100%;
+    background: #101222;
+    border: 1px solid #555978;
+    padding: 0.6rem;
+    border-radius: 0.4rem;
+    color: inherit;
+    font: inherit;
+  }
+  button {
+    font: inherit;
+    color: inherit;
+    border: 1px solid #555978;
+    border-radius: 0.4rem;
+    background: #292d49;
+    padding: 0.6rem 0.9rem;
+    cursor: pointer;
+  }
+  button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  .primary {
+    background: #ffd477;
+    color: #101222;
+    font-weight: 700;
+  }
+  .actions {
+    display: flex;
+    gap: 0.6rem;
+    flex-wrap: wrap;
+  }
+  .check {
+    display: flex;
+    align-items: center;
+  }
+  .library {
+    display: flex;
+    gap: 0.8rem;
+    overflow-wrap: anywhere;
+  }
+  .integration,
+  .credential {
+    border-top: 1px solid #373a55;
+    padding: 0.8rem 0;
+  }
+</style>
