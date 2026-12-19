@@ -113,6 +113,9 @@ class ModuleEnablement(StrictModel):
 class RetentionSettings(StrictModel):
     mode: Literal["off", "preview", "write"] = "off"
     minimum_age_days: Annotated[int, Field(ge=1, le=36500)] = 30
+    keep_list_id: Annotated[int | None, Field(gt=0)] = None
+    interval_seconds: Annotated[int, Field(ge=60, le=604800)] = 86400
+    max_deletions_per_cycle: Annotated[int, Field(ge=1, le=100)] = 5
 
 
 class RuntimeSettings(StrictModel):
