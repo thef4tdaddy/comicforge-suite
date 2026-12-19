@@ -524,9 +524,7 @@ class JobStore:
 
     def _assert_write_settings(self, revision: int) -> None:
         with self._connect() as db:
-            row = db.execute(
-                "SELECT revision,data FROM settings WHERE singleton=1"
-            ).fetchone()
+            row = db.execute("SELECT revision,data FROM settings WHERE singleton=1").fetchone()
         if (
             row is None
             or row["revision"] != revision
@@ -663,6 +661,13 @@ class JobContext:
             raise ReviewJob("Plan refers to a different archive")
         self.before_publish()
         return archive.apply_metadata(plan, self.root, self.state_directory, write=True)
+
+    def restore_metadata(self, write_result: archive.WriteResult) -> archive.WriteResult:
+        """Restore original ComicInfo.xml bytes only; does not restore original zip bytes."""
+        if write_result.path != self.path:
+            raise ReviewJob("Rollback refers to a different archive")
+        self.before_publish()
+        return archive.restore_metadata(write_result, self.root, self.state_directory, write=True)
 
 
 class Worker:

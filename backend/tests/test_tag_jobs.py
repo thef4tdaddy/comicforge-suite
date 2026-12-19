@@ -9,7 +9,6 @@ from comicforge.core.jobs import JobStore
 from comicforge.core.settings import SettingsStore, SettingsUpdate
 from comicforge.modules.tag.jobs import ForgeTagJobService
 
-
 CONFIRMATION = {
     "title": "Example Series",
     "year": 2024,
@@ -150,9 +149,7 @@ def test_settings_revision_change_holds_queued_write(tmp_path):
 
 
 @pytest.mark.parametrize("remove_source", [False, True])
-def test_cbr_job_applies_grouping_and_requires_separate_removal_permission(
-    tmp_path, remove_source
-):
+def test_cbr_job_applies_grouping_and_requires_separate_removal_permission(tmp_path, remove_source):
     jobs, settings, root, path = _setup(tmp_path, cbr=True)
     _save(settings, write_mode=True, convert_cbr=True, remove_cbr_source=remove_source)
     _settle(jobs)
@@ -178,9 +175,7 @@ def test_cbr_job_applies_grouping_and_requires_separate_removal_permission(
     assert event["state"] == "pending"
 
 
-def test_interrupted_publication_persists_review_instead_of_completion(
-    tmp_path, monkeypatch
-):
+def test_interrupted_publication_persists_review_instead_of_completion(tmp_path, monkeypatch):
     jobs, settings, _, path = _setup(tmp_path)
     _save(settings, write_mode=True)
     _settle(jobs)
@@ -217,3 +212,61 @@ def test_cbr_target_collision_never_publishes_or_removes_source(tmp_path):
     assert path.is_file()
     assert target.read_bytes() == b"existing target"
     assert jobs.publication_events() == []
+
+
+def test_verified_metadata_rollback_restores_original_tags_and_preserves_pages(tmp_path):
+    jobs, settings, root, path = _setup(
+        tmp_path,
+        metadata=b"<ComicInfo><Series>Old Name</Series><Summary>Keep me</Summary></ComicInfo>",
+    )
+    _save(settings, write_mode=True)
+    _settle(jobs)
+    service = ForgeTagJobService(jobs, settings)
+    service.enqueue_confirmed("comics", path.name, CONFIRMATION)
+    written = _run(jobs, service)
+    assert written.status == "completed"
+    assert written.result["action"] == "written"
+
+    # Re-run on already-tagged archive is a no-op with no new publication event.
+    _settle(jobs)
+    service.enqueue_confirmed("comics", path.name, CONFIRMATION)
+    repeat = _run(jobs, service)
+    assert repeat.status == "completed" and repeat.result["action"] == "unchanged"
+    assert len(jobs.publication_events()) == 1
+
+    # Rollback restores original ComicInfo.xml bytes while keeping pages intact.
+    rollback_job = service.enqueue_rollback(written.id)
+    rolled_back = _run(jobs, service)
+    assert rolled_back.status == "completed"
+    assert rolled_back.result["action"] == "rolled_back"
+    assert rolled_back.result["metadata_only"] is True
+    snapshot = archive.inspect_archive(path, root)
+    assert snapshot.tags == {"Series": "Old Name", "Summary": "Keep me"}
+    with zipfile.ZipFile(path) as book:
+        assert book.read("001.jpg") == b"page one"
+        assert book.read("002.png") == b"page two"
+    assert len(jobs.publication_events()) == 2
+    assert jobs.publication_events()[-1]["job_id"] == rollback_job.id
+    assert jobs.publication_events()[-1]["state"] == "pending"
+
+
+def test_rollback_rejects_cbr_conversions_and_cancelled_writes_do_not_mutate(tmp_path):
+    jobs, settings, root, path = _setup(tmp_path, cbr=True)
+    _save(settings, write_mode=True, convert_cbr=True, remove_cbr_source=False)
+    _settle(jobs)
+    service = ForgeTagJobService(jobs, settings)
+    service.enqueue_confirmed("comics", path.name, CONFIRMATION)
+    converted = _run(jobs, service)
+    assert converted.status == "completed"
+    with pytest.raises(ValueError, match="CBZ metadata writes"):
+        service.enqueue_rollback(converted.id)
+
+    # Cancelled queued write never mutates the target CBZ.
+    target = root / "book.cbz"
+    before = target.read_bytes()
+    _settle(jobs)
+    queued = service.enqueue_confirmed("comics", target.name, CONFIRMATION)
+    jobs.cancel(queued.id)
+    assert _run(jobs, service) is None
+    assert jobs.get(queued.id).status == "cancelled"
+    assert target.read_bytes() == before

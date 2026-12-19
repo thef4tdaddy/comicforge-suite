@@ -69,8 +69,48 @@ class ForgeTagJobService:
             settings_revision=snapshot["revision"],
         )
 
+    def enqueue_rollback(self, source_job_id: str):
+        """Queue a verified metadata-only rollback for a completed CBZ metadata write job."""
+        snapshot = self.settings.snapshot()
+        config = snapshot["settings"]
+        if config["write_mode"] is not True:
+            raise PermissionError("Saved write mode is disabled")
+        source_job = self.jobs.get(source_job_id)
+        result = source_job.result or {}
+        if (
+            source_job.kind != "forgetag.automatic"
+            or source_job.status != "completed"
+            or result.get("action") != "written"
+        ):
+            raise ValueError(
+                "Metadata rollback is only supported for completed CBZ metadata writes"
+            )
+        required = ("before_sha256", "sha256", "backup", "backup_sha256")
+        if any(not isinstance(result.get(field), str) for field in required):
+            raise ValueError("Source job does not include verified metadata backup references")
+        payload = {
+            "source_job_id": source_job.id,
+            "relative_path": source_job.relative_path,
+            "before_sha256": result["before_sha256"],
+            "after_sha256": result["sha256"],
+            "backup": result["backup"],
+            "backup_sha256": result["backup_sha256"],
+        }
+        return self.jobs.enqueue(
+            source_job.library_id,
+            source_job.relative_path,
+            "forgetag.rollback",
+            payload,
+            mode="write",
+            authorized=True,
+            settings_revision=snapshot["revision"],
+        )
+
     def handlers(self):
-        return {"forgetag.automatic": self._run_confirmed}
+        return {
+            "forgetag.automatic": self._run_confirmed,
+            "forgetag.rollback": self._run_rollback,
+        }
 
     def _run_confirmed(self, context: JobContext) -> JobOutcome:
         job = context.job
@@ -115,6 +155,9 @@ class ForgeTagJobService:
                         "file": job.relative_path,
                         "action": "written",
                         "sha256": result.after_sha256,
+                        "before_sha256": result.before_sha256,
+                        "backup": result.backup.name,
+                        "backup_sha256": result.backup_sha256,
                     },
                 )
 
@@ -148,8 +191,49 @@ class ForgeTagJobService:
         except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
             return self._review(job.relative_path, type(exc).__name__)
 
+    def _run_rollback(self, context: JobContext) -> JobOutcome:
+        job = context.job
+        payload = job.payload
+        if (
+            job.settings_revision is None
+            or payload.get("relative_path") != job.relative_path
+            or context.path.suffix.casefold() != ".cbz"
+        ):
+            raise ReviewJob("Job is not a pinned metadata rollback")
+        current = self.settings.snapshot()
+        if (
+            current["revision"] != job.settings_revision
+            or current["settings"]["write_mode"] is not True
+        ):
+            raise ReviewJob("Saved write settings changed; review the rollback again")
+        try:
+            backup_name = Path(payload["backup"]).name
+            if backup_name != payload["backup"]:
+                return self._review(job.relative_path, "invalid_backup")
+            write_result = archive.WriteResult(
+                path=context.path,
+                before_sha256=payload["before_sha256"],
+                after_sha256=payload["after_sha256"],
+                backup=context.state_directory / backup_name,
+                backup_sha256=payload["backup_sha256"],
+                directory_synced=True,
+            )
+            restored = context.restore_metadata(write_result)
+            if not restored.directory_synced:
+                return self._review(job.relative_path, "publication_durability")
+            return JobOutcome(
+                "completed",
+                {
+                    "file": job.relative_path,
+                    "action": "rolled_back",
+                    "metadata_only": True,
+                    "sha256": restored.after_sha256,
+                    "restored_from": backup_name,
+                },
+            )
+        except (KeyError, OSError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
+            return self._review(job.relative_path, type(exc).__name__)
+
     @staticmethod
     def _review(relative_path: str, reason: str) -> JobOutcome:
-        return JobOutcome(
-            "review", {"file": relative_path, "action": "review", "reason": reason}
-        )
+        return JobOutcome("review", {"file": relative_path, "action": "review", "reason": reason})

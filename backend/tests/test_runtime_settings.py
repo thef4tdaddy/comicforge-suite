@@ -64,9 +64,7 @@ def test_cbr_removal_requires_conversion_permission(tmp_path):
     headers = unlock(client, state)
     config = client.get("/api/settings", headers=headers).json()["settings"]
     config["remove_cbr_source"] = True
-    result = client.put(
-        "/api/settings", headers=headers, json={"revision": 0, "settings": config}
-    )
+    result = client.put("/api/settings", headers=headers, json={"revision": 0, "settings": config})
     assert result.status_code == 422
     assert client.get("/api/settings", headers=headers).json()["revision"] == 0
 
