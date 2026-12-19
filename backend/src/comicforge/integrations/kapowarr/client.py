@@ -223,3 +223,19 @@ class KapowarrClient:
             {"cmd": "refresh_and_scan", "volume_id": _positive_id(volume_id)},
             method="POST",
         )
+
+    def unmonitor_issue(self, issue_id: int, *, authorized: bool = False) -> Any:
+        """Unmonitor a single issue via Kapowarr API; requires explicit authorization."""
+        if authorized is not True:
+            raise PermissionError("Unmonitoring an issue requires explicit authorization")
+        return self._request(
+            f"issues/{_positive_id(issue_id)}",
+            {"monitored": False},
+            method="PUT",
+        )
+
+    def delete_file(self, file_id: int, *, authorized: bool = False) -> Any:
+        """Delete a single file via Kapowarr API; requires explicit authorization."""
+        if authorized is not True:
+            raise PermissionError("Deleting a file requires explicit authorization")
+        return self._request(f"files/{_positive_id(file_id)}", method="DELETE")

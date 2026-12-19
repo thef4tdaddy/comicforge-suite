@@ -14,6 +14,8 @@ from comicforge.core.jobs import JobStore
 from comicforge.core.notifications.discord import DiscordNotifier
 from comicforge.core.notifications.forgetag import retention_embed
 from comicforge.core.settings import SettingsStore
+from comicforge.integrations.delivery import ExternalDeliveryService
+from comicforge.integrations.kapowarr import KapowarrAPIError, KapowarrClient
 from comicforge.integrations.kavita import KavitaClient, KavitaError
 
 _SCHEMA_VERSION = 1
@@ -65,8 +67,19 @@ class RetentionCycleReport:
     error: str | None = None
 
 
+@dataclass(frozen=True)
+class RetentionWriteReport:
+    status: str  # completed | failed
+    deleted: tuple[dict[str, Any], ...] = ()
+    restored: tuple[dict[str, Any], ...] = ()
+    cancelled: tuple[dict[str, Any], ...] = ()
+    review: tuple[dict[str, Any], ...] = ()
+    preserved_partial_reread: tuple[dict[str, Any], ...] = ()
+    error: str | None = None
+
+
 class RetentionService:
-    """Fail-closed opt-in retention preview and reading-history evidence store."""
+    """Fail-closed opt-in retention preview, verified deletion, and exact-match restoration."""
 
     def __init__(
         self,
@@ -74,12 +87,16 @@ class RetentionService:
         settings: SettingsStore,
         *,
         kavita_factory: Callable[[str, str], KavitaClient] | None = None,
+        kapowarr_factory: Callable[[str, str], KapowarrClient] | None = None,
+        deliveries: ExternalDeliveryService | None = None,
         notifier_factory: Callable[[str | None], DiscordNotifier] | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self.jobs = jobs
         self.settings = settings
         self._kavita_factory = kavita_factory or (lambda url, key: KavitaClient(url, key))
+        self._kapowarr_factory = kapowarr_factory or (lambda url, key: KapowarrClient(url, key))
+        self._deliveries = deliveries
         self._notifier_factory = notifier_factory
         self._clock = clock or jobs.clock
 
@@ -597,3 +614,294 @@ class RetentionService:
                     )
         except Exception:
             return
+
+    def write_cycle(
+        self,
+        mappings: list[ConfirmedRetentionMapping],
+        *,
+        authorized: bool = False,
+    ) -> RetentionWriteReport:
+        """Execute verified retention deletions and exact-match reimport restorations."""
+        cycle = self.settings.cycle_snapshot()
+        cfg = cycle.settings
+        ret = cfg["retention"]
+        if authorized is not True or cfg["processing_mode"] != "write" or ret["mode"] != "write":
+            raise PermissionError(
+                "Retention writes require authorization, write mode, and retention write mode"
+            )
+
+        kav_cfg = cfg["kavita"]
+        kap_cfg = cfg["kapowarr"]
+        kav_key_secret = cycle.credentials.get("kavita_api_key")
+        kap_key_secret = cycle.credentials.get("kapowarr_api_key")
+        kav_key = kav_key_secret.get_secret_value() if kav_key_secret else None
+        kap_key = kap_key_secret.get_secret_value() if kap_key_secret else None
+        if (
+            not kav_cfg["enabled"]
+            or not kav_cfg["url"]
+            or not kav_key
+            or not kap_cfg["enabled"]
+            or not kap_cfg["url"]
+            or not kap_key
+        ):
+            return RetentionWriteReport(status="failed", error="integrations_not_configured")
+
+        preview = self.preview_cycle(mappings)
+        if preview.status != "completed":
+            return RetentionWriteReport(status="failed", error=preview.error or "preview_failed")
+
+        scope = _account_scope(kav_cfg["url"], kav_key, kav_cfg["confirmed_identity"])
+        kavita = self._kavita_factory(kav_cfg["url"], kav_key)
+        kapowarr = self._kapowarr_factory(kap_cfg["url"], kap_key)
+        libraries = {lib["id"]: Path(lib["root"]) for lib in cfg["libraries"]}
+        mapping_by_key = {_candidate_key(m.library_id, m.relative_path): m for m in mappings}
+
+        deleted: list[dict[str, Any]] = []
+        restored: list[dict[str, Any]] = []
+        cancelled: list[dict[str, Any]] = list(preview.cancelled)
+        review: list[dict[str, Any]] = []
+        preserved_partial: list[dict[str, Any]] = []
+        now = self._clock()
+        cap = ret["max_deletions_per_cycle"]
+
+        for candidate in preview.eligible_preview:
+            if len(deleted) >= cap:
+                break
+            key = candidate["candidate_key"]
+            mapping = mapping_by_key.get(key)
+            if mapping is None:
+                continue
+            lib_root = libraries.get(mapping.library_id)
+            if lib_root is None:
+                continue
+            file_path = (lib_root / mapping.relative_path).resolve(strict=False)
+
+            try:
+                live_keep = (
+                    kavita.keep(ret["keep_list_id"]) if ret["keep_list_id"] is not None else set()
+                )
+                live_chapter = kavita.chapter(mapping.kavita_chapter_id)
+            except (KavitaError, OSError, RuntimeError, ValueError):
+                review.append({"candidate_key": key, "reason": "pre_delete_recheck_failed"})
+                continue
+
+            if mapping.kavita_chapter_id in live_keep:
+                self._cancel_if_present(key, "protected_by_keep_list_recheck", now, cancelled)
+                continue
+            if not _is_completed(live_chapter):
+                self._cancel_if_present(key, "unread_on_recheck", now, cancelled)
+                continue
+            if (
+                not file_path.is_file()
+                or file_path.is_symlink()
+                or archive.sha256(file_path) != candidate["file_sha256"]
+                or self._has_pending_work(mapping.library_id, mapping.relative_path)
+            ):
+                self._cancel_if_present(key, "source_changed_before_delete", now, cancelled)
+                continue
+            if not self._has_matching_history(
+                scope,
+                mapping.comicvine_volume_id,
+                mapping.issue_number,
+                candidate["file_sha256"],
+            ):
+                review.append({"candidate_key": key, "reason": "missing_verified_history"})
+                continue
+
+            with self.jobs._connect() as db:
+                db.execute(
+                    """UPDATE retention_candidates SET status='deleting', updated=?
+                    WHERE candidate_key=?""",
+                    (now, key),
+                )
+            try:
+                kapowarr.unmonitor_issue(mapping.kapowarr_issue_id, authorized=True)
+                kapowarr.delete_file(mapping.kapowarr_file_id, authorized=True)
+            except (KapowarrAPIError, OSError, RuntimeError, ValueError):
+                with self.jobs._connect() as db:
+                    db.execute(
+                        """UPDATE retention_candidates
+                        SET status='review', reason='uncertain_deletion', updated=?
+                        WHERE candidate_key=?""",
+                        (now, key),
+                    )
+                review.append(
+                    {
+                        "candidate_key": key,
+                        "relative_path": mapping.relative_path,
+                        "reason": "uncertain_deletion",
+                    }
+                )
+                continue
+
+            with self.jobs._connect() as db:
+                db.execute(
+                    """UPDATE retention_candidates
+                    SET status='deleted', reason=NULL, updated=?
+                    WHERE candidate_key=?""",
+                    (now, key),
+                )
+                db.execute(
+                    """UPDATE retention_history
+                    SET deleted_at=?
+                    WHERE account_scope=? AND comicvine_volume_id=?
+                    AND issue_number=? AND file_sha256=?""",
+                    (
+                        now,
+                        scope,
+                        mapping.comicvine_volume_id,
+                        mapping.issue_number,
+                        candidate["file_sha256"],
+                    ),
+                )
+
+            folder = Path(mapping.relative_path).parent.as_posix()
+            rec = None
+            if self._deliveries is not None and folder not in ("", "."):
+                try:
+                    rec = self._deliveries.record_intent(
+                        "kavita_scan", mapping.library_id, folder, job_id=f"retention:{key}"
+                    )
+                    self._deliveries.confirm_outcome(f"retention:{key}", verified_action="written")
+                except (OSError, PermissionError, ValueError):
+                    rec = None
+
+            self._notify_milestone(
+                f"deleted:{key}:{candidate['file_sha256']}",
+                "deleted",
+                mapping.relative_path,
+                int(now),
+                0,
+                preview=False,
+                now=now,
+            )
+            deleted.append(
+                {
+                    "candidate_key": key,
+                    "library_id": mapping.library_id,
+                    "relative_path": mapping.relative_path,
+                    "file_sha256": candidate["file_sha256"],
+                    "kavita_delivery_id": rec.id if rec else None,
+                }
+            )
+
+        for mapping in mappings:
+            lib_root = libraries.get(mapping.library_id)
+            if lib_root is None:
+                continue
+            file_path = (lib_root / mapping.relative_path).resolve(strict=False)
+            if not file_path.is_file() or file_path.is_symlink():
+                continue
+            file_digest = archive.sha256(file_path)
+            try:
+                live_chapter = kavita.chapter(mapping.kavita_chapter_id)
+            except (KavitaError, OSError, RuntimeError, ValueError):
+                continue
+            if _is_completed(live_chapter):
+                continue
+            pages_read = live_chapter.get("pagesRead", 0)
+            if type(pages_read) is int and pages_read > 0:
+                if self._has_matching_history(
+                    scope, mapping.comicvine_volume_id, mapping.issue_number, file_digest
+                ):
+                    preserved_partial.append(
+                        {
+                            "library_id": mapping.library_id,
+                            "relative_path": mapping.relative_path,
+                            "pages_read": pages_read,
+                        }
+                    )
+                continue
+
+            if self._has_matching_history(
+                scope, mapping.comicvine_volume_id, mapping.issue_number, file_digest
+            ):
+                if self._is_already_restored(
+                    scope, mapping.comicvine_volume_id, mapping.issue_number, file_digest
+                ):
+                    continue
+                try:
+                    kavita.restore(
+                        mapping.kavita_series_id, mapping.kavita_chapter_id, authorized=True
+                    )
+                except (KavitaError, OSError, RuntimeError, ValueError):
+                    review.append(
+                        {
+                            "library_id": mapping.library_id,
+                            "relative_path": mapping.relative_path,
+                            "reason": "restore_failed",
+                        }
+                    )
+                    continue
+                with self.jobs._connect() as db:
+                    db.execute(
+                        """UPDATE retention_history SET restored_at=?
+                        WHERE account_scope=? AND comicvine_volume_id=?
+                        AND issue_number=? AND file_sha256=?""",
+                        (
+                            now,
+                            scope,
+                            mapping.comicvine_volume_id,
+                            mapping.issue_number,
+                            file_digest,
+                        ),
+                    )
+                self._notify_milestone(
+                    f"restored:{mapping.library_id}:{mapping.relative_path}:{file_digest}",
+                    "restored",
+                    mapping.relative_path,
+                    int(now),
+                    0,
+                    preview=False,
+                    now=now,
+                )
+                restored.append(
+                    {
+                        "library_id": mapping.library_id,
+                        "relative_path": mapping.relative_path,
+                        "file_sha256": file_digest,
+                    }
+                )
+            elif self._has_cross_account_history(
+                scope, mapping.comicvine_volume_id, mapping.issue_number, file_digest
+            ):
+                review.append(
+                    {
+                        "library_id": mapping.library_id,
+                        "relative_path": mapping.relative_path,
+                        "reason": "cross_account_restore_hold",
+                    }
+                )
+
+        return RetentionWriteReport(
+            status="completed",
+            deleted=tuple(deleted),
+            restored=tuple(restored),
+            cancelled=tuple(cancelled),
+            review=tuple(review),
+            preserved_partial_reread=tuple(preserved_partial),
+        )
+
+    def _is_already_restored(
+        self, scope: str, cv_volume_id: int, issue_number: str, file_sha256: str
+    ) -> bool:
+        with self.jobs._connect() as db:
+            row = db.execute(
+                """SELECT restored_at FROM retention_history
+                WHERE account_scope=? AND comicvine_volume_id=?
+                AND issue_number=? AND file_sha256=? LIMIT 1""",
+                (scope, cv_volume_id, issue_number, file_sha256),
+            ).fetchone()
+        return bool(row and row["restored_at"] is not None)
+
+    def _has_cross_account_history(
+        self, scope: str, cv_volume_id: int, issue_number: str, file_sha256: str
+    ) -> bool:
+        with self.jobs._connect() as db:
+            row = db.execute(
+                """SELECT 1 FROM retention_history
+                WHERE account_scope!=? AND comicvine_volume_id=?
+                AND issue_number=? AND file_sha256=? LIMIT 1""",
+                (scope, cv_volume_id, issue_number, file_sha256),
+            ).fetchone()
+        return row is not None
