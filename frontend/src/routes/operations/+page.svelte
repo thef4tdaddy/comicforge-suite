@@ -20,6 +20,7 @@
   let search = $state('');
   let busy = $state(false);
   let notice = $state('');
+  let pendingRollbackId = $state<string | null>(null);
 
   async function refreshAll() {
     if (!token) return;
@@ -93,6 +94,36 @@
       await refreshAll();
     } catch {
       notice = 'Could not acknowledge review item.';
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function retryJob(id: string) {
+    busy = true;
+    try {
+      await opsRequest(token, `/jobs/${id}/retry`, 'POST');
+      notice = 'Stale job cleared and fresh reconciliation queued.';
+      await refreshAll();
+    } catch {
+      notice =
+        'Job cannot be blindly replayed (uncertain publication or ineligible).';
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function confirmRollback(id: string) {
+    busy = true;
+    try {
+      await opsRequest(token, `/jobs/${id}/rollback?confirm=true`, 'POST');
+      pendingRollbackId = null;
+      notice =
+        'Metadata-only rollback queued (restores ComicInfo.xml bytes only, not original archive bytes).';
+      await refreshAll();
+    } catch {
+      notice =
+        'Metadata rollback rejected (requires write mode and unchanged settled CBZ).';
     } finally {
       busy = false;
     }
@@ -317,16 +348,29 @@
               {#each jobs as job (job.id)}
                 <tr>
                   <td><code>{job.library_id}/{job.relative_path}</code></td>
-                  <td>{job.kind} ({job.mode})</td>
+                  <td>
+                    {job.kind} ({job.mode}{#if job.settings_revision != null},
+                      rev {job.settings_revision}{/if})
+                  </td>
                   <td><strong>{job.status}</strong></td>
                   <td>
                     {job.error ??
                       (job.result?.action ? String(job.result.action) : '—')}
+                    {#if job.result?.backup_sha256}
+                      <br /><small>
+                        backup: {String(job.result.backup_sha256).slice(0, 12)}
+                      </small>
+                    {/if}
                   </td>
                   <td class="actions">
                     {#if job.status === 'queued' || job.status === 'running'}
                       <button disabled={busy} onclick={() => cancelJob(job.id)}>
                         Cancel
+                      </button>
+                    {/if}
+                    {#if job.retry_eligible}
+                      <button disabled={busy} onclick={() => retryJob(job.id)}>
+                        Retry / Reconcile
                       </button>
                     {/if}
                     {#if job.status === 'review'}
@@ -336,6 +380,30 @@
                       >
                         Acknowledge (mark failed)
                       </button>
+                    {/if}
+                    {#if job.rollback_eligible}
+                      {#if pendingRollbackId === job.id}
+                        <button
+                          class="primary"
+                          disabled={busy}
+                          onclick={() => confirmRollback(job.id)}
+                        >
+                          Confirm metadata-only rollback
+                        </button>
+                        <button
+                          disabled={busy}
+                          onclick={() => (pendingRollbackId = null)}
+                        >
+                          Cancel
+                        </button>
+                      {:else}
+                        <button
+                          disabled={busy}
+                          onclick={() => (pendingRollbackId = job.id)}
+                        >
+                          Rollback metadata
+                        </button>
+                      {/if}
                     {/if}
                   </td>
                 </tr>

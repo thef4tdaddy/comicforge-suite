@@ -211,3 +211,81 @@ def test_discord_notices_dedupe_preview_safety_and_failure_resilience(tmp_path):
     # Discord outage never raises or stops processing.
     fail_send[0] = True
     assert ops_restarted.notify_cycle_transition(error="HTTP 500") is True
+
+
+def test_ops_metadata_rollback_and_review_retry_safety(tmp_path):
+    from comicforge.core import archive
+    from comicforge.modules.tag.jobs import ForgeTagJobService
+
+    state = tmp_path / "state"
+    root = tmp_path / "library"
+    root.mkdir()
+    book = root / "Series A" / "book.cbz"
+    book.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(book, "w") as zf:
+        zf.writestr("001.jpg", b"page one")
+        zf.writestr("ComicInfo.xml", b"<ComicInfo><Series>Original</Series></ComicInfo>")
+    old = time.time() - 600
+    os.utime(book, (old, old))
+
+    app = create_app(state_directory=state)
+    api = TestClient(app)
+    ops = app.state.get_ops()
+    snap = ops.settings.snapshot()
+    cfg = RuntimeSettings.model_validate(snap["settings"]).model_copy(
+        update={
+            "libraries": [Library(id="comics", root=str(root))],
+            "processing_mode": "write",
+        }
+    )
+    ops.settings.update(SettingsUpdate(revision=snap["revision"], settings=cfg))
+    ops.jobs.scan_library("comics", settle=0)
+    ops.jobs.scan_library("comics", settle=0, inspect=True)
+
+    tag_svc = ForgeTagJobService(ops.jobs, ops.settings)
+    write_job = tag_svc.enqueue_confirmed(
+        "comics",
+        "Series A/book.cbz",
+        {"title": "Updated", "year": 2024, "comicvine_id": 123, "issue_number": "1"},
+    )
+    with ops.jobs.worker() as worker:
+        finished = worker.run_one(tag_svc.handlers())
+    assert finished.status == "completed"
+    ops.jobs.scan_library("comics", settle=0)
+    ops.jobs.scan_library("comics", settle=0, inspect=True)
+
+    headers = {"Authorization": f"Bearer {admin_token(state)}"}
+
+    # Unauthenticated rollback rejected.
+    assert api.post(f"/api/ops/jobs/{write_job.id}/rollback?confirm=true").status_code == 401
+    # Unconfirmed rollback rejected.
+    assert api.post(f"/api/ops/jobs/{write_job.id}/rollback", headers=headers).status_code == 422
+
+    # Confirmed rollback queues a verified metadata-only rollback job.
+    rb_resp = api.post(f"/api/ops/jobs/{write_job.id}/rollback?confirm=true", headers=headers)
+    assert rb_resp.status_code == 200
+    assert "ComicInfo.xml" in rb_resp.json()["limitations"]
+    with ops.jobs.worker() as worker:
+        rb_done = worker.run_one(tag_svc.handlers())
+    assert rb_done.status == "completed" and rb_done.result["action"] == "rolled_back"
+    assert archive.inspect_archive(book, root).tags["Series"] == "Original"
+
+    # Uncertain/interrupted write job MUST NOT be blindly replayed via /retry.
+    uncertain = ops.jobs.enqueue("comics", "Series A/book.cbz", "forgetag.automatic", {})
+    with ops.jobs._connect() as db:
+        db.execute(
+            "UPDATE jobs SET status='review', error='interrupted' WHERE id=?", (uncertain.id,)
+        )
+    assert api.post(f"/api/ops/jobs/{uncertain.id}/retry", headers=headers).status_code == 409
+
+    # Recoverable review job (e.g. settings_changed) clears stale job and queues reconcile.
+    recoverable = ops.jobs.enqueue("comics", "Series A/book.cbz", "forgetag.automatic", {})
+    with ops.jobs._connect() as db:
+        db.execute(
+            "UPDATE jobs SET status='review', error='settings_changed' WHERE id=?",
+            (recoverable.id,),
+        )
+    retry_resp = api.post(f"/api/ops/jobs/{recoverable.id}/retry", headers=headers)
+    assert retry_resp.status_code == 200
+    assert retry_resp.json()["reconcile_queued"] is True
+    assert ops.jobs.get(recoverable.id).status == "cancelled"

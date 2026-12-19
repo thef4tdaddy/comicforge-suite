@@ -31,6 +31,7 @@ export type OpsJob = {
   relative_path: string;
   kind: string;
   mode: 'preview' | 'write';
+  settings_revision?: number | null;
   status:
     'queued' | 'running' | 'completed' | 'failed' | 'review' | 'cancelled';
   attempts: number;
@@ -38,6 +39,8 @@ export type OpsJob = {
   cancel_requested: boolean;
   result: Record<string, unknown> | null;
   error: string | null;
+  rollback_eligible?: boolean;
+  retry_eligible?: boolean;
 };
 
 export type OpsDelivery = {
