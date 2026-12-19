@@ -20,8 +20,15 @@ jobs:
   report:
     runs-on: ubuntu-latest
     steps:
+      - name: Select Git object format
+        shell: bash
+        run: |
+          if [[ ${#GITHUB_SHA} == 64 ]]; then
+            echo 'GIT_DEFAULT_HASH=sha256' >> "$GITHUB_ENV"
+          fi
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       - name: Create maintenance report
         env:
