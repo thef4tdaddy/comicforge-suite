@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="ForgeOptimize icon">
+<defs>
+      <linearGradient id="optimize-metal" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#ffbd7d"/><stop offset="1" stop-color="#ee8249"/>
+      </linearGradient>
+    </defs>
+    <rect x="4" y="4" width="248" height="248" rx="54" fill="#171a32"/>
+    <rect x="8" y="8" width="240" height="240" rx="50" fill="none" stroke="#363951" stroke-width="2"/>
+    <path d="M128 22v15m-23-7 7 12m39-12-7 12" stroke="#ffbd7d" stroke-width="5" stroke-linecap="round"/>
+    <rect x="61" y="58" width="134" height="134" rx="12" fill="#ffedcb" stroke="#171a32" stroke-width="7"/>
+<rect x="78" y="75" width="100" height="100" rx="5" fill="#5d65a9"/>
+<path d="m78 155 33-37 20 23 24-31 23 29v36H78z" fill="url(#optimize-metal)"/>
+<circle cx="155" cy="96" r="9" fill="#ffedcb"/>
+<path d="M44 82v31h31M212 82v31h-31M44 168v-31h31m137 31v-31h-31" stroke="#171a32" stroke-width="17" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M44 82v31h31M212 82v31h-31M44 168v-31h31m137 31v-31h-31" stroke="#ffbd7d" stroke-width="9" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M69 202h118l-13 14H82z" fill="#ee8249"/>
+    <path d="M99 198h58" stroke="#ffbd7d" stroke-width="4" stroke-linecap="round"/>
+</svg>

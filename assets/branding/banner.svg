@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 360" width="1280" height="360" role="img" aria-label="ComicForge — Engineered for comic collectors">
+<defs>
+    <linearGradient id="banner-bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#202440"/><stop offset="1" stop-color="#111428"/></linearGradient>
+    <pattern id="dots" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="3" cy="3" r="1.5" fill="#5d65a9" opacity=".35"/></pattern>
+    <clipPath id="banner-clip"><rect width="1280" height="360" rx="24"/></clipPath>
+    </defs><rect width="1280" height="360" rx="24" fill="url(#banner-bg)"/>
+    <g clip-path="url(#banner-clip)">
+    <path d="M965 -60 1400 -60 1400 410 790 410z" fill="#242744"/>
+    <path d="M1056 -60 1400 -60 1400 410 905 410z" fill="url(#dots)"/>
+    <path d="M965 -60 790 410" stroke="#5d65a9" stroke-width="3" opacity=".52"/>
+    <path d="M1150 0v360" stroke="#f39a35" stroke-width="2" opacity=".21"/>
+    <path d="M0 351H1280" stroke="#f39a35" stroke-width="9"/>
+    </g><rect x="2" y="2" width="1276" height="356" rx="22" fill="none" stroke="#363951" stroke-width="2"/><svg x="76" y="54" width="252" height="252" viewBox="0 0 256 256">
+  <title id="title">ComicForge</title>
+  <desc id="desc">An open comic book resting on a golden forge anvil.</desc>
+  <defs>
+    <linearGradient id="metal" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffd477"/>
+      <stop offset="1" stop-color="#f39a35"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="248" height="248" rx="54" fill="#171a32"/>
+  <rect x="8" y="8" width="240" height="240" rx="50" fill="none" stroke="#363951" stroke-width="2"/>
+  <!-- Forged metal base -->
+  <path d="M43 149h170l-27 26h-33c-2 15 6 26 18 34H84c12-8 20-19 18-34H68z" fill="url(#metal)"/>
+  <path d="M83 209h89l12 11H72z" fill="#f39a35"/>
+  <!-- Open comic, divided into distinct panels -->
+  <path d="M45 60c29-7 57-2 83 15 26-17 54-22 83-15v82c-30-5-57 0-83 17-26-17-53-22-83-17z" fill="#ffedcb" stroke="#171a32" stroke-width="7" stroke-linejoin="round"/>
+  <path d="M128 76v77" stroke="#171a32" stroke-width="6" stroke-linecap="round"/>
+  <path d="M58 72c20-3 38 1 58 11v27c-20-9-38-12-58-10z" fill="#f3a548"/>
+  <path d="M58 108c20-2 38 1 58 10v18c-20-8-38-11-58-9z" fill="#5d65a9"/>
+  <path d="M140 83c20-10 38-14 58-11v55c-20-2-38 1-58 9z" fill="#5d65a9"/>
+  <path d="M141 128l22-29 13 13 22-24v39c-20-2-38 1-57 9z" fill="#f3a548"/>
+  <circle cx="182" cy="87" r="6" fill="#ffedcb"/>
+  <!-- Forge sparks -->
+  <path d="M128 22v19M105 31l8 14M151 31l-8 14" stroke="#ffd477" stroke-width="5" stroke-linecap="round"/>
+</svg><text x="370" y="160" font-family="DejaVu Sans, sans-serif" font-weight="700" font-size="94" letter-spacing="-2.5" fill="#ffedcb">Comic<tspan fill="#ffd477">Forge</tspan></text><text x="375" y="216" fill="#ffedcb" font-family="DejaVu Sans, sans-serif" font-size="30" font-weight="400" text-anchor="start" >Engineered for comic collectors.</text><text x="375" y="259" fill="#a9afd9" font-family="DejaVu Sans, sans-serif" font-size="19" font-weight="700" text-anchor="start" letter-spacing="2.5">MANAGE  ·  ORGANIZE  ·  OPTIMIZE</text>
+</svg>
