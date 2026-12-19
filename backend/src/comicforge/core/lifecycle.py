@@ -14,10 +14,15 @@ from typing import Any, Literal
 
 from comicforge.core import scheduling
 from comicforge.core.jobs import JobStore
+from comicforge.core.notifications.discord import DiscordNotifier
 from comicforge.core.settings import SettingsStore
+from comicforge.integrations.delivery import DeliveryCycleReport, ExternalDeliveryService
 from comicforge.integrations.kapowarr import KapowarrClient
 from comicforge.integrations.kapowarr.client import read_secret
 from comicforge.integrations.kapowarr.webhook import ImportWebhook
+from comicforge.integrations.kavita import KavitaClient
+from comicforge.modules.audit.retention import ConfirmedRetentionMapping, RetentionService
+from comicforge.modules.tag.jobs import ForgeTagJobService
 from comicforge.modules.tag.reconciliation import (
     KapowarrReconciler,
     ReconciliationReport,
@@ -56,6 +61,9 @@ class RuntimeLifecycle:
         reconciler_factory: Callable[[JobStore, SettingsStore, KapowarrClient | None], Any]
         | None = None,
         client_factory: Callable[[str, str], KapowarrClient] | None = None,
+        kavita_factory: Callable[[str, str], KavitaClient] | None = None,
+        notifier_factory: Callable[[str | None], DiscordNotifier] | None = None,
+        retention_mappings_provider: Callable[[], list[ConfirmedRetentionMapping]] | None = None,
         clock: Callable[[], float] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         stale_seconds: float = _DEFAULT_STALE_SECONDS,
@@ -69,10 +77,29 @@ class RuntimeLifecycle:
             )
         )
         self._client_factory = client_factory or (lambda url, key: KapowarrClient(url, key))
+        self._kavita_factory = kavita_factory or (lambda url, key: KavitaClient(url, key))
+        self._notifier_factory = notifier_factory
+        self._retention_mappings_provider = retention_mappings_provider
         self._clock = clock or jobs.clock
         self._monotonic = monotonic
         self._stale_seconds = stale_seconds
         self._max_jobs_per_cycle = max_jobs_per_cycle
+        self.deliveries = ExternalDeliveryService(
+            self.jobs,
+            self.settings,
+            kapowarr_factory=self._client_factory,
+            kavita_factory=self._kavita_factory,
+            clock=self._clock,
+        )
+        self.retention = RetentionService(
+            self.jobs,
+            self.settings,
+            kavita_factory=self._kavita_factory,
+            kapowarr_factory=self._client_factory,
+            deliveries=self.deliveries,
+            notifier_factory=self._notifier_factory,
+            clock=self._clock,
+        )
 
         self._owner_lock = threading.Lock()
         self._cycle_lock = threading.Lock()
@@ -292,13 +319,117 @@ class RuntimeLifecycle:
                 reconciler = self._reconciler_factory(self.jobs, self.settings, client)
                 report = reconciler.reconcile()
 
+                mode: scheduling.Mode = (
+                    "write" if config["processing_mode"] == "write" else "preview"
+                )
                 jobs_run = 0
+                completed_previews = []
                 if report.status == "completed":
                     while jobs_run < self._max_jobs_per_cycle and not self._stop_event.is_set():
                         job = reconciler.run_one()
                         if job is None:
                             break
                         jobs_run += 1
+                        if job.status == "completed":
+                            completed_previews.append(job)
+
+                # In explicit write mode, promote confirmed previews to pinned write jobs,
+                # record pre-mutation delivery intents, and run only ForgeTag write/rollback jobs.
+                write_files: list[dict[str, str]] = []
+                delivery_report = DeliveryCycleReport()
+                if mode == "write" and report.status == "completed":
+                    tag_service = ForgeTagJobService(self.jobs, self.settings)
+                    libraries_by_id = {lib["id"]: lib for lib in config["libraries"]}
+                    for preview_job in completed_previews:
+                        action = (preview_job.result or {}).get("action")
+                        if action not in ("proposed", "conversion_required"):
+                            continue
+                        if action == "conversion_required" and not config["convert_cbr"]:
+                            continue
+                        if self._has_active_or_review_write(
+                            preview_job.library_id, preview_job.relative_path
+                        ):
+                            continue
+                        vol = preview_job.payload.get("volume") or {}
+                        iss = preview_job.payload.get("issue") or {}
+                        confirmation = {
+                            "title": vol.get("title"),
+                            "year": vol.get("year"),
+                            "comicvine_id": vol.get("comicvine_id"),
+                            "issue_number": iss.get("issue_number"),
+                        }
+                        try:
+                            write_job = tag_service.enqueue_confirmed(
+                                preview_job.library_id,
+                                preview_job.relative_path,
+                                confirmation,
+                            )
+                        except (OSError, PermissionError, ValueError):
+                            continue
+                        self._record_write_delivery_intents(
+                            write_job.id,
+                            preview_job.library_id,
+                            preview_job.relative_path,
+                            vol.get("id"),
+                            libraries_by_id.get(preview_job.library_id, {}),
+                            config,
+                        )
+
+                    # Drain ONLY ForgeTag automatic & rollback jobs; keep flow jobs isolated.
+                    write_jobs_run = 0
+                    with self.jobs.worker() as worker:
+                        while (
+                            write_jobs_run < self._max_jobs_per_cycle
+                            and not self._stop_event.is_set()
+                        ):
+                            done = worker.run_one(
+                                tag_service.handlers(),
+                                kinds=("forgetag.automatic", "forgetag.rollback"),
+                            )
+                            if done is None:
+                                break
+                            write_jobs_run += 1
+                            jobs_run += 1
+                            done_action = (done.result or {}).get("action")
+                            if done.status == "completed" and done_action in (
+                                "written",
+                                "converted",
+                            ):
+                                write_files.append(
+                                    {"file": done.relative_path, "status": str(done_action)}
+                                )
+                            elif done.status == "review":
+                                write_files.append({"file": done.relative_path, "status": "review"})
+
+                    # Deliver eligible external Kapowarr refreshes and Kavita folder scans.
+                    delivery_report = self.deliveries.deliver_pending()
+
+                # Opt-in retention (off by default; preview cannot delete; write uses #81 guards).
+                ret_mode = config["retention"]["mode"]
+                if ret_mode != "off" and self._retention_mappings_provider is not None:
+                    ret_mappings = self._retention_mappings_provider()
+                    if ret_mode == "preview":
+                        self.retention.preview_cycle(ret_mappings)
+                    elif ret_mode == "write" and mode == "write":
+                        self.retention.write_cycle(ret_mappings, authorized=True)
+                        delivery_report = self.deliveries.deliver_pending()
+
+                # Compute real PendingWork for adaptive retry/poll scheduling.
+                eligible_deliveries = self.deliveries.list_deliveries(state="eligible", limit=500)
+                pending_work = scheduling.PendingWork(
+                    refresh_keys=tuple(
+                        dict.fromkeys(
+                            d.target_key
+                            for d in eligible_deliveries
+                            if d.adapter == "kapowarr_refresh"
+                        )
+                    ),
+                    folders=tuple(
+                        dict.fromkeys(
+                            d.target_key for d in eligible_deliveries if d.adapter == "kavita_scan"
+                        )
+                    ),
+                )
 
                 webhook_secret = cycle.credentials.get("webhook_token")
                 webhook_token = webhook_secret.get_secret_value() if webhook_secret else None
@@ -320,13 +451,23 @@ class RuntimeLifecycle:
                 delay = scheduling.next_delay(
                     webhook_seen=webhook_seen,
                     report=work_reports,
-                    pending=scheduling.PendingWork(),
-                    mode="preview",
+                    pending=pending_work,
+                    mode=mode,
                     failed=failed,
                     poll=poll,
                     settle=settle,
                     reconcile=reconcile,
                 )
+
+                # Emit best-effort deduplicated Discord state-transition notices.
+                self._notify_cycle(
+                    mode=mode,
+                    report=report,
+                    write_files=write_files,
+                    delivery_report=delivery_report,
+                    failed=failed,
+                )
+
                 if failed:
                     reason = "retry"
                     error = next(
@@ -353,6 +494,8 @@ class RuntimeLifecycle:
                     reason = "fallback_poll"
                 elif any(outcome.status == "settling" for outcome in report.outcomes):
                     reason = "settling"
+                elif mode == "write" and (pending_work.refresh_keys or pending_work.folders):
+                    reason = "delivery_retry"
                 elif delay is not None:
                     reason = "idle_reconcile"
                 else:
@@ -372,6 +515,88 @@ class RuntimeLifecycle:
                     delay_reason="retry",
                     error="lifecycle_cycle_failed",
                 )
+
+    def _has_active_or_review_write(self, library_id: str, relative_path: str) -> bool:
+        with self.jobs._connect() as db:
+            row = db.execute(
+                """SELECT 1 FROM jobs
+                WHERE library_id=? AND relative_path=?
+                AND kind IN ('forgetag.automatic','forgetag.rollback')
+                AND status IN ('queued','running','review') LIMIT 1""",
+                (library_id, relative_path),
+            ).fetchone()
+        return row is not None
+
+    def _record_write_delivery_intents(
+        self,
+        job_id: str,
+        library_id: str,
+        relative_path: str,
+        volume_id: Any,
+        library_cfg: Mapping[str, Any],
+        config: Mapping[str, Any],
+    ) -> None:
+        if (
+            Path(relative_path).suffix.casefold() == ".cbr"
+            and type(volume_id) is int
+            and volume_id > 0
+            and config["kapowarr"]["enabled"]
+            and config["kapowarr"]["url"]
+        ):
+            try:
+                self.deliveries.record_intent(
+                    "kapowarr_refresh", library_id, str(volume_id), job_id=job_id
+                )
+            except (OSError, PermissionError, ValueError):
+                pass
+        folder = Path(relative_path).parent.as_posix()
+        if (
+            folder not in ("", ".")
+            and config["kavita"]["enabled"]
+            and config["kavita"]["url"]
+            and library_cfg.get("kavita_root")
+        ):
+            try:
+                self.deliveries.record_intent("kavita_scan", library_id, folder, job_id=job_id)
+            except (OSError, PermissionError, ValueError):
+                pass
+
+    def _notify_cycle(
+        self,
+        *,
+        mode: str,
+        report: ReconciliationReport,
+        write_files: list[dict[str, str]],
+        delivery_report: DeliveryCycleReport,
+        failed: bool,
+    ) -> None:
+        from comicforge.core.operations import OperationsService
+
+        ops = OperationsService(
+            self.jobs,
+            self.settings,
+            self,
+            self.deliveries,
+            notifier_factory=self._notifier_factory,
+        )
+        if failed:
+            err = next(
+                (o.reason for o in report.outcomes if o.reason),
+                "reconciliation_failed",
+            )
+            ops.notify_cycle_transition(error=err)
+            return
+        files = list(write_files)
+        for o in report.outcomes:
+            if o.status == "review" and o.relative_path:
+                files.append({"file": o.relative_path, "status": "review"})
+        scan_request = "not_requested"
+        if mode == "write":
+            if delivery_report.retried or delivery_report.failed:
+                scan_request = "pending_retry"
+            elif delivery_report.accepted:
+                scan_request = "accepted"
+        ops.notify_cycle_transition(files, mode=mode, scan_request=scan_request)
 
     def _finish_cycle(
         self,
