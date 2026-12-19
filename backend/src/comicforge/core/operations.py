@@ -1,0 +1,312 @@
+"""Operational reports, Discord state-transition notices, and safe review actions."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable
+from dataclasses import asdict
+from typing import Any
+
+from comicforge.core.jobs import Job, JobStore
+from comicforge.core.lifecycle import RuntimeLifecycle
+from comicforge.core.notifications.discord import DiscordNotifier
+from comicforge.core.notifications.forgetag import ForgeTagNotificationAdapter
+from comicforge.core.settings import SettingsStore
+from comicforge.integrations.delivery import DeliveryState, ExternalDeliveryService
+
+_SAFE_ERROR_RE = re.compile(r"^[a-zA-Z0-9_.: -]{1,80}$")
+_LIBRARY_BUCKETS = (
+    "settling",
+    "unmapped",
+    "review",
+    "unchanged",
+    "proposed",
+    "written",
+    "converted",
+    "failed",
+)
+
+
+def sanitize_error(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if (
+        _SAFE_ERROR_RE.fullmatch(text)
+        and "/" not in text
+        and "\\" not in text
+        and "://" not in text
+    ):
+        return text
+    return "operation_failed"
+
+
+def _public_job(job: Job) -> dict[str, Any]:
+    return {
+        "id": job.id,
+        "library_id": job.library_id,
+        "relative_path": job.relative_path,
+        "kind": job.kind,
+        "mode": job.mode,
+        "status": job.status,
+        "attempts": job.attempts,
+        "max_attempts": job.max_attempts,
+        "cancel_requested": job.cancel_requested,
+        "result": job.result,
+        "error": sanitize_error(job.error),
+    }
+
+
+class OperationsService:
+    """Read-only operational views, bounded report export, Discord notices, and safe actions."""
+
+    def __init__(
+        self,
+        jobs: JobStore,
+        settings: SettingsStore,
+        lifecycle: RuntimeLifecycle,
+        deliveries: ExternalDeliveryService,
+        *,
+        notifier_factory: Callable[[str | None], DiscordNotifier] | None = None,
+    ) -> None:
+        self.jobs = jobs
+        self.settings = settings
+        self.lifecycle = lifecycle
+        self.deliveries = deliveries
+        self._notifier_factory = notifier_factory
+
+    def per_library_totals(self) -> dict[str, dict[str, int]]:
+        snap = self.settings.snapshot()
+        totals: dict[str, dict[str, int]] = {
+            lib["id"]: {bucket: 0 for bucket in _LIBRARY_BUCKETS}
+            for lib in snap["settings"]["libraries"]
+        }
+        with self.jobs._connect() as db:
+            for row in db.execute(
+                """SELECT library_id, status, COUNT(*) AS n
+                FROM inventory GROUP BY library_id, status"""
+            ).fetchall():
+                lib_totals = totals.setdefault(
+                    row["library_id"], {bucket: 0 for bucket in _LIBRARY_BUCKETS}
+                )
+                if row["status"] == "settling":
+                    lib_totals["settling"] += row["n"]
+                elif row["status"] == "review":
+                    lib_totals["review"] += row["n"]
+
+            has_recon = db.execute(
+                """SELECT 1 FROM sqlite_master
+                WHERE type='table' AND name='forgetag_reconciliation'"""
+            ).fetchone()
+            if has_recon is not None:
+                for row in db.execute(
+                    """SELECT library_id, status, result FROM forgetag_reconciliation
+                    WHERE library_id IS NOT NULL"""
+                ).fetchall():
+                    lib_totals = totals.setdefault(
+                        row["library_id"], {bucket: 0 for bucket in _LIBRARY_BUCKETS}
+                    )
+                    status = row["status"]
+                    result = json.loads(row["result"]) if row["result"] else {}
+                    reason = result.get("reason")
+                    if status == "no_op":
+                        lib_totals["unchanged"] += 1
+                    elif status == "review":
+                        if reason in ("out_of_library", "issue_has_no_files"):
+                            lib_totals["unmapped"] += 1
+                        else:
+                            lib_totals["review"] += 1
+                    elif status == "failed":
+                        lib_totals["failed"] += 1
+
+            for row in db.execute("SELECT library_id, status, result FROM jobs").fetchall():
+                lib_totals = totals.setdefault(
+                    row["library_id"], {bucket: 0 for bucket in _LIBRARY_BUCKETS}
+                )
+                status = row["status"]
+                result = json.loads(row["result"]) if row["result"] else {}
+                action = result.get("action")
+                if status == "failed":
+                    lib_totals["failed"] += 1
+                elif status == "review":
+                    lib_totals["review"] += 1
+                elif status == "completed":
+                    if action == "written":
+                        lib_totals["written"] += 1
+                    elif action == "converted":
+                        lib_totals["converted"] += 1
+                    elif action in ("proposed", "conversion_required"):
+                        lib_totals["proposed"] += 1
+                    elif action == "unchanged":
+                        lib_totals["unchanged"] += 1
+        return totals
+
+    def queue_counts(self) -> dict[str, int]:
+        counts = {
+            "queued": 0,
+            "running": 0,
+            "completed": 0,
+            "failed": 0,
+            "review": 0,
+            "cancelled": 0,
+        }
+        with self.jobs._connect() as db:
+            for row in db.execute("SELECT status, COUNT(*) AS n FROM jobs GROUP BY status"):
+                if row["status"] in counts:
+                    counts[row["status"]] = row["n"]
+        return counts
+
+    def list_jobs(
+        self,
+        *,
+        library_id: str | None = None,
+        status: str | None = None,
+        search: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        if not 1 <= limit <= 500:
+            raise ValueError("Invalid limit")
+        rows = self.jobs.list_jobs(limit=500)
+        needle = search.casefold().strip() if search else ""
+        filtered = []
+        for job in rows:
+            if library_id and job.library_id != library_id:
+                continue
+            if status and job.status != status:
+                continue
+            if needle and needle not in job.relative_path.casefold() and needle not in job.kind:
+                continue
+            filtered.append(_public_job(job))
+            if len(filtered) >= limit:
+                break
+        return filtered
+
+    def list_deliveries(
+        self, *, state: DeliveryState | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        records = self.deliveries.list_deliveries(state=state, limit=limit)
+        result = []
+        for rec in records:
+            item = asdict(rec)
+            item["last_error"] = sanitize_error(rec.last_error)
+            # Never expose raw endpoint URLs in operational summaries; keep masked flag only.
+            item["endpoint_configured"] = bool(rec.endpoint_url)
+            item.pop("endpoint_url", None)
+            result.append(item)
+        return result
+
+    def dashboard(self) -> dict[str, Any]:
+        snap = self.settings.snapshot()
+        cfg = snap["settings"]
+        return {
+            "schema_version": 1,
+            "mode": cfg["processing_mode"],
+            "convert_cbr": bool(cfg["convert_cbr"]),
+            "remove_cbr_source": bool(cfg["remove_cbr_source"]),
+            "retention_mode": cfg["retention"]["mode"],
+            "discord_enabled": bool(cfg["discord_enabled"]),
+            "lifecycle": self.lifecycle.status(),
+            "adapters": self.deliveries.connection_status(),
+            "queue_counts": self.queue_counts(),
+            "per_library_totals": self.per_library_totals(),
+            "recent_jobs": self.list_jobs(limit=25),
+            "pending_deliveries": self.list_deliveries(state="eligible", limit=50),
+        }
+
+    def export_report(self, *, limit: int = 200) -> dict[str, Any]:
+        if not 1 <= limit <= 500:
+            raise ValueError("Invalid report limit")
+        dash = self.dashboard()
+        actionable = [
+            job
+            for job in self.list_jobs(limit=limit)
+            if job["status"] in ("review", "failed", "queued", "running")
+        ]
+        return {
+            "schema_version": 1,
+            "generated_at": self.jobs.clock(),
+            "mode": dash["mode"],
+            "retention_mode": dash["retention_mode"],
+            "lifecycle": dash["lifecycle"],
+            "adapters": dash["adapters"],
+            "queue_counts": dash["queue_counts"],
+            "per_library_totals": dash["per_library_totals"],
+            "actionable_jobs": actionable,
+            "deliveries": self.list_deliveries(limit=limit),
+        }
+
+    def trigger_reconcile(self) -> dict[str, Any]:
+        woke_new = self.lifecycle.wake("manual")
+        return {"accepted": True, "already_pending": not woke_new}
+
+    def cancel_job(self, job_id: str) -> dict[str, Any]:
+        job = self.jobs.cancel(job_id)
+        return _public_job(job)
+
+    def acknowledge_review(self, job_id: str, *, reason: str = "acknowledged") -> dict[str, Any]:
+        """Acknowledge a review hold without marking it successful or replaying it."""
+        clean_reason = sanitize_error(reason) or "acknowledged"
+        with self.jobs._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if row is None:
+                raise KeyError("Unknown job")
+            if row["status"] != "review":
+                raise ValueError("Only review jobs can be acknowledged")
+            db.execute(
+                """UPDATE jobs SET status='failed', error=?, updated=?
+                WHERE id=? AND status='review'""",
+                (f"review_{clean_reason}", self.jobs.clock(), job_id),
+            )
+        return _public_job(self.jobs.get(job_id))
+
+    def retry_delivery(self, delivery_id: str, *, rebind: bool = False) -> dict[str, Any]:
+        rec = self.deliveries.retry(delivery_id, rebind_current_settings=rebind)
+        item = asdict(rec)
+        item["endpoint_configured"] = bool(rec.endpoint_url)
+        item.pop("endpoint_url", None)
+        return item
+
+    def notify_cycle_transition(
+        self,
+        files: list[dict[str, str]] | None = None,
+        *,
+        mode: str = "preview",
+        scan_request: str = "not_requested",
+        kavita_status: str = "connected",
+        error: str | None = None,
+    ) -> bool:
+        """Send best-effort deduplicated Discord notices; preview never announces applied writes."""
+        snap = self.settings.snapshot()
+        if not snap["settings"]["discord_enabled"]:
+            return False
+        webhook_url = self.settings.credential("discord_webhook")
+        if not webhook_url and self._notifier_factory is None:
+            return False
+        notifier = (
+            self._notifier_factory(webhook_url)
+            if self._notifier_factory is not None
+            else DiscordNotifier(self.jobs.directory, webhook_url)
+        )
+        adapter = ForgeTagNotificationAdapter(self.jobs.directory, webhook_url, notifier=notifier)
+        if error is not None:
+            adapter.update(error=error)
+            return True
+        sanitized_files = []
+        for row in files or []:
+            status = row.get("status", "")
+            # Preview mode must never announce applied writes or conversions.
+            if mode == "preview" and status in ("written", "converted"):
+                status = "proposed"
+            sanitized_files.append({"file": str(row.get("file", "")), "status": status})
+        report = {
+            "mode": mode,
+            "files": sanitized_files,
+            "scan_request": "not_requested" if mode == "preview" else scan_request,
+            "kavita_connection": {"status": kavita_status},
+        }
+        adapter.update(report=report)
+        return True

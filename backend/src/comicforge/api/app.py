@@ -9,12 +9,15 @@ from typing import Any
 
 from fastapi import FastAPI
 
+from comicforge.api.operations import operations_router
 from comicforge.api.settings import settings_router
 from comicforge.core.config import Settings
 from comicforge.core.jobs import JobStore
 from comicforge.core.lifecycle import DynamicImportWebhook, RuntimeLifecycle
 from comicforge.core.logging import configure_logging
+from comicforge.core.operations import OperationsService
 from comicforge.core.settings import SettingsStore
+from comicforge.integrations.delivery import ExternalDeliveryService
 
 
 class _LazyWebhookMount:
@@ -67,6 +70,16 @@ def create_app(
         lifecycle_holder.append(service)
         return service
 
+    @lru_cache(maxsize=1)
+    def get_ops() -> OperationsService:
+        lifecycle = get_lifecycle()
+        deliveries = ExternalDeliveryService(
+            lifecycle.jobs,
+            lifecycle.settings,
+            clock=clock,
+        )
+        return OperationsService(lifecycle.jobs, lifecycle.settings, lifecycle, deliveries)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if start_lifecycle:
@@ -79,7 +92,9 @@ def create_app(
 
     application = FastAPI(title="ComicForge", lifespan=lifespan)
     application.state.get_lifecycle = get_lifecycle
+    application.state.get_ops = get_ops
     application.include_router(settings_router(state, external))
+    application.include_router(operations_router(get_ops))
     application.mount("/hooks", _LazyWebhookMount(get_lifecycle), name="hooks")
 
     @application.get("/api/health")

@@ -1,0 +1,109 @@
+"""Authenticated operational endpoints for dashboard, jobs, reports, and safe actions."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Literal
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
+
+from comicforge.core.operations import OperationsService
+from comicforge.core.settings import token_matches
+from comicforge.integrations.delivery import DeliveryState
+
+
+def operations_router(get_ops: Callable[[], OperationsService]) -> APIRouter:
+    router = APIRouter(prefix="/api/ops", tags=["operations"])
+
+    def authorize(request: Request) -> OperationsService:
+        try:
+            ops = get_ops()
+            authorization = request.headers.get("authorization", "")
+            token = (
+                authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else ""
+            )
+            if not token_matches(ops.jobs.directory, token):
+                raise HTTPException(401, "Admin authorization required")
+            return ops
+        except HTTPException:
+            raise
+        except (OSError, ValueError):
+            raise HTTPException(503, "Operational storage unavailable") from None
+
+    def response(value: object) -> JSONResponse:
+        return JSONResponse(value, headers={"Cache-Control": "no-store"})
+
+    @router.get("/dashboard")
+    def dashboard(request: Request):
+        return response(authorize(request).dashboard())
+
+    @router.get("/jobs")
+    def list_jobs(
+        request: Request,
+        library_id: str | None = None,
+        status: Literal["queued", "running", "completed", "failed", "review", "cancelled"]
+        | None = None,
+        search: str | None = None,
+        limit: int = Query(default=100, ge=1, le=500),
+    ):
+        ops = authorize(request)
+        return response(
+            {
+                "jobs": ops.list_jobs(
+                    library_id=library_id, status=status, search=search, limit=limit
+                )
+            }
+        )
+
+    @router.get("/deliveries")
+    def list_deliveries(
+        request: Request,
+        state: DeliveryState | None = None,
+        limit: int = Query(default=100, ge=1, le=500),
+    ):
+        ops = authorize(request)
+        return response({"deliveries": ops.list_deliveries(state=state, limit=limit)})
+
+    @router.get("/report")
+    def export_report(
+        request: Request,
+        limit: int = Query(default=200, ge=1, le=500),
+    ):
+        ops = authorize(request)
+        return response(ops.export_report(limit=limit))
+
+    @router.post("/reconcile")
+    def manual_reconcile(request: Request):
+        ops = authorize(request)
+        return response(ops.trigger_reconcile())
+
+    @router.post("/jobs/{job_id}/cancel")
+    def cancel_job(job_id: str, request: Request):
+        ops = authorize(request)
+        try:
+            return response(ops.cancel_job(job_id))
+        except KeyError:
+            raise HTTPException(404, "Job not found") from None
+
+    @router.post("/jobs/{job_id}/acknowledge")
+    def acknowledge_job(job_id: str, request: Request):
+        ops = authorize(request)
+        try:
+            return response(ops.acknowledge_review(job_id))
+        except KeyError:
+            raise HTTPException(404, "Job not found") from None
+        except ValueError:
+            raise HTTPException(409, "Only review jobs can be acknowledged") from None
+
+    @router.post("/deliveries/{delivery_id}/retry")
+    def retry_delivery(delivery_id: str, request: Request, rebind: bool = False):
+        ops = authorize(request)
+        try:
+            return response(ops.retry_delivery(delivery_id, rebind=rebind))
+        except KeyError:
+            raise HTTPException(404, "Delivery not found") from None
+        except ValueError:
+            raise HTTPException(409, "Only failed or review deliveries can be retried") from None
+
+    return router
