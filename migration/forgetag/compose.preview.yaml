@@ -1,0 +1,27 @@
+# Isolated migration validation only. Do not attach production library/state as writable.
+services:
+  comicforge-tagger:
+    build: .
+    image: comicforge-tagger:migration-local
+    user: "${FORGETAG_UID:-10001}:${FORGETAG_GID:-10001}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      MODE: preview
+      CLEANUP_MODE: "off"
+      CONVERT_CBR: "false"
+      COMICS_ROOT: /comics
+      STATE_DIR: /state
+      KAPOWARR_URL: "${KAPOWARR_URL:-http://kapowarr:5656}"
+      KAPOWARR_API_KEY: "${KAPOWARR_API_KEY:-}"
+      KAVITA_URL: "${KAVITA_URL:-http://kavita:5000}"
+      KAVITA_API_KEY: "${KAVITA_API_KEY:-}"
+      KAVITA_COMICS_ROOT: /comics
+      RECONCILE_SECONDS: "3600"
+      POLL_SECONDS: "300"
+    volumes:
+      - "${FORGETAG_TEST_LIBRARY:?Set an isolated test library path}:/comics:ro"
+      - "${FORGETAG_TEST_STATE:?Set a separate writable state path}:/state"
+    stop_grace_period: 15m
+    restart: "no"
