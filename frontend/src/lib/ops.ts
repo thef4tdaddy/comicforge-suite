@@ -1,0 +1,110 @@
+export type LifecycleStatus = {
+  running: boolean;
+  healthy: boolean;
+  stale: boolean;
+  last_heartbeat: number | null;
+  last_cycle_started: number | null;
+  last_cycle_completed: number | null;
+  last_success_at: number | null;
+  last_status: string;
+  last_error: string | null;
+  next_cycle_at: number | null;
+  delay_reason: string | null;
+  webhook_verified: boolean;
+};
+
+export type AdapterStatus = {
+  enabled: boolean;
+  endpoint_configured: boolean;
+  credential_status: 'configured' | 'external' | 'missing';
+  confirmed_identity: string | null;
+  pending_verification: number;
+  eligible: number;
+  accepted: number;
+  failed: number;
+  review: number;
+};
+
+export type OpsJob = {
+  id: string;
+  library_id: string;
+  relative_path: string;
+  kind: string;
+  mode: 'preview' | 'write';
+  status:
+    'queued' | 'running' | 'completed' | 'failed' | 'review' | 'cancelled';
+  attempts: number;
+  max_attempts: number;
+  cancel_requested: boolean;
+  result: Record<string, unknown> | null;
+  error: string | null;
+};
+
+export type OpsDelivery = {
+  id: string;
+  adapter: 'kapowarr_refresh' | 'kavita_scan';
+  library_id: string;
+  target_key: string;
+  state: 'pending_verification' | 'eligible' | 'accepted' | 'failed' | 'review';
+  attempts: number;
+  max_attempts: number;
+  last_error: string | null;
+  endpoint_configured: boolean;
+};
+
+export type DashboardData = {
+  schema_version: number;
+  mode: 'preview' | 'write';
+  convert_cbr: boolean;
+  remove_cbr_source: boolean;
+  retention_mode: 'off' | 'preview' | 'write';
+  discord_enabled: boolean;
+  lifecycle: LifecycleStatus;
+  adapters: Record<'kapowarr' | 'kavita', AdapterStatus>;
+  queue_counts: Record<string, number>;
+  per_library_totals: Record<string, Record<string, number>>;
+  recent_jobs: OpsJob[];
+  pending_deliveries: OpsDelivery[];
+};
+
+export type RetentionReport = {
+  schema_version: number;
+  mode: 'off' | 'preview' | 'write';
+  minimum_age_days: number;
+  keep_list_id: number | null;
+  max_deletions_per_cycle: number;
+  candidates: {
+    candidate_key: string;
+    library_id: string;
+    relative_path: string;
+    due_at: number;
+    status: string;
+    reason: string | null;
+  }[];
+  history_records: number;
+};
+
+export async function opsRequest<T>(
+  token: string,
+  path: string,
+  method: 'GET' | 'POST' = 'GET',
+  fetchImpl: typeof fetch = fetch,
+): Promise<T> {
+  const response = await fetchImpl('/api/ops' + path, {
+    method,
+    headers: {
+      Authorization: 'Bearer ' + token,
+      Accept: 'application/json',
+    },
+    cache: 'no-store',
+  });
+  if (!response.ok) {
+    throw new Error(`Operational request failed (${response.status})`);
+  }
+  return (await response.json()) as T;
+}
+
+export function formatTimestamp(epochSeconds: number | null): string {
+  if (!epochSeconds) return 'Never';
+  return new Date(epochSeconds * 1000).toLocaleString();
+}
