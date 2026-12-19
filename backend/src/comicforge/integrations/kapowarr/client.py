@@ -71,13 +71,13 @@ def _normalize_file(file: Any, endpoint: str) -> dict[str, Any]:
 
 
 def _normalize_issue(issue: Any, endpoint: str) -> dict[str, Any]:
-    if not isinstance(issue, dict) or not isinstance(issue.get("files", []), list):
+    if not isinstance(issue, dict) or not isinstance(issue.get("files"), list):
         raise _invalid_mapping(endpoint)
     if issue.get("issue_number") is None:
         raise _invalid_mapping(endpoint)
     result = {
         "issue_number": issue["issue_number"],
-        "files": [_normalize_file(file, endpoint) for file in issue.get("files", [])],
+        "files": [_normalize_file(file, endpoint) for file in issue["files"]],
     }
     if "id" in issue:
         result["id"] = _response_id(issue, endpoint)
@@ -191,7 +191,7 @@ class KapowarrClient:
         if (
             not isinstance(result, dict)
             or "id" not in result
-            or not isinstance(result.get("issues", []), list)
+            or not isinstance(result.get("issues"), list)
         ):
             raise _invalid_mapping(endpoint)
         return {
@@ -199,7 +199,7 @@ class KapowarrClient:
             "title": result.get("title"),
             "year": result.get("year"),
             "comicvine_id": result.get("comicvine_id"),
-            "issues": [_normalize_issue(issue, endpoint) for issue in result.get("issues", [])],
+            "issues": [_normalize_issue(issue, endpoint) for issue in result["issues"]],
         }
 
     def get_issue(self, issue_id: int) -> dict[str, Any]:

@@ -24,7 +24,7 @@ from typing import Any, Literal
 
 from comicforge.core import archive, scheduling
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MAX_JSON = 64 * 1024
 ARCHIVES = {".cbz", ".cbr"}
 JobMode = Literal["preview", "write"]
@@ -49,11 +49,13 @@ SCHEMA = (
         created REAL NOT NULL, available REAL NOT NULL, updated REAL NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL,
         owner TEXT, cancel_requested INTEGER NOT NULL DEFAULT 0,
-        result TEXT, error TEXT
+        result TEXT, error TEXT, idempotency_key TEXT
     )""",
     """CREATE UNIQUE INDEX one_running_per_archive ON jobs(resource)
         WHERE status = 'running'""",
     "CREATE INDEX eligible_jobs ON jobs(status, available, created)",
+    """CREATE UNIQUE INDEX unique_job_idempotency_key ON jobs(idempotency_key)
+        WHERE idempotency_key IS NOT NULL""",
 )
 
 
@@ -144,6 +146,13 @@ class JobStore:
             if version == 0:
                 for statement in SCHEMA:
                     db.execute(statement)
+                db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            elif version == 1:
+                db.execute("ALTER TABLE jobs ADD COLUMN idempotency_key TEXT")
+                db.execute(
+                    """CREATE UNIQUE INDEX unique_job_idempotency_key ON jobs(idempotency_key)
+                    WHERE idempotency_key IS NOT NULL"""
+                )
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             elif version != SCHEMA_VERSION:
                 raise ValueError("Unsupported Core database schema")
@@ -328,6 +337,7 @@ class JobStore:
         mode: JobMode = "preview",
         authorized: bool = False,
         max_attempts: int = 3,
+        idempotency_key: str | None = None,
     ) -> Job:
         if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", kind):
             raise ValueError("Invalid job kind")
@@ -339,14 +349,36 @@ class JobStore:
             raise ValueError("Invalid job mode or retry limit")
         if mode == "write" and authorized is not True:
             raise PermissionError("Write jobs require explicit authorization")
+        if idempotency_key is not None and (
+            not isinstance(idempotency_key, str)
+            or not re.fullmatch(r"[a-f0-9]{64}", idempotency_key)
+        ):
+            raise ValueError("Invalid job idempotency key")
         root = self.library_root(library_id)
         path, relative = _relative(root, relative_path)
         expected = scheduling.fingerprint(path)
         resource = unicodedata.normalize("NFC", str(path)).casefold()
         job_id = uuid.uuid4().hex
         now = self.clock()
+        payload_json = _json(dict(payload))
+        expected_json = _json(asdict(expected))
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            if idempotency_key is not None:
+                existing = db.execute(
+                    "SELECT * FROM jobs WHERE idempotency_key=?", (idempotency_key,)
+                ).fetchone()
+                if existing is not None:
+                    if (
+                        existing["library_id"] != library_id
+                        or existing["relative_path"] != relative
+                        or existing["kind"] != kind
+                        or existing["mode"] != mode
+                        or existing["payload"] != payload_json
+                        or existing["expected"] != expected_json
+                    ):
+                        raise ValueError("Job idempotency key was reused for different work")
+                    return self._job(existing)
             if mode == "write":
                 current = db.execute(
                     """SELECT status,fingerprint FROM inventory
@@ -361,8 +393,8 @@ class JobStore:
                     raise ValueError("Write source is not settled; scan again")
             db.execute(
                 """INSERT INTO jobs(id,library_id,relative_path,resource,kind,mode,payload,
-                expected,status,created,available,updated,max_attempts)
-                VALUES (?,?,?,?,?,?,?,?,'queued',?,?,?,?)""",
+                expected,status,created,available,updated,max_attempts,idempotency_key)
+                VALUES (?,?,?,?,?,?,?,?,'queued',?,?,?,?,?)""",
                 (
                     job_id,
                     library_id,
@@ -370,12 +402,13 @@ class JobStore:
                     resource,
                     kind,
                     mode,
-                    _json(dict(payload)),
-                    _json(asdict(expected)),
+                    payload_json,
+                    expected_json,
                     now,
                     now,
                     now,
                     max_attempts,
+                    idempotency_key,
                 ),
             )
         return self.get(job_id)
@@ -463,17 +496,30 @@ class JobStore:
                 (now, now),
             ).rowcount
 
-    def _claim(self, owner: str) -> Job | None:
+    def _claim(self, owner: str, kinds: tuple[str, ...] | None = None) -> Job | None:
+        if kinds is not None and (
+            not isinstance(kinds, tuple)
+            or not kinds
+            or any(not isinstance(kind, str) or not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", kind)
+                   for kind in kinds)
+        ):
+            raise ValueError("Invalid job kind filter")
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             now = self.clock()
+            kind_filter = ""
+            values: tuple[Any, ...] = (now,)
+            if kinds is not None:
+                kind_filter = "AND candidate.kind IN (" + ",".join("?" for _ in kinds) + ")"
+                values += kinds
             row = db.execute(
-                """SELECT * FROM jobs AS candidate
+                f"""SELECT * FROM jobs AS candidate
                 WHERE status='queued' AND available<=? AND attempts<max_attempts
+                {kind_filter}
                 AND NOT EXISTS(SELECT 1 FROM jobs active
                     WHERE active.resource=candidate.resource AND active.status='running')
                 ORDER BY created,id LIMIT 1""",
-                (now,),
+                values,
             ).fetchone()
             if row is None:
                 return None
@@ -567,13 +613,18 @@ class Worker:
         self.owner = owner
         self.active = True
 
-    def claim(self) -> Job | None:
+    def claim(self, *, kinds: tuple[str, ...] | None = None) -> Job | None:
         if not self.active:
             raise RuntimeError("Worker session ended")
-        return self.store._claim(self.owner)
+        return self.store._claim(self.owner, kinds)
 
-    def run_one(self, handlers: Mapping[str, Callable[[JobContext], JobOutcome]]) -> Job | None:
-        job = self.claim()
+    def run_one(
+        self,
+        handlers: Mapping[str, Callable[[JobContext], JobOutcome]],
+        *,
+        kinds: tuple[str, ...] | None = None,
+    ) -> Job | None:
+        job = self.claim(kinds=kinds)
         if job is None:
             return None
         context = None

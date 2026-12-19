@@ -50,3 +50,22 @@ content fingerprints, not original compressed archive bytes.
 As in the staged metadata planner, recently changed files (less than five minutes
 old) are held for review/retry. Archive safety limits and XML validation are
 provided by ForgeCore.
+
+## Kapowarr reconciliation
+
+`KapowarrReconciler` fetches and validates the bounded Kapowarr volume snapshot
+before it scans the configured Core libraries. It accepts only stable,
+unambiguous mappings with confirmed Kapowarr volume, issue, and file identities.
+Incomplete API responses fail the cycle without queueing partial work; unsafe,
+out-of-library, multi-file, and ambiguous mappings are persisted for review.
+
+The cycle records observations, signatures, preview job links, and outcomes in
+the shared Core SQLite database. Repeated cycles reuse idempotent jobs for the
+same mapping and file fingerprint. CBZ work is queued as `forgetag.preview` with
+the relevant settings and mapping pinned in the job payload. CBR files are
+checked for conversion eligibility and may receive a preview job, but neither
+their source nor a CBZ target is changed.
+
+The service does not start a scheduler, authorize writes, or request a Kapowarr
+refresh/scan. `run_one()` claims only `forgetag.preview` jobs; other job types,
+including assigned flows, remain queued for their owning worker.
