@@ -212,3 +212,37 @@ def test_api_key_file_takes_precedence() -> None:
             client = KavitaClient.from_environment()
 
     assert client.api_key == "file-key"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://user:password@example.test",
+        "https://example.test?api_key=secret",
+        "https://example.test#private",
+        "https://example.test:99999",
+        "https://",
+        "ftp://example.test",
+        "https://example.test/\nprivate",
+    ],
+)
+def test_unsafe_base_url_rejected_without_echoing_value(url):
+    with pytest.raises(ValueError, match="^Invalid Kavita URL$"):
+        KavitaClient(url, "private-key")
+
+
+def test_bad_credentials_and_pagination_fail_closed():
+    with pytest.raises(ValueError, match="KAVITA_API_KEY"):
+        KavitaClient("https://example.test", "key\nX-Extra: secret")
+    client = KavitaClient("https://example.test", "key")
+    with patch.object(
+        client, "_request", return_value=([{"sessionId": 1}], {"Pagination": '{"totalPages":0}'})
+    ):
+        with pytest.raises(KavitaError, match="Invalid pagination"):
+            client.history(3)
+
+
+def test_kavita_remote_root_traversal_is_rejected():
+    client = KavitaClient("https://example.test", "key")
+    with pytest.raises(ValueError, match="absolute"):
+        client.request_folder_scan("/comics/Series", "/comics", "/library/../outside")

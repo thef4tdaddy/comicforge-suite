@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+_MAX_RESPONSE_BYTES = 32 * 1024**2
+
 
 class KavitaError(RuntimeError):
     """Credential-safe Kavita API error."""
@@ -53,10 +55,24 @@ class KavitaClient:
     """Kavita API operations; reading-progress writes require explicit authorization."""
 
     def __init__(self, url: str, api_key: str, *, timeout: float = 60) -> None:
-        parsed = urllib.parse.urlparse(url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ValueError("Invalid Kavita URL")
-        if not api_key.strip():
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            if (
+                parsed.scheme not in ("http", "https")
+                or not parsed.hostname
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.query
+                or parsed.fragment
+                or any(character.isspace() for character in url)
+            ):
+                raise ValueError
+            parsed.port
+        except ValueError:
+            raise ValueError("Invalid Kavita URL") from None
+        if not api_key.strip() or any(
+            ord(character) < 32 or ord(character) == 127 for character in api_key
+        ):
             raise ValueError("Missing KAVITA_API_KEY")
         self.url = url.rstrip("/")
         self.api_key = api_key.strip()
@@ -87,7 +103,10 @@ class KavitaClient:
             with urllib.request.build_opener(_NoRedirect()).open(
                 request, timeout=self.timeout
             ) as response:
-                return response.read(), response.headers, response.status
+                raw = response.read(_MAX_RESPONSE_BYTES + 1)
+                if len(raw) > _MAX_RESPONSE_BYTES:
+                    raise KavitaError("Kavita response exceeds size limit")
+                return raw, response.headers, response.status
         except urllib.error.HTTPError as exc:
             status = exc.code
             exc.close()
@@ -96,7 +115,7 @@ class KavitaClient:
                 http_status=status,
                 retryable=status in (408, 429) or status >= 500,
             ) from None
-        except (urllib.error.URLError, TimeoutError, OSError):
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
             raise KavitaError("Kavita API unavailable", retryable=True) from None
 
     def _request(
@@ -142,7 +161,7 @@ class KavitaClient:
             raise ValueError("Refusing library-root folder request")
 
         target_root = Path(kavita_comics_root)
-        if not target_root.is_absolute():
+        if not target_root.is_absolute() or ".." in target_root.parts:
             raise ValueError("Kavita comics root must be absolute")
         target = target_root.joinpath(*relative.parts)
         body = {
@@ -184,7 +203,9 @@ class KavitaClient:
                     total_pages = int(json.loads(pagination)["totalPages"])
                 except (KeyError, TypeError, ValueError, UnicodeError):
                     raise KavitaError("Invalid pagination metadata") from None
-                if page >= total_pages:
+                if not 1 <= total_pages <= 10000 or page > total_pages:
+                    raise KavitaError("Invalid pagination metadata")
+                if page == total_pages:
                     return results
         raise KavitaError("Pagination limit reached; operation blocked")
 
@@ -217,6 +238,8 @@ class KavitaClient:
             if not isinstance(volumes, list):
                 raise KavitaError("Invalid volumes")
             for volume in volumes:
+                if not isinstance(volume, dict):
+                    raise KavitaError("Invalid volume")
                 chapters = volume.get("chapters")
                 if not isinstance(chapters, list):
                     raise KavitaError("Invalid volume chapters")
@@ -234,7 +257,7 @@ class KavitaClient:
     def mark_chapter_read(
         self, series_id: int, chapter_id: int, *, authorized: bool = False
     ) -> None:
-        if not authorized:
+        if authorized is not True:
             raise PermissionError("Reading-progress writes require explicit authorization")
         self._request(
             "Reader/mark-chapter-read",
