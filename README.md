@@ -1,6 +1,6 @@
-<p align="center">
+<h1 align="center">
   <img src="assets/branding/banner.png" alt="ComicForge — Engineered for comic collectors" width="960" />
-</p>
+</h1>
 
 <p align="center">
   A self-hosted suite for managing, organizing, and optimizing digital comic libraries.
