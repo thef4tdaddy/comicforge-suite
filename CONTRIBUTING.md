@@ -64,6 +64,43 @@ frontend verification is desired, first make the check run or report a safe
 successful skip for every PR. Coverage is informational; Codecov is not a
 required check and no Codecov upload is configured.
 
+### Security checks
+
+CodeQL analyzes the Python backend and JavaScript/TypeScript frontend on pull
+requests to `develop` and `main`, pushes to `develop`, and a weekly schedule.
+This repository uses the advanced CodeQL workflow in
+`.github/workflows/codeql.yml`. Check the repository's CodeQL settings before
+enabling GitHub default setup; use only one setup to avoid duplicate analyses.
+The CodeQL checks are:
+
+- `CodeQL / Analyze (javascript-typescript)`
+- `CodeQL / Analyze (python)`
+
+Dependency Review uses the repository dependency graph and the Actions
+variable `COMICFORGE_DEPENDENCY_REVIEW_ENABLED=true`. Both settings are
+enabled for the upstream ComicForge repository. For a new repository or
+fork, enable the dependency graph in Settings → Advanced Security, set the
+variable in Settings → Secrets and variables → Actions → Variables, and
+verify a test PR. When enabled, the job runs on PRs to `develop` and
+`main` and fails on new moderate-or-higher vulnerabilities. If the variable
+is unset, the job is explicitly skipped, not a verified scan. Never require
+a skipped check; confirm an actual successful scan first. The check name is
+`Dependency Review / review`.
+
+Dependabot checks Python and npm manifests on `develop` and GitHub Actions
+on the default branch weekly; the configuration becomes active when
+`.github/dependabot.yml` is promoted to the default branch.
+
+To enable secret scanning and push protection, open the repository's
+**Settings → Code security and analysis** and enable each feature if it is
+available for the repository's visibility and GitHub plan. Availability can
+vary; these settings and their alerts cannot be configured by these workflows.
+Do not add unavailable secret-scanning checks to rulesets. Add the security
+checks above to rulesets only after successful runs confirm their exact names
+and reliable availability on the target branches. Container vulnerability
+scanning is deferred until issue #6 provides a buildable image; no Docker
+manifest currently exists.
+
 ## Project conventions
 
 - Keep shared configuration, inventory, archive I/O, jobs, and flow execution
