@@ -338,6 +338,7 @@ class JobStore:
         authorized: bool = False,
         max_attempts: int = 3,
         idempotency_key: str | None = None,
+        settings_pin: Mapping[str, Any] | None = None,
     ) -> Job:
         if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", kind):
             raise ValueError("Invalid job kind")
@@ -360,10 +361,51 @@ class JobStore:
         resource = unicodedata.normalize("NFC", str(path)).casefold()
         job_id = uuid.uuid4().hex
         now = self.clock()
-        payload_json = _json(dict(payload))
+        job_payload = dict(payload)
+        if "__settings_pin" in job_payload:
+            raise ValueError("Reserved settings pin key")
+        if settings_pin is not None:
+            job_payload["__settings_pin"] = dict(settings_pin)
+        serialized_payload = _json(job_payload)
         expected_json = _json(asdict(expected))
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            if settings_pin is not None:
+                current = self._settings_snapshot(db)
+                identities = (
+                    {
+                        name: current["settings"][name]["confirmed_identity"]
+                        for name in ("kapowarr", "kavita")
+                        if current["settings"][name]["confirmed_identity"] is not None
+                    }
+                    if current
+                    else {}
+                )
+                if (
+                    current is None
+                    or current["revision"] != settings_pin.get("revision")
+                    or current["settings"] != settings_pin.get("settings")
+                    or identities != settings_pin.get("confirmed_identities")
+                    or settings_pin.get("library_id") != library_id
+                    or settings_pin.get("library_root") != str(root)
+                ):
+                    raise RuntimeError("Settings changed before job was queued")
+            elif mode == "write":
+                current = self._settings_snapshot(db)
+                if current is not None:
+                    identities = {
+                        name: current["settings"][name]["confirmed_identity"]
+                        for name in ("kapowarr", "kavita")
+                        if current["settings"][name]["confirmed_identity"] is not None
+                    }
+                    job_payload["__settings_pin"] = {
+                        "revision": current["revision"],
+                        "settings": current["settings"],
+                        "library_id": library_id,
+                        "library_root": str(root),
+                        "confirmed_identities": identities,
+                    }
+                    serialized_payload = _json(job_payload)
             if idempotency_key is not None:
                 existing = db.execute(
                     "SELECT * FROM jobs WHERE idempotency_key=?", (idempotency_key,)
@@ -374,7 +416,7 @@ class JobStore:
                         or existing["relative_path"] != relative
                         or existing["kind"] != kind
                         or existing["mode"] != mode
-                        or existing["payload"] != payload_json
+                        or existing["payload"] != serialized_payload
                         or existing["expected"] != expected_json
                     ):
                         raise ValueError("Job idempotency key was reused for different work")
@@ -402,7 +444,7 @@ class JobStore:
                     resource,
                     kind,
                     mode,
-                    payload_json,
+                    serialized_payload,
                     expected_json,
                     now,
                     now,
@@ -412,6 +454,58 @@ class JobStore:
                 ),
             )
         return self.get(job_id)
+
+    @staticmethod
+    def _settings_snapshot(db) -> dict[str, Any] | None:
+        try:
+            row = db.execute("SELECT revision,data FROM settings WHERE singleton=1").fetchone()
+        except sqlite3.OperationalError:
+            return None
+        if row is None:
+            return None
+        from comicforge.core.settings import Library, RuntimeSettings
+
+        config = RuntimeSettings.model_validate_json(row["data"])
+        libraries = db.execute("SELECT id,root FROM libraries ORDER BY id").fetchall()
+        configured = {library.id: library for library in config.libraries}
+        config.libraries = [
+            configured[item["id"]].model_copy(update={"root": item["root"]})
+            if item["id"] in configured
+            else Library(id=item["id"], root=item["root"])
+            for item in libraries
+        ]
+        return {
+            "revision": row["revision"],
+            "settings": config.model_dump(mode="json"),
+        }
+
+    def settings_pin_is_current(self, job: Job) -> bool:
+        if job.mode != "write" or "__settings_pin" not in job.payload:
+            return True
+        pin = job.payload["__settings_pin"]
+        if not isinstance(pin, dict):
+            return False
+        with self._connect() as db:
+            current = self._settings_snapshot(db)
+            root = db.execute("SELECT root FROM libraries WHERE id=?", (job.library_id,)).fetchone()
+        identities = (
+            {
+                name: current["settings"][name]["confirmed_identity"]
+                for name in ("kapowarr", "kavita")
+                if current["settings"][name]["confirmed_identity"] is not None
+            }
+            if current
+            else {}
+        )
+        return bool(
+            current
+            and root
+            and current["revision"] == pin.get("revision")
+            and current["settings"] == pin.get("settings")
+            and identities == pin.get("confirmed_identities")
+            and root["root"] == pin.get("library_root")
+            and pin.get("library_id") == job.library_id
+        )
 
     @staticmethod
     def _job(row: sqlite3.Row) -> Job:
@@ -579,6 +673,8 @@ class JobContext:
         return self.store.archive_state
 
     def safe_point(self) -> None:
+        if not self.store.settings_pin_is_current(self.job):
+            raise ReviewJob("Runtime settings changed while queued")
         if self.store.get(self.job.id).cancel_requested:
             raise CancelledJob
 
@@ -633,6 +729,8 @@ class Worker:
         try:
             root = self.store.library_root(job.library_id)
             path, _ = _relative(root, job.relative_path)
+            if not self.store.settings_pin_is_current(job):
+                raise ReviewJob("Runtime settings changed while queued")
             if scheduling.fingerprint(path) != job.expected:
                 raise ReviewJob("Source changed while queued")
             context = JobContext(self.store, job, root, path)

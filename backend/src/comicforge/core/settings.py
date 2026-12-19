@@ -8,16 +8,29 @@ import os
 import secrets
 import stat
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal, Mapping
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from comicforge.core.jobs import JobStore
 
-SecretName = Literal["kapowarr_api_key", "kavita_api_key", "comicvine_api_key", "discord_webhook"]
-SECRET_NAMES = ("kapowarr_api_key", "kavita_api_key", "comicvine_api_key", "discord_webhook")
+SecretName = Literal[
+    "kapowarr_api_key",
+    "kavita_api_key",
+    "comicvine_api_key",
+    "discord_webhook",
+    "webhook_token",
+]
+SECRET_NAMES = (
+    "kapowarr_api_key",
+    "kavita_api_key",
+    "comicvine_api_key",
+    "discord_webhook",
+    "webhook_token",
+)
 
 
 class StrictModel(BaseModel):
@@ -27,11 +40,32 @@ class StrictModel(BaseModel):
 class Library(StrictModel):
     id: Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")]
     root: Annotated[str, Field(min_length=1, max_length=4096)]
+    kapowarr_root: Annotated[str | None, Field(max_length=4096)] = None
+    kavita_root: Annotated[str | None, Field(max_length=4096)] = None
+    kapowarr_volume_ids: list[Annotated[int, Field(gt=0)]] | None = None
+
+    @field_validator("kapowarr_root", "kavita_root")
+    @classmethod
+    def valid_mapping_root(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        path = Path(value)
+        if not path.is_absolute() or ".." in path.parts:
+            raise ValueError("Mapped library roots must be absolute and contained")
+        return str(path)
+
+    @field_validator("kapowarr_volume_ids")
+    @classmethod
+    def unique_volume_ids(cls, values: list[int] | None) -> list[int] | None:
+        if values is not None and len(set(values)) != len(values):
+            raise ValueError("Duplicate volume filter")
+        return values
 
 
 class Integration(StrictModel):
     url: Annotated[str, Field(max_length=2048)] = ""
     enabled: bool = False
+    confirmed_identity: Annotated[str | None, Field(max_length=256)] = None
 
     @field_validator("url")
     @classmethod
@@ -52,6 +86,15 @@ class Integration(StrictModel):
         part.port
         return value.rstrip("/")
 
+    @field_validator("confirmed_identity")
+    @classmethod
+    def safe_identity(cls, value: str | None) -> str | None:
+        if value is not None and (
+            not value or any(ord(character) < 32 or ord(character) == 127 for character in value)
+        ):
+            raise ValueError("Invalid confirmed identity")
+        return value
+
     @model_validator(mode="after")
     def enabled_requires_url(self):
         if self.enabled and not self.url:
@@ -59,13 +102,31 @@ class Integration(StrictModel):
         return self
 
 
+class ModuleEnablement(StrictModel):
+    forgetag: bool = False
+    forgeoptimize: bool = False
+    forgeaudit: bool = False
+    forgelists: bool = False
+    forgesync: bool = False
+
+
+class RetentionSettings(StrictModel):
+    mode: Literal["off", "preview", "write"] = "off"
+    minimum_age_days: Annotated[int, Field(ge=1, le=36500)] = 30
+
+
 class RuntimeSettings(StrictModel):
     libraries: Annotated[list[Library], Field(max_length=100)] = Field(default_factory=list)
     settle_seconds: Annotated[int, Field(ge=0, le=86400)] = 300
     poll_seconds: Annotated[int, Field(ge=60, le=86400)] = 300
-    reconcile_seconds: Annotated[int, Field(ge=60, le=604800)] = 3600
+    reconcile_seconds: Annotated[int | None, Field(ge=60, le=604800)] = 3600
     concurrency: Annotated[int, Field(ge=1, le=16)] = 1
+    processing_mode: Literal["preview", "write"] = "preview"
     convert_cbr: bool = False
+    remove_cbr_source: bool = False
+    modules: ModuleEnablement = Field(default_factory=ModuleEnablement)
+    discord_enabled: bool = False
+    retention: RetentionSettings = Field(default_factory=RetentionSettings)
     kapowarr: Integration = Field(default_factory=Integration)
     kavita: Integration = Field(default_factory=Integration)
 
@@ -73,7 +134,29 @@ class RuntimeSettings(StrictModel):
     def unique_libraries(self):
         if len({lib.id for lib in self.libraries}) != len(self.libraries):
             raise ValueError("Duplicate library ID")
+        for field in ("root", "kapowarr_root", "kavita_root"):
+            roots = [
+                Path(getattr(library, field))
+                for library in self.libraries
+                if getattr(library, field) is not None
+            ]
+            for index, root in enumerate(roots):
+                if any(
+                    root.is_relative_to(other) or other.is_relative_to(root)
+                    for other in roots[:index]
+                ):
+                    raise ValueError("Mapped roots cannot overlap")
+        if self.remove_cbr_source and not self.convert_cbr:
+            raise ValueError("CBR source removal requires CBR conversion")
         return self
+
+
+@dataclass(frozen=True)
+class SettingsCycleSnapshot:
+    revision: int
+    settings: dict
+    credentials: Mapping[str, SecretStr | None]
+    confirmed_identities: Mapping[str, str]
 
 
 class SettingsUpdate(StrictModel):
@@ -151,8 +234,11 @@ class SettingsStore:
         row = db.execute("SELECT revision,data FROM settings").fetchone()
         config = RuntimeSettings.model_validate_json(row["data"])
         # Registered libraries are authoritative; never overwrite roots used by existing jobs.
+        configured = {library.id: library for library in config.libraries}
         config.libraries = [
-            Library(id=r["id"], root=r["root"])
+            configured[r["id"]].model_copy(update={"root": r["root"]})
+            if r["id"] in configured
+            else Library(id=r["id"], root=r["root"])
             for r in db.execute("SELECT id,root FROM libraries ORDER BY id")
         ]
         present = {r[0] for r in db.execute("SELECT name FROM setting_secrets")}
@@ -172,6 +258,147 @@ class SettingsStore:
             db.execute("BEGIN")
             return self._snapshot(db)
 
+    def cycle_snapshot(
+        self, confirmed_identities: Mapping[str, str] | None = None
+    ) -> SettingsCycleSnapshot:
+        """Read a single settings revision and its credentials for one processing cycle."""
+        identities = dict(confirmed_identities or {})
+        if set(identities) - {"kapowarr", "kavita"} or any(
+            not isinstance(value, str)
+            or not value
+            or len(value) > 256
+            or any(ord(character) < 32 or ord(character) == 127 for character in value)
+            for value in identities.values()
+        ):
+            raise ValueError("Invalid confirmed integration identity")
+        with self.jobs._connect() as db:
+            db.execute("BEGIN")
+            snapshot = self._snapshot(db)
+            for name in ("kapowarr", "kavita"):
+                identity = snapshot["settings"][name]["confirmed_identity"]
+                if identity is not None:
+                    identities.setdefault(name, identity)
+            credentials = {}
+            for name in SECRET_NAMES:
+                external = self._external(name)
+                if external:
+                    with external.open("rb") as stream:
+                        raw = stream.read(4097)
+                    if len(raw) > 4096:
+                        raise ValueError("External credential too large")
+                    value = raw.decode().strip() or None
+                else:
+                    row = db.execute(
+                        "SELECT value FROM setting_secrets WHERE name=?", (name,)
+                    ).fetchone()
+                    value = row[0] if row else None
+                credentials[name] = SecretStr(value) if value is not None else None
+            return SettingsCycleSnapshot(
+                revision=snapshot["revision"],
+                settings=snapshot["settings"],
+                credentials=credentials,
+                confirmed_identities=identities,
+            )
+
+    def enqueue(
+        self,
+        library_id: str,
+        relative_path: str,
+        kind: str,
+        payload: Mapping[str, Any],
+        *,
+        mode: Literal["preview", "write"] | None = None,
+        authorized: bool = False,
+        confirmed_identities: Mapping[str, str] | None = None,
+        max_attempts: int = 3,
+        cycle: SettingsCycleSnapshot | None = None,
+    ):
+        """Queue a job with its nonsecret settings revision and confirmed identities pinned."""
+        cycle = cycle or self.cycle_snapshot(confirmed_identities)
+        configured_mode = cycle.settings["processing_mode"]
+        selected_mode = mode or configured_mode
+        if selected_mode not in ("preview", "write"):
+            raise ValueError("Invalid processing mode")
+        if selected_mode == "write" and (configured_mode != "write" or authorized is not True):
+            raise PermissionError("Write jobs require configured write mode and authorization")
+        library = next(
+            (item for item in cycle.settings["libraries"] if item["id"] == library_id), None
+        )
+        if library is None:
+            raise KeyError("Unknown library")
+        configured_identities = {
+            name: cycle.settings[name]["confirmed_identity"]
+            for name in ("kapowarr", "kavita")
+            if cycle.settings[name]["confirmed_identity"] is not None
+        }
+        if dict(cycle.confirmed_identities) != configured_identities:
+            raise ValueError("Confirmed identities must be saved before queueing")
+        pin = {
+            "revision": cycle.revision,
+            "settings": cycle.settings,
+            "library_id": library_id,
+            "library_root": library["root"],
+            "confirmed_identities": dict(cycle.confirmed_identities),
+        }
+        return self.jobs.enqueue(
+            library_id,
+            relative_path,
+            kind,
+            payload,
+            mode=selected_mode,
+            authorized=authorized,
+            max_attempts=max_attempts,
+            settings_pin=pin,
+        )
+
+    def translate_path(self, library_id: str, source: str, target: str, value: str) -> str:
+        """Translate an absolute path between a library's configured application roots."""
+        if source not in ("comicforge", "kapowarr", "kavita") or target not in (
+            "comicforge",
+            "kapowarr",
+            "kavita",
+        ):
+            raise ValueError("Unknown path mapping")
+        library = next(
+            (item for item in self.snapshot()["settings"]["libraries"] if item["id"] == library_id),
+            None,
+        )
+        if library is None:
+            raise KeyError("Unknown library")
+        roots = {
+            "comicforge": library["root"],
+            "kapowarr": library["kapowarr_root"],
+            "kavita": library["kavita_root"],
+        }
+        source_root, target_root = roots[source], roots[target]
+        if not source_root or not target_root:
+            raise ValueError("Path mapping is not configured")
+        path = Path(value)
+        root = Path(source_root)
+        if not path.is_absolute() or ".." in path.parts:
+            raise ValueError("Mapped path must be absolute and contained")
+        try:
+            relative = path.relative_to(root)
+        except ValueError:
+            raise ValueError("Path is outside the configured source root") from None
+        local_path = (
+            path
+            if source == "comicforge"
+            else Path(target_root).joinpath(relative)
+            if target == "comicforge"
+            else None
+        )
+        if local_path is not None:
+            local_root = Path(library["root"]).resolve(strict=True)
+            if not local_path.resolve(strict=False).is_relative_to(local_root):
+                raise ValueError("Mapped path resolves outside the ComicForge root")
+            current = local_root
+            for part in relative.parts:
+                current /= part
+                if current.is_symlink():
+                    raise ValueError("Mapped path contains a symlink")
+        return str(Path(target_root).joinpath(relative))
+
     def update(self, change: SettingsUpdate) -> dict:
         config = change.settings
         # Canonicalize and validate all roots before beginning the DB transaction.
@@ -190,6 +417,10 @@ class SettingsStore:
             ):
                 raise ValueError("Invalid or overlapping library roots")
             roots[library.id] = path
+        for library in config.libraries:
+            for mapped_root in (library.kapowarr_root, library.kavita_root):
+                if mapped_root is not None and Path(mapped_root) == Path(Path(mapped_root).anchor):
+                    raise ValueError("Mapped library root must be a dedicated directory")
         if any(self._external(name) for name in change.secrets):
             raise ValueError("Externally managed credentials cannot be modified")
         with self.jobs._connect() as db:
@@ -214,9 +445,44 @@ class SettingsStore:
                         (name, value.get_secret_value()),
                     )
             data = config.model_copy(
-                update={"libraries": [Library(id=k, root=str(v)) for k, v in roots.items()]}
+                update={
+                    "libraries": [
+                        config_library.model_copy(update={"root": str(roots[config_library.id])})
+                        for config_library in config.libraries
+                    ]
+                }
             ).model_dump_json()
-            db.execute("UPDATE settings SET revision=revision+1,data=?", (data,))
+            revision = change.revision + 1
+            db.execute("UPDATE settings SET revision=?,data=?", (revision, data))
+            for row in db.execute(
+                "SELECT id,payload FROM jobs WHERE mode='write' AND status='queued'"
+            ).fetchall():
+                try:
+                    pin = json.loads(row["payload"]).get("__settings_pin")
+                except (TypeError, ValueError):
+                    pin = None
+                if pin is not None and (
+                    not isinstance(pin, dict) or pin.get("revision") != revision
+                ):
+                    db.execute(
+                        """UPDATE jobs SET status='review',owner=NULL,updated=?,
+                        error='settings_changed' WHERE id=? AND status='queued'""",
+                        (self.jobs.clock(), row["id"]),
+                    )
+            for row in db.execute(
+                "SELECT id,payload FROM jobs WHERE mode='write' AND status='running'"
+            ).fetchall():
+                try:
+                    pin = json.loads(row["payload"]).get("__settings_pin")
+                except (TypeError, ValueError):
+                    pin = None
+                if pin is not None and (
+                    not isinstance(pin, dict) or pin.get("revision") != revision
+                ):
+                    db.execute(
+                        "UPDATE jobs SET cancel_requested=1,updated=? WHERE id=?",
+                        (self.jobs.clock(), row["id"]),
+                    )
             return self._snapshot(db)
 
 
