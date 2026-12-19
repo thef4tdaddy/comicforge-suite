@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from comicforge.core.operations import OperationsService
 from comicforge.core.settings import token_matches
 from comicforge.integrations.delivery import DeliveryState
+from comicforge.modules.audit.retention import RetentionService
 
 
 def operations_router(get_ops: Callable[[], OperationsService]) -> APIRouter:
@@ -105,5 +106,20 @@ def operations_router(get_ops: Callable[[], OperationsService]) -> APIRouter:
             raise HTTPException(404, "Delivery not found") from None
         except ValueError:
             raise HTTPException(409, "Only failed or review deliveries can be retried") from None
+
+    @router.get("/retention")
+    def retention_report(request: Request):
+        ops = authorize(request)
+        service = RetentionService(ops.jobs, ops.settings)
+        return response(service.report())
+
+    @router.get("/retention/history")
+    def retention_history(
+        request: Request,
+        limit: int = Query(default=200, ge=1, le=2000),
+    ):
+        ops = authorize(request)
+        service = RetentionService(ops.jobs, ops.settings)
+        return response({"history": service.export_reading_history(limit=limit)})
 
     return router
