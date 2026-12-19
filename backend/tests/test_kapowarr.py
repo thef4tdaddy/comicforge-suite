@@ -241,3 +241,29 @@ def test_webhook_redacts_path_and_does_not_disclose_callback_errors():
     assert scope["query_string"] == b""
     assert responses[0]["status"] == 503
     assert responses[1]["body"] == b""
+
+
+@pytest.mark.parametrize(
+    ("method", "identifier", "response"),
+    [
+        ("get_volume", 7, {"id": 8, "issues": []}),
+        ("get_issue", 7, {"id": 8, "issue_number": "1"}),
+        ("get_file", 7, {"id": 8, "filepath": "/library/book.cbz"}),
+        ("get_file", 7, {"filepath": "/library/book.cbz"}),
+        ("get_volume", 1, {"id": True, "issues": []}),
+    ],
+)
+def test_requested_identity_must_match_response(method, identifier, response):
+    client = KapowarrClient("http://kapowarr:5656", "key", opener=SequenceOpener(response))
+    with pytest.raises(KapowarrAPIError, match="invalid volume/issue mapping"):
+        getattr(client, method)(identifier)
+
+
+def test_invalid_and_duplicate_ids_are_rejected():
+    opener = SequenceOpener([{"id": 7}, {"id": "7"}])
+    client = KapowarrClient("http://kapowarr:5656", "key", opener=opener)
+    with pytest.raises(ValueError, match="identifier"):
+        client.get_volume(True)
+    assert not opener.requests
+    with pytest.raises(KapowarrAPIError, match="invalid volume/issue mapping"):
+        client.list_volumes()

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 _DEFAULT_URL = "http://kapowarr:5656"
+_MAX_RESPONSE_BYTES = 32 * 1024**2
 _ALLOWED_ROUTES = re.compile(r"volumes(?:/[0-9]+)?|system/tasks|(?:issues|files)/[0-9]+")
 
 
@@ -36,6 +37,26 @@ def _invalid_mapping(endpoint: str) -> KapowarrAPIError:
     return KapowarrAPIError(f"Kapowarr GET /api/{endpoint}: invalid volume/issue mapping")
 
 
+def _positive_id(value: Any) -> int:
+    if type(value) is int and value > 0:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value):
+        number = int(value)
+        if number > 0:
+            return number
+    raise ValueError("Invalid Kapowarr identifier")
+
+
+def _response_id(result: Any, endpoint: str, expected: int | None = None) -> int:
+    try:
+        identifier = _positive_id(result["id"])
+    except (KeyError, TypeError, ValueError):
+        raise _invalid_mapping(endpoint) from None
+    if expected is not None and identifier != expected:
+        raise _invalid_mapping(endpoint)
+    return identifier
+
+
 def _normalize_file(file: Any, endpoint: str) -> dict[str, Any]:
     if (
         not isinstance(file, dict)
@@ -45,7 +66,7 @@ def _normalize_file(file: Any, endpoint: str) -> dict[str, Any]:
         raise _invalid_mapping(endpoint)
     result = {"filepath": file["filepath"]}
     if "id" in file:
-        result["id"] = file["id"]
+        result["id"] = _response_id(file, endpoint)
     return result
 
 
@@ -59,7 +80,7 @@ def _normalize_issue(issue: Any, endpoint: str) -> dict[str, Any]:
         "files": [_normalize_file(file, endpoint) for file in issue.get("files", [])],
     }
     if "id" in issue:
-        result["id"] = issue["id"]
+        result["id"] = _response_id(issue, endpoint)
     return result
 
 
@@ -120,7 +141,10 @@ class KapowarrClient:
         context = f"Kapowarr {method} /api/{route}"
         try:
             with self._opener.open(request, timeout=self._timeout) as response:
-                body = json.load(response)
+                raw = response.read(_MAX_RESPONSE_BYTES + 1)
+                if len(raw) > _MAX_RESPONSE_BYTES:
+                    raise KapowarrAPIError(f"{context}: response exceeds size limit")
+                body = json.loads(raw)
         except urllib.error.HTTPError as exc:
             code = exc.code
             exc.close()
@@ -139,7 +163,7 @@ class KapowarrClient:
                     else "request rejected"
                 )
             raise KapowarrAPIError(f"{context}: HTTP {code}; {hint}") from None
-        except (urllib.error.URLError, TimeoutError):
+        except (urllib.error.URLError, TimeoutError, OSError):
             raise KapowarrAPIError(
                 f"{context}: connection failed or timed out; check server/network"
             ) from None
@@ -155,9 +179,13 @@ class KapowarrClient:
             not isinstance(volume, dict) or "id" not in volume for volume in result
         ):
             raise _invalid_mapping("volumes")
-        return [{"id": volume["id"]} for volume in result]
+        ids = [_response_id(volume, "volumes") for volume in result]
+        if len(set(ids)) != len(ids):
+            raise _invalid_mapping("volumes")
+        return [{"id": identifier} for identifier in ids]
 
     def get_volume(self, volume_id: int) -> dict[str, Any]:
+        volume_id = _positive_id(volume_id)
         endpoint = f"volumes/{volume_id}"
         result = self._request(endpoint)
         if (
@@ -167,7 +195,7 @@ class KapowarrClient:
         ):
             raise _invalid_mapping(endpoint)
         return {
-            "id": result["id"],
+            "id": _response_id(result, endpoint, volume_id),
             "title": result.get("title"),
             "year": result.get("year"),
             "comicvine_id": result.get("comicvine_id"),
@@ -175,19 +203,23 @@ class KapowarrClient:
         }
 
     def get_issue(self, issue_id: int) -> dict[str, Any]:
+        issue_id = _positive_id(issue_id)
         endpoint = f"issues/{issue_id}"
         result = self._request(endpoint)
+        _response_id(result, endpoint, issue_id)
         return _normalize_issue(result, endpoint)
 
     def get_file(self, file_id: int) -> dict[str, Any]:
+        file_id = _positive_id(file_id)
         endpoint = f"files/{file_id}"
         result = self._request(endpoint)
+        _response_id(result, endpoint, file_id)
         return _normalize_file(result, endpoint)
 
     def refresh_and_scan(self, volume_id: int) -> Any:
         """Request a Kapowarr refresh; failures propagate for the caller to retry."""
         return self._request(
             "system/tasks",
-            {"cmd": "refresh_and_scan", "volume_id": int(volume_id)},
+            {"cmd": "refresh_and_scan", "volume_id": _positive_id(volume_id)},
             method="POST",
         )
