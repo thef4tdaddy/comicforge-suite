@@ -97,6 +97,39 @@ def operations_router(get_ops: Callable[[], OperationsService]) -> APIRouter:
         except ValueError:
             raise HTTPException(409, "Only review jobs can be acknowledged") from None
 
+    @router.post("/jobs/{job_id}/retry")
+    def retry_job(job_id: str, request: Request):
+        ops = authorize(request)
+        try:
+            return response(ops.retry_job(job_id))
+        except KeyError:
+            raise HTTPException(404, "Job not found") from None
+        except PermissionError:
+            raise HTTPException(
+                409, "Uncertain publication cannot be blindly replayed; inspect archive first"
+            ) from None
+        except ValueError:
+            raise HTTPException(409, "Job is not eligible for retry") from None
+
+    @router.post("/jobs/{job_id}/rollback")
+    def rollback_job(job_id: str, request: Request, confirm: bool = False):
+        ops = authorize(request)
+        if confirm is not True:
+            raise HTTPException(
+                422, "Explicit confirmation (confirm=true) is required for metadata rollback"
+            )
+        try:
+            return response(ops.enqueue_metadata_rollback(job_id))
+        except KeyError:
+            raise HTTPException(404, "Job not found") from None
+        except PermissionError:
+            raise HTTPException(403, "Saved write mode is required for metadata rollback") from None
+        except ValueError:
+            raise HTTPException(
+                409,
+                "Metadata rollback requires an eligible completed CBZ write and settled source",
+            ) from None
+
     @router.post("/deliveries/{delivery_id}/retry")
     def retry_delivery(delivery_id: str, request: Request, rebind: bool = False):
         ops = authorize(request)
