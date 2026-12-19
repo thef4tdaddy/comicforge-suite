@@ -62,7 +62,7 @@ npm test
 npm run build
 ```
 
-Run `npm run dev` in `frontend` to start the development server. The static site
+Start FastAPI at `http://127.0.0.1:8000` using the backend setup in [CONTRIBUTING.md](CONTRIBUTING.md). Run `npm run dev` in `frontend` in a separate terminal. Vite proxies `/api` to FastAPI in development and preview. For production, serve the frontend and `/api` on the same origin. The static site
 is generated in `frontend/build` for serving alongside the backend; deploy
 those files directly without a production Node.js server.
 
