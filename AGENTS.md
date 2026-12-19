@@ -73,6 +73,30 @@ modules or directories merely to match this illustration.
   their respective issues. Avoid introducing Redis, Celery, PostgreSQL, Kubernetes
   or a separate Node runtime without an approved requirement.
 
+### Configuration and settings
+
+- UI-first configuration is a project requirement (#49). Use ForgeCore's shared,
+  validated, versioned persistent settings service for ordinary runtime settings.
+  Expose settings through a narrow authenticated API and the Svelte settings UI;
+  headless callers use the same service rather than an alternate configuration system.
+- Keep environment variables and Compose configuration minimal: reserve them for
+  deployment/bootstrap needs (mounts, state location, networking, container
+  identity, optional externally managed secrets). Do not introduce per-feature
+  environment variables for ordinary library, integration, notification, scheduler,
+  optimization, or module settings without explicit maintainer approval.
+- Persist settings across restarts, validate changes before saving, and explain
+  restart-required settings or externally imposed overrides. Never silently change
+  the reviewed settings of running or queued write jobs.
+- Credentials belong in server-side protected storage or an optional external
+  secret store, not frontend storage, logs, plaintext API responses, or exports.
+  Use redacted settings reads and support safe replacement/removal.
+- Defaults must be safe: preview/read-only behavior and disabled destructive
+  retention; no live connection tests until explicitly requested. Preserve
+  canonical JSON processing flows (#11); settings screens do not replace them.
+- When a module needs configuration, extend the shared settings contract with
+  validated defaults and tests; coordinate with #49 rather than building a second
+  configuration service. Legacy env migration belongs to #8.
+
 ## 3. Work precisely and conserve agent budget
 
 1. Read the complete issue, its prerequisites and relevant existing files/tests.
