@@ -1,0 +1,10 @@
+services:
+  comicforge:
+    image: ghcr.io/thef4tdaddy/comicforge-suite:${COMICFORGE_TAG:-preview}
+    restart: unless-stopped
+    user: "${PUID:-10001}:${PGID:-10001}"
+    ports:
+      - "${COMICFORGE_PORT:-8000}:8000"
+    volumes:
+      - "${COMICFORGE_CONFIG_DIR:-./config}:/config"
+      - "${COMICFORGE_LIBRARY_DIR:-./library}:/library:ro"

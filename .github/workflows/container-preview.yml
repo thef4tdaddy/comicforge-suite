@@ -1,0 +1,48 @@
+name: Publish preview container
+
+on:
+  push:
+    branches:
+      - develop
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: container-preview
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@68827325e0b33c7199eb31dd4e31fbe9023e06e3 # v3.2.0
+      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+      - name: Log in to GHCR
+        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Refuse to overwrite the commit tag
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          COMMIT_TAG: preview-sha-${{ github.sha }}
+        run: |
+          if docker buildx imagetools inspect "$IMAGE:$COMMIT_TAG" >/dev/null 2>&1; then
+            echo "Refusing to overwrite immutable tag $IMAGE:$COMMIT_TAG" >&2
+            exit 1
+          fi
+      - name: Publish preview and commit tags
+        uses: docker/build-push-action@ca052bb54ab0799ed8039e0c8b7e88f9f8c3d8aa # v6.18.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}:preview
+            ghcr.io/${{ github.repository }}:preview-sha-${{ github.sha }}
