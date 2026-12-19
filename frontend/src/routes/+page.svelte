@@ -40,7 +40,10 @@
       <img src={logo} alt="" />
       <span>ComicForge</span>
     </a>
-    <a class="topbar-label" href={resolve('/settings')}>Settings</a>
+    <nav class="topbar-nav" aria-label="Primary">
+      <a class="topbar-label" href={resolve('/operations')}>Operations</a>
+      <a class="topbar-label" href={resolve('/settings')}>Settings</a>
+    </nav>
   </header>
 
   <main>
@@ -170,6 +173,12 @@
   .brand img {
     width: 2rem;
     height: 2rem;
+  }
+
+  .topbar-nav {
+    display: inline-flex;
+    align-items: center;
+    gap: 1.25rem;
   }
 
   .topbar-label,

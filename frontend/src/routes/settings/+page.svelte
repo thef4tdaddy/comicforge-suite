@@ -34,6 +34,9 @@
     retention: {
       mode: 'off' | 'preview' | 'write';
       minimum_age_days: number;
+      keep_list_id: number | null;
+      interval_seconds: number;
+      max_deletions_per_cycle: number;
     };
     kapowarr: Integration;
     kavita: Integration;
@@ -69,6 +72,15 @@
   let notice = $state('');
   let busy = $state(false);
   let portable = $state('');
+  let confirmDestructive = $state(false);
+  let isDestructive = $derived(
+    Boolean(
+      data &&
+      (data.settings.processing_mode === 'write' ||
+        data.settings.remove_cbr_source ||
+        data.settings.retention.mode === 'write'),
+    ),
+  );
   let hasChanges = $derived(
     Boolean(
       data &&
@@ -94,6 +106,10 @@
   }
 
   async function load() {
+    if (isDestructive && !confirmDestructive) {
+      notice = 'Confirm destructive/write settings below before saving.';
+      return;
+    }
     busy = true;
     notice = '';
     try {
@@ -137,6 +153,10 @@
       notice = 'Volume filters must contain positive comma-separated IDs.';
       return;
     }
+    if (isDestructive && !confirmDestructive) {
+      notice = 'Confirm destructive/write settings below before saving.';
+      return;
+    }
     busy = true;
     notice = '';
     try {
@@ -156,6 +176,7 @@
       savedSettings = JSON.stringify(data.settings);
       pending = {};
       volumeIds = {};
+      confirmDestructive = false;
       notice = 'Settings saved.';
     } catch {
       notice = 'Could not save settings. No success was confirmed.';
@@ -165,6 +186,10 @@
   }
 
   async function connection(service: 'kapowarr' | 'kavita') {
+    if (isDestructive && !confirmDestructive) {
+      notice = 'Confirm destructive/write settings below before saving.';
+      return;
+    }
     busy = true;
     try {
       const response = await request('/test/' + service, 'POST');
@@ -296,6 +321,7 @@
 <main>
   <header>
     <a href={resolve('/')}>ComicForge</a>
+    <a href={resolve('/operations')}>Operations</a>
     <h1>Settings</h1>
     {#if data}<button onclick={lock}>Lock settings</button>{/if}
   </header>
@@ -483,9 +509,38 @@
           bind:value={data.settings.retention.minimum_age_days}
         />
       </label>
+      <label>
+        Keep reading list ID (optional) <input
+          type="number"
+          min="1"
+          value={data.settings.retention.keep_list_id ?? ''}
+          oninput={(event) => {
+            const value = event.currentTarget.value.trim();
+            data!.settings.retention.keep_list_id = value
+              ? Number(value)
+              : null;
+          }}
+        />
+      </label>
+      <label>
+        Retention interval seconds <input
+          type="number"
+          min="60"
+          max="604800"
+          bind:value={data.settings.retention.interval_seconds}
+        />
+      </label>
+      <label>
+        Max deletions per cycle <input
+          type="number"
+          min="1"
+          max="100"
+          bind:value={data.settings.retention.max_deletions_per_cycle}
+        />
+      </label>
       <p>
-        Retention is not supported yet; it remains off unless explicitly
-        configured.
+        Retention defaults to off and requires explicit authorization before
+        performing deletions.
       </p>
     </section>
     <section>
@@ -565,12 +620,24 @@
       <label>
         Settings JSON <textarea rows="7" bind:value={portable}></textarea>
       </label>
+      {#if isDestructive}
+        <label class="check">
+          <input type="checkbox" bind:checked={confirmDestructive} />
+          I confirm saving write / source-removal / retention-write settings
+        </label>
+      {/if}
       <div class="actions">
         <button onclick={exportConfig}>
           Export saved configuration
         </button><button onclick={stageImport}>Stage import</button>
       </div>
     </section>
+    {#if isDestructive}
+      <label class="check">
+        <input type="checkbox" bind:checked={confirmDestructive} />
+        I confirm saving write / source-removal / retention-write settings
+      </label>
+    {/if}
     <div class="actions">
       <span>
         {hasChanges
