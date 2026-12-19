@@ -732,6 +732,27 @@ class RetentionService:
                 dupes.add(key)
         return dupes
 
+    def _has_incomplete_migration(self) -> bool:
+        with self.jobs._connect() as db:
+            has_audit = db.execute(
+                """SELECT 1 FROM sqlite_master
+                WHERE type='table' AND name='legacy_migration_audit'"""
+            ).fetchone()
+            if has_audit is None:
+                return False
+            cols = {
+                r[1] for r in db.execute("PRAGMA table_info(legacy_migration_audit)").fetchall()
+            }
+            if "verification_status" not in cols:
+                return False
+            return (
+                db.execute(
+                    """SELECT 1 FROM legacy_migration_audit
+                    WHERE verification_status != 'verified' AND resolved_at IS NULL LIMIT 1"""
+                ).fetchone()
+                is not None
+            )
+
     def preview_cycle(
         self,
         mappings: list[ConfirmedRetentionMapping],
@@ -745,6 +766,10 @@ class RetentionService:
         mode = ret["mode"]
         if mode == "off":
             return RetentionCycleReport(status="off", mode="off")
+        if self._has_incomplete_migration():
+            return RetentionCycleReport(
+                status="failed", mode=mode, error="incomplete_legacy_migration"
+            )
 
         # Mandatory valid Keep reading list (fail closed — never treat unset as empty set).
         if ret.get("keep_list_id") is None:
@@ -958,6 +983,8 @@ class RetentionService:
             raise PermissionError(
                 "Retention writes require authorization, write mode, and retention write mode"
             )
+        if self._has_incomplete_migration():
+            return RetentionWriteReport(status="failed", error="incomplete_legacy_migration")
         if ret.get("keep_list_id") is None:
             return RetentionWriteReport(status="failed", error="keep_list_not_configured")
 

@@ -1,4 +1,4 @@
-"""Operator CLI for offline preview and transactional import of copied legacy state (#80)."""
+"""Operator CLI for offline preview, transactional import, and verification (#80, #93)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,11 @@ from pathlib import Path
 
 from comicforge.core.jobs import JobStore
 from comicforge.core.settings import SettingsStore
-from comicforge.migration.importer import LegacyLibraryMapping, LegacyMigrationImporter
+from comicforge.migration.importer import (
+    LegacyLibraryMapping,
+    LegacyMigrationImporter,
+    format_verification_summary,
+)
 
 
 def _parse_env_file(path: Path | None) -> dict[str, str]:
@@ -28,10 +32,26 @@ def _parse_env_file(path: Path | None) -> dict[str, str]:
     return result
 
 
+def _add_mapping_args(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument("--state-dir", type=Path, required=True)
+    subparser.add_argument("--state-file", type=Path, required=True)
+    subparser.add_argument("--library-id", required=True)
+    subparser.add_argument("--library-root", type=Path, required=True)
+    subparser.add_argument("--kapowarr-root", default=None)
+    subparser.add_argument("--kavita-root", default=None)
+    subparser.add_argument("--kapowarr-url", default="")
+    subparser.add_argument("--kavita-url", default="")
+    subparser.add_argument("--kapowarr-identity", default=None)
+    subparser.add_argument("--kavita-identity", default=None)
+    subparser.add_argument("--env-file", type=Path, default=None)
+    subparser.add_argument("--discord-state", type=Path, default=None)
+    subparser.add_argument("--history-file", type=Path, default=None)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m comicforge.migration",
-        description="Offline preview and transactional import of copied Kapowarr-tagger state.",
+        description="Offline preview, transactional import, and verification of legacy state.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -44,19 +64,7 @@ def main(argv: list[str] | None = None) -> int:
     p_apply = sub.add_parser(
         "apply", help="Offline transactional import into ComicForge state directory."
     )
-    p_apply.add_argument("--state-dir", type=Path, required=True)
-    p_apply.add_argument("--state-file", type=Path, required=True)
-    p_apply.add_argument("--library-id", required=True)
-    p_apply.add_argument("--library-root", type=Path, required=True)
-    p_apply.add_argument("--kapowarr-root", default=None)
-    p_apply.add_argument("--kavita-root", default=None)
-    p_apply.add_argument("--kapowarr-url", default="")
-    p_apply.add_argument("--kavita-url", default="")
-    p_apply.add_argument("--kapowarr-identity", default=None)
-    p_apply.add_argument("--kavita-identity", default=None)
-    p_apply.add_argument("--env-file", type=Path, default=None)
-    p_apply.add_argument("--discord-state", type=Path, default=None)
-    p_apply.add_argument("--history-file", type=Path, default=None)
+    _add_mapping_args(p_apply)
     p_apply.add_argument(
         "--confirm",
         action="store_true",
@@ -64,7 +72,29 @@ def main(argv: list[str] | None = None) -> int:
         help="Confirm offline import into the target ComicForge state directory.",
     )
 
+    p_verify = sub.add_parser(
+        "verify", help="Verify actual persisted ComicForge state against copied legacy files."
+    )
+    _add_mapping_args(p_verify)
+
+    p_resolve = sub.add_parser(
+        "resolve",
+        help="Record explicit operator review resolution for an incomplete legacy migration.",
+    )
+    p_resolve.add_argument("--state-dir", type=Path, required=True)
+    p_resolve.add_argument("--import-id", required=True)
+    p_resolve.add_argument("--note", required=True)
+
     args = parser.parse_args(argv)
+
+    if args.command == "resolve":
+        jobs = JobStore(args.state_dir)
+        settings = SettingsStore(jobs)
+        importer = LegacyMigrationImporter(jobs, settings)
+        importer.record_reviewed_resolution(args.import_id, args.note)
+        print(json.dumps({"import_id": args.import_id, "resolved": True}, indent=2, sort_keys=True))
+        return 0
+
     env = _parse_env_file(args.env_file)
 
     if args.command == "preview":
@@ -97,6 +127,19 @@ def main(argv: list[str] | None = None) -> int:
         kapowarr_confirmed_identity=args.kapowarr_identity,
         kavita_confirmed_identity=args.kavita_identity,
     )
+
+    if args.command == "verify":
+        ver = importer.verify_import(
+            args.state_file,
+            env,
+            mapping,
+            discord_state_file=args.discord_state,
+            history_file=args.history_file,
+        )
+        print(json.dumps(asdict(ver), indent=2, sort_keys=True))
+        print(format_verification_summary(ver), file=sys.stderr)
+        return 0 if ver.overall_status == "verified" else 2
+
     result = importer.import_legacy(
         args.state_file,
         env,
@@ -105,7 +148,8 @@ def main(argv: list[str] | None = None) -> int:
         history_file=args.history_file,
     )
     print(json.dumps(asdict(result), indent=2, sort_keys=True))
-    return 0
+    print(format_verification_summary(result.verification), file=sys.stderr)
+    return 0 if result.verification.overall_status == "verified" else 2
 
 
 if __name__ == "__main__":
