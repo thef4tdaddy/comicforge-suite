@@ -55,15 +55,16 @@ python -m ruff format --check .
   store; do not place them in source, tests, logs, or documentation.
 - Before adding or publishing dependencies, review their licenses and security
   advisories for compatibility with the project's PolyForm Noncommercial
-  license. The current build and development tools (setuptools, Ruff, pytest,
-  and pytest-cov) are MIT-licensed; there are no runtime dependencies.
+  license. The runtime dependencies are FastAPI, Uvicorn and Pydantic. Review both
+  direct and transitive dependencies when updating them.
 
 ## Branching and pull requests
 
 - `main` is the stable branch; routine development starts from `develop`.
 - Create one focused feature, fix, or chore branch from `develop` for each
   issue. Open its pull request against `develop`.
-- Use `main` only for approved release promotion or hotfix work. Do not push
+- Use `main` for approved releases, hotfixes, and repository automation,
+  as described in `AGENTS.md`. Do not push
   directly to protected branches.
 - Keep each pull request scoped to one issue, describe its changes, and report
   the checks actually run. Reference the issue and use `Closes #N` only when
