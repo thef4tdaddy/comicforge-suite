@@ -172,3 +172,58 @@ def test_processing_card_is_bounded_and_preserves_scan_caveat():
 
 def test_error_processing_card_is_red():
     assert processing_embed(None, "HTTP 401", [])["color"] == COLORS["error"]
+
+
+def test_multiple_instances_merge_dedupe_state(tmp_path):
+    first = DiscordNotifier(tmp_path)
+    second = DiscordNotifier(tmp_path)
+    a = NotificationEvent("Core", "A", dedupe_key="core:a")
+    b = NotificationEvent("Tag", "B", dedupe_key="tag:b")
+    with patch.object(DiscordNotifier, "send", return_value=True) as send:
+        assert first.notify(a)
+        assert second.notify(b)
+        assert not first.notify(b)
+        assert not second.notify(a)
+        assert send.call_count == 2
+    assert set(DiscordNotifier(tmp_path).state["events"]) == {"core:a", "tag:b"}
+
+
+def test_contention_and_retry_preserve_state(tmp_path):
+    first = DiscordNotifier(tmp_path)
+    second = DiscordNotifier(tmp_path)
+    event = NotificationEvent("Core", "Done", dedupe_key="a")
+    with patch.object(DiscordNotifier, "send", return_value=True) as send:
+        with first._state_transaction():
+            assert not second.notify(event)
+            send.assert_not_called()
+        assert second.notify(event)
+        assert not first.notify(event)
+
+
+def test_legacy_and_generic_events_share_transaction(tmp_path):
+    adapter = ForgeTagNotificationAdapter(tmp_path)
+    generic = DiscordNotifier(tmp_path)
+    with patch.object(DiscordNotifier, "send", return_value=True):
+        assert generic.notify(NotificationEvent("Core", "A", dedupe_key="a"))
+        adapter.update(error="HTTP 401")
+        assert generic.notify(NotificationEvent("Tag", "B", dedupe_key="b"))
+    state = DiscordNotifier(tmp_path).state
+    assert state["error"] == "HTTP 401"
+    assert set(state["events"]) == {"a", "b"}
+
+
+def test_corrupt_state_and_raw_error_remain_private(tmp_path):
+    state_file = tmp_path / "discord-state.json"
+    state_file.write_text("{")
+    with patch.object(DiscordNotifier, "send", return_value=True) as send:
+        assert not DiscordNotifier(tmp_path).notify(NotificationEvent("Core", "A"))
+        send.assert_not_called()
+        assert state_file.read_text() == "{"
+    state_file.unlink()
+    with patch.object(DiscordNotifier, "send", return_value=True) as send:
+        adapter = ForgeTagNotificationAdapter(tmp_path)
+        adapter.update(error="private-token /private/path")
+        adapter.update(error="private-token /private/path")
+        assert send.call_count == 1
+        assert "private-token" not in str(send.call_args)
+        assert "private-token" not in state_file.read_text()

@@ -2,6 +2,7 @@
 
 import hashlib
 import logging
+import re
 from pathlib import Path
 
 from comicforge.core.notifications.discord import DiscordNotifier, Severity, embed
@@ -131,7 +132,8 @@ class ForgeTagNotificationAdapter:
 
     def update(self, report: dict[str, object] | None = None, error: str | None = None) -> None:
         try:
-            self._update(report, error)
+            with self.notifier._state_transaction():
+                self._update(report, error)
         except Exception as exc:
             if hasattr(exc, "close"):
                 exc.close()
@@ -143,10 +145,19 @@ class ForgeTagNotificationAdapter:
         state = dict(self.notifier.state)
         lines: list[str] = []
         if error:
-            if state.get("error") == error:
+            # Only recognized safe diagnostics are sent verbatim. Raw exception
+            # strings can contain credentials, URLs or private file paths.
+            if re.fullmatch(r"HTTP [1-5][0-9]{2}", error):
+                diagnostic = error
+                error_key = error
+            else:
+                diagnostic = "Processing failed; consult local service logs."
+                error_key = "sha256:" + hashlib.sha256(error.encode()).hexdigest()
+            if state.get("error") in (error, error_key):
                 return
-            lines = ["ComicForge: processing failed", error, "Automatic retry is scheduled."]
-            state["error"] = error
+            lines = ["ComicForge: processing failed", diagnostic, "Automatic retry is scheduled."]
+            state["error"] = error_key
+            error = diagnostic
         else:
             if state.pop("error", None):
                 lines.append("ComicForge: processing recovered")
@@ -192,4 +203,4 @@ class ForgeTagNotificationAdapter:
             "\n".join(lines), card=processing_embed(report, error, lines)
         ):
             return
-        self.notifier.save_state(state)
+        self.notifier._save_state(state)
