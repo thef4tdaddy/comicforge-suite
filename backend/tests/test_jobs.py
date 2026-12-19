@@ -72,6 +72,62 @@ def test_root_and_path_guards(library):
         enqueue(store, max_attempts=1.5)
 
 
+def test_idempotent_enqueue_returns_the_original_job(library):
+    store, _, _, _ = library
+    settle(store)
+    key = "a" * 64
+    first = store.enqueue("comics", "book.cbz", "tag", {"Title": "New"}, idempotency_key=key)
+    repeated = store.enqueue("comics", "book.cbz", "tag", {"Title": "New"}, idempotency_key=key)
+
+    assert repeated.id == first.id
+    assert len(store.list_jobs()) == 1
+    with pytest.raises(ValueError, match="reused"):
+        store.enqueue("comics", "book.cbz", "tag", {"Title": "Other"}, idempotency_key=key)
+
+
+def test_kind_filtered_worker_leaves_other_jobs_queued(library):
+    store, _, _, _ = library
+    settle(store)
+    flow = store.enqueue("comics", "book.cbz", "flow", {"flow": {}})
+    preview = store.enqueue("comics", "book.cbz", "tag", {"Title": "New"})
+
+    def handle(_):
+        return JobOutcome("completed", {"action": "preview"})
+
+    with store.worker() as worker:
+        result = worker.run_one({"tag": handle}, kinds=("tag",))
+
+    assert result.id == preview.id and result.status == "completed"
+    assert store.get(flow.id).status == "queued"
+
+
+def test_core_database_migrates_job_idempotency_column(tmp_path):
+    import sqlite3
+
+    state = tmp_path / "state"
+    state.mkdir()
+    with sqlite3.connect(state / "core.sqlite3") as db:
+        db.execute(
+            """CREATE TABLE jobs (
+                id TEXT PRIMARY KEY, library_id TEXT NOT NULL, relative_path TEXT NOT NULL,
+                resource TEXT NOT NULL, kind TEXT NOT NULL, mode TEXT NOT NULL,
+                payload TEXT NOT NULL, expected TEXT NOT NULL, status TEXT NOT NULL,
+                created REAL NOT NULL, available REAL NOT NULL, updated REAL NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL,
+                owner TEXT, cancel_requested INTEGER NOT NULL DEFAULT 0,
+                result TEXT, error TEXT
+            )"""
+        )
+        db.execute("PRAGMA user_version=1")
+
+    JobStore(state)
+
+    with sqlite3.connect(state / "core.sqlite3") as db:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert "idempotency_key" in columns
+
+
 def test_preview_and_authorized_metadata(library):
     store, _, path, _ = library
     original = path.read_bytes()
