@@ -42,10 +42,10 @@ python -m ruff format --check .
 
 ## Continuous integration
 
-The GitHub Actions checks run for pull requests targeting `develop` or `main`.
-The backend workflow also runs on pushes to `develop`; the frontend workflow
-runs on pushes to `develop` when frontend files or its workflow change. Both
-workflows cancel superseded runs for the same pull request or branch.
+Backend CI runs for all pull requests targeting `develop` or `main`, and on
+pushes to `develop`. Frontend CI runs for those pull requests and pushes only
+when `frontend/**` or `.github/workflows/frontend.yml` changes. Both workflows
+cancel superseded runs for the same pull request or branch.
 
 The exact check names to use when configuring future branch protection rulesets
 are:
@@ -56,10 +56,13 @@ are:
 - `Frontend CI / checks` — Svelte Check, ESLint, Prettier, Vitest, and Vite
   build.
 
-After confirming successful runs, repository maintainers can manually add these
-checks to the `develop` and `main` rulesets as appropriate. Coverage is
-informational; Codecov is not a required check and no Codecov upload is
-configured.
+After confirming successful runs, maintainers can require `Backend CI / checks`
+on branches where that workflow is present. Do not require `Frontend CI / checks`
+unconditionally while its workflow has path filters: backend-only or docs-only
+PRs will not produce that check and may be blocked indefinitely. If required
+frontend verification is desired, first make the check run or report a safe
+successful skip for every PR. Coverage is informational; Codecov is not a
+required check and no Codecov upload is configured.
 
 ## Project conventions
 
