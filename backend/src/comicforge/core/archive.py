@@ -537,6 +537,44 @@ def _publish(
         temp.unlink(missing_ok=True)
 
 
+def replace_archive(
+    path: Path,
+    staged: Path,
+    root: Path,
+    expected: SourceIdentity,
+    *,
+    write: bool = False,
+    before_publish: Callable[[], None] | None = None,
+    limits: ArchiveLimits = DEFAULT_LIMITS,
+) -> tuple[str, bool]:
+    """Atomically replace a CBZ with a verified same-filesystem staged archive.
+
+    Caller must hold `_writer_lock(path, state_dir)`. Preserves permissions/ownership,
+    fsyncs the staged file, re-verifies source identity, replaces atomically, and syncs
+    the parent directory.
+    """
+    if write is not True:
+        raise PermissionError("Explicit write authorization required")
+    target = _source(path, root)
+    if staged.parent.resolve() != target.parent.resolve():
+        raise ValueError("Staged archive must reside on the same filesystem directory")
+    inspect_archive(staged, root, limits=limits)
+    digest = sha256(staged)
+    source_stat = target.stat(follow_symlinks=False)
+    staged_stat = staged.stat(follow_symlinks=False)
+    if (staged_stat.st_uid, staged_stat.st_gid) != (source_stat.st_uid, source_stat.st_gid):
+        os.chown(staged, source_stat.st_uid, source_stat.st_gid)
+    os.chmod(staged, stat.S_IMODE(source_stat.st_mode) & 0o777)
+    with staged.open("rb") as stream:
+        os.fsync(stream.fileno())
+    if before_publish is not None:
+        before_publish()
+    if _source(path, root) != target or _identity(target) != expected:
+        raise ValueError("Source changed during archive replacement")
+    os.replace(staged, target)
+    return digest, _sync_dir(target.parent)
+
+
 def apply_metadata(
     plan: MetadataPlan,
     root: Path,

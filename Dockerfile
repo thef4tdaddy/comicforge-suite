@@ -12,7 +12,7 @@ FROM python:3.13-slim-bookworm@sha256:e7eb637a371cde6969075753238611dfda78dc9eee
 WORKDIR /build
 COPY backend/pyproject.toml ./pyproject.toml
 COPY backend/src ./src
-RUN python -m pip wheel --no-cache-dir --wheel-dir /wheels ".[conversion]"
+RUN python -m pip wheel --no-cache-dir --wheel-dir /wheels ".[conversion,optimize]"
 
 FROM python:3.13-slim-bookworm@sha256:e7eb637a371cde6969075753238611dfda78dc9eeea4b5790708ebf4f1addee7 AS runtime
 
@@ -42,7 +42,7 @@ RUN apt-get update \
 
 WORKDIR /app
 RUN --mount=type=bind,from=build,source=/wheels,target=/wheels \
-    python -m pip install --no-cache-dir --no-index --find-links=/wheels "comicforge-suite[conversion]" \
+    python -m pip install --no-cache-dir --no-index --find-links=/wheels "comicforge-suite[conversion,optimize]" \
     && python -m pip uninstall -y pip setuptools \
     && rm -rf /usr/local/lib/python3.13/site-packages/pip* \
               /usr/local/lib/python3.13/site-packages/setuptools* \
