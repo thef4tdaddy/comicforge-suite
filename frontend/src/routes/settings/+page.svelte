@@ -9,7 +9,9 @@
     poll_seconds: number;
     reconcile_seconds: number;
     concurrency: number;
+    write_mode: boolean;
     convert_cbr: boolean;
+    remove_cbr_source: boolean;
     kapowarr: Integration;
     kavita: Integration;
   };
@@ -142,6 +144,8 @@
     if (!data) return;
     try {
       const parsed = JSON.parse(portable);
+      parsed.settings.write_mode ??= false;
+      parsed.settings.remove_cbr_source ??= false;
       if (
         parsed.schema_version !== 1 ||
         !parsed.settings ||
@@ -164,6 +168,8 @@
           'reconcile_seconds',
           'concurrency',
         ].every((field) => Number.isInteger(parsed.settings[field])) ||
+        typeof parsed.settings.write_mode !== 'boolean' ||
+        typeof parsed.settings.remove_cbr_source !== 'boolean' ||
         typeof parsed.settings.convert_cbr !== 'boolean'
       )
         throw new Error();
@@ -267,13 +273,25 @@
         />
       </label>
       <label class="check">
+        <input type="checkbox" bind:checked={data.settings.write_mode} /> Enable
+        explicitly confirmed automatic metadata writes
+      </label>
+      <label class="check">
         <input type="checkbox" bind:checked={data.settings.convert_cbr} /> Allow CBR
-        conversion in explicitly authorized jobs
+        conversion for confirmed files
+      </label>
+      <label class="check">
+        <input
+          type="checkbox"
+          bind:checked={data.settings.remove_cbr_source}
+          disabled={!data.settings.convert_cbr}
+        /> Remove a CBR only after verified replacement (separate permission)
       </label>
       <p>
-        These are saved defaults. Automatic processing is not active until flow
-        and module wiring is implemented. Source removal and retention remain
-        separately gated.
+        Writes require a confirmed single-file mapping and a settled, unchanged
+        source. CBR originals are retained unless source removal is separately
+        enabled. These options do not enable retention or affect existing files
+        until a confirmed job is queued.
       </p>
     </section>
     <section>

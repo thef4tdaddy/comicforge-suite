@@ -65,9 +65,17 @@ class RuntimeSettings(StrictModel):
     poll_seconds: Annotated[int, Field(ge=60, le=86400)] = 300
     reconcile_seconds: Annotated[int, Field(ge=60, le=604800)] = 3600
     concurrency: Annotated[int, Field(ge=1, le=16)] = 1
+    write_mode: bool = False
     convert_cbr: bool = False
+    remove_cbr_source: bool = False
     kapowarr: Integration = Field(default_factory=Integration)
     kavita: Integration = Field(default_factory=Integration)
+
+    @model_validator(mode="after")
+    def source_removal_requires_conversion(self):
+        if self.remove_cbr_source and not self.convert_cbr:
+            raise ValueError("CBR source removal requires conversion to be enabled")
+        return self
 
     @model_validator(mode="after")
     def unique_libraries(self):

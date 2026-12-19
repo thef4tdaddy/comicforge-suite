@@ -25,6 +25,9 @@ def test_settings_persistence_auth_and_redaction(tmp_path):
     settings = initial["settings"]
     settings["libraries"] = [{"id": "comics", "root": str(library)}]
     settings["settle_seconds"] = 120
+    settings["write_mode"] = True
+    settings["convert_cbr"] = True
+    settings["remove_cbr_source"] = True
     payload = {"revision": 0, "settings": settings, "secrets": {"kapowarr_api_key": "secret-test"}}
     result = api.put("/api/settings", headers=headers, json=payload)
     assert result.status_code == 200
@@ -34,6 +37,8 @@ def test_settings_persistence_auth_and_redaction(tmp_path):
     api = TestClient(create_app(state_directory=state))
     result = api.get("/api/settings", headers=headers)
     assert result.json()["settings"]["settle_seconds"] == 120
+    assert result.json()["settings"]["write_mode"] is True
+    assert result.json()["settings"]["remove_cbr_source"] is True
     assert "secret-test" not in api.get("/api/settings/export", headers=headers).text
     assert api.put("/api/settings", headers=headers, json=payload).status_code == 409
     assert SettingsStore(JobStore(state)).credential("kapowarr_api_key") == "secret-test"
@@ -50,6 +55,19 @@ def test_invalid_update_atomic_and_no_echo(tmp_path):
     payload = {"revision": 0, "settings": config, "secrets": {"kavita_api_key": "private"}}
     result = client.put("/api/settings", headers=headers, json=payload)
     assert result.status_code == 422 and "private" not in result.text
+    assert client.get("/api/settings", headers=headers).json()["revision"] == 0
+
+
+def test_cbr_removal_requires_conversion_permission(tmp_path):
+    state = tmp_path / "state"
+    client = TestClient(create_app(state_directory=state))
+    headers = unlock(client, state)
+    config = client.get("/api/settings", headers=headers).json()["settings"]
+    config["remove_cbr_source"] = True
+    result = client.put(
+        "/api/settings", headers=headers, json={"revision": 0, "settings": config}
+    )
+    assert result.status_code == 422
     assert client.get("/api/settings", headers=headers).json()["revision"] == 0
 
 

@@ -24,7 +24,7 @@ from typing import Any, Literal
 
 from comicforge.core import archive, scheduling
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MAX_JSON = 64 * 1024
 ARCHIVES = {".cbz", ".cbr"}
 JobMode = Literal["preview", "write"]
@@ -44,7 +44,7 @@ SCHEMA = (
         id TEXT PRIMARY KEY, library_id TEXT NOT NULL REFERENCES libraries(id),
         relative_path TEXT NOT NULL, resource TEXT NOT NULL, kind TEXT NOT NULL,
         mode TEXT NOT NULL CHECK(mode IN ('preview','write')), payload TEXT NOT NULL,
-        expected TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN
+        expected TEXT NOT NULL, settings_revision INTEGER, status TEXT NOT NULL CHECK(status IN
         ('queued','running','completed','failed','review','cancelled')),
         created REAL NOT NULL, available REAL NOT NULL, updated REAL NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL,
@@ -54,6 +54,12 @@ SCHEMA = (
     """CREATE UNIQUE INDEX one_running_per_archive ON jobs(resource)
         WHERE status = 'running'""",
     "CREATE INDEX eligible_jobs ON jobs(status, available, created)",
+    """CREATE TABLE publication_events (
+        job_id TEXT PRIMARY KEY REFERENCES jobs(id), library_id TEXT NOT NULL,
+        relative_path TEXT NOT NULL, state TEXT NOT NULL
+        CHECK(state IN ('intent','pending','review')),
+        created REAL NOT NULL, updated REAL NOT NULL, result TEXT
+    )""",
 )
 
 
@@ -102,6 +108,7 @@ class Job:
     mode: JobMode
     payload: dict[str, Any]
     expected: scheduling.Fingerprint
+    settings_revision: int | None
     status: JobStatus
     attempts: int
     max_attempts: int
@@ -144,6 +151,10 @@ class JobStore:
             if version == 0:
                 for statement in SCHEMA:
                     db.execute(statement)
+                db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            elif version == 1:
+                db.execute("ALTER TABLE jobs ADD COLUMN settings_revision INTEGER")
+                db.execute(SCHEMA[-1])
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             elif version != SCHEMA_VERSION:
                 raise ValueError("Unsupported Core database schema")
@@ -327,12 +338,18 @@ class JobStore:
         *,
         mode: JobMode = "preview",
         authorized: bool = False,
+        settings_revision: int | None = None,
         max_attempts: int = 3,
     ) -> Job:
         if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", kind):
             raise ValueError("Invalid job kind")
         if (
             mode not in ("preview", "write")
+            or (
+                settings_revision is not None
+                and (type(settings_revision) is not int or settings_revision < 0)
+            )
+            or (settings_revision is not None and mode != "write")
             or type(max_attempts) is not int
             or not 1 <= max_attempts <= 10
         ):
@@ -347,6 +364,16 @@ class JobStore:
         now = self.clock()
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            if settings_revision is not None:
+                settings = db.execute(
+                    "SELECT revision,data FROM settings WHERE singleton=1"
+                ).fetchone()
+                if (
+                    settings is None
+                    or settings["revision"] != settings_revision
+                    or json.loads(settings["data"]).get("write_mode") is not True
+                ):
+                    raise ValueError("Write settings are not saved at the requested revision")
             if mode == "write":
                 current = db.execute(
                     """SELECT status,fingerprint FROM inventory
@@ -361,8 +388,8 @@ class JobStore:
                     raise ValueError("Write source is not settled; scan again")
             db.execute(
                 """INSERT INTO jobs(id,library_id,relative_path,resource,kind,mode,payload,
-                expected,status,created,available,updated,max_attempts)
-                VALUES (?,?,?,?,?,?,?,?,'queued',?,?,?,?)""",
+                expected,settings_revision,status,created,available,updated,max_attempts)
+                VALUES (?,?,?,?,?,?,?,?,?,'queued',?,?,?,?)""",
                 (
                     job_id,
                     library_id,
@@ -372,6 +399,7 @@ class JobStore:
                     mode,
                     _json(dict(payload)),
                     _json(asdict(expected)),
+                    settings_revision,
                     now,
                     now,
                     now,
@@ -390,6 +418,7 @@ class JobStore:
             row["mode"],
             json.loads(row["payload"]),
             _fp(row["expected"]),
+            row["settings_revision"],
             row["status"],
             row["attempts"],
             row["max_attempts"],
@@ -453,7 +482,7 @@ class JobStore:
         with self._worker_lock(exclusive=True), self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             now = self.clock()
-            return db.execute(
+            changed = db.execute(
                 """UPDATE jobs SET status=CASE
                 WHEN mode='write' THEN 'review'
                 WHEN cancel_requested=1 THEN 'cancelled'
@@ -462,6 +491,72 @@ class JobStore:
                 WHERE status='running'""",
                 (now, now),
             ).rowcount
+            db.execute(
+                """UPDATE publication_events SET state='review',updated=?
+                WHERE state='intent' AND job_id IN
+                (SELECT id FROM jobs WHERE status='review' AND error='interrupted')""",
+                (now,),
+            )
+            return changed
+
+    def publication_events(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        """Return durable downstream refresh intents and their verified outcomes."""
+        if not 1 <= limit <= 1000:
+            raise ValueError("Invalid publication event limit")
+        with self._connect() as db:
+            rows = db.execute(
+                """SELECT job_id,library_id,relative_path,state,created,updated,result
+                FROM publication_events ORDER BY created,job_id LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "job_id": row["job_id"],
+                "library_id": row["library_id"],
+                "relative_path": row["relative_path"],
+                "state": row["state"],
+                "created": row["created"],
+                "updated": row["updated"],
+                "result": json.loads(row["result"]) if row["result"] else None,
+            }
+            for row in rows
+        ]
+
+    def _assert_write_settings(self, revision: int) -> None:
+        with self._connect() as db:
+            row = db.execute(
+                "SELECT revision,data FROM settings WHERE singleton=1"
+            ).fetchone()
+        if (
+            row is None
+            or row["revision"] != revision
+            or json.loads(row["data"]).get("write_mode") is not True
+        ):
+            raise ReviewJob("Saved write settings changed; review the job again")
+
+    def _persist_publication_intent(self, job: Job) -> None:
+        if job.settings_revision is not None:
+            self._assert_write_settings(job.settings_revision)
+        now = self.clock()
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT library_id,relative_path FROM publication_events WHERE job_id=?",
+                (job.id,),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    existing["library_id"] != job.library_id
+                    or existing["relative_path"] != job.relative_path
+                ):
+                    raise RuntimeError("Publication intent does not match job")
+                return
+            db.execute(
+                """INSERT INTO publication_events
+                (job_id,library_id,relative_path,state,created,updated)
+                VALUES (?,?,?,'intent',?,?)""",
+                (job.id, job.library_id, job.relative_path, now, now),
+            )
 
     def _claim(self, owner: str) -> Job | None:
         with self._connect() as db:
@@ -514,6 +609,12 @@ class JobStore:
             ).rowcount
             if changed != 1:
                 raise RuntimeError("Job ownership lost")
+            event_state = "pending" if status == "completed" else "review"
+            db.execute(
+                """UPDATE publication_events SET state=?,result=?,updated=?
+                WHERE job_id=? AND state='intent'""",
+                (event_state, _json(result) if result is not None else None, now, job_id),
+            )
         return self.get(job_id)
 
 
@@ -538,6 +639,8 @@ class JobContext:
         """Trusted handlers call before invoking any filesystem mutation."""
         if self.job.mode != "write":
             raise PermissionError("Preview job cannot publish")
+        if self.job.settings_revision is not None:
+            self.store._assert_write_settings(self.job.settings_revision)
         self.safe_point()
         path, _ = _relative(self.root, self.job.relative_path)
         if (
@@ -545,6 +648,7 @@ class JobContext:
             or scheduling.fingerprint(path) != self.job.expected
         ):
             raise ReviewJob("Source changed")
+        self.store._persist_publication_intent(self.job)
         self.publishing = True
 
     def inspect(self) -> archive.ArchiveSnapshot:
@@ -584,6 +688,8 @@ class Worker:
                 raise ReviewJob("Source changed while queued")
             context = JobContext(self.store, job, root, path)
             context.safe_point()
+            if job.settings_revision is not None:
+                self.store._assert_write_settings(job.settings_revision)
             if job.kind not in handlers:
                 raise ReviewJob("Unknown job kind")
             outcome = handlers[job.kind](context)

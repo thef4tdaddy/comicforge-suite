@@ -50,3 +50,20 @@ content fingerprints, not original compressed archive bytes.
 As in the staged metadata planner, recently changed files (less than five minutes
 old) are held for review/retry. Archive safety limits and XML validation are
 provided by ForgeCore.
+
+## Confirmed jobs
+
+The saved Settings page defaults to preview-only behavior. Enable write mode
+before queuing confirmed automatic work. `ForgeTagJobService.enqueue_confirmed`
+accepts exactly one confirmed title, run year, ComicVine ID, and issue number
+for one library-relative file; Core requires a settled inventory fingerprint
+and stores the current settings revision with the write job. If settings change
+before publication, the job is held for review. A successful publication first
+records a durable intent; after verification it becomes a pending downstream
+refresh event in `JobStore.publication_events()`. Preview, no-op, failed, and
+uncertain writes do not produce a completed event.
+
+CBR conversion additionally requires its saved permission. Source removal is
+disabled by default and has a separate saved permission; a verified replacement
+and metadata backup are required before removal. Interrupted writes remain in
+review and are not replayed automatically.
