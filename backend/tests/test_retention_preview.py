@@ -114,6 +114,7 @@ def test_retention_preview_countdown_restart_keep_and_reimport_candidate(tmp_pat
         kapowarr_issue_id=2,
         kapowarr_file_id=3,
         comicvine_volume_id=123,
+        comicvine_issue_id=9001,
         issue_number="1",
         kavita_series_id=10,
         kavita_chapter_id=101,
@@ -173,6 +174,7 @@ def test_retention_preview_fails_closed_on_keep_or_history_error_and_protects_ap
         kapowarr_issue_id=2,
         kapowarr_file_id=3,
         comicvine_volume_id=123,
+        comicvine_issue_id=9001,
         issue_number="1",
         kavita_series_id=10,
         kavita_chapter_id=101,
@@ -197,3 +199,9 @@ def test_retention_preview_fails_closed_on_keep_or_history_error_and_protects_ap
     headers = {"Authorization": f"Bearer {admin_token(state)}"}
     assert api.get("/api/ops/retention", headers=headers).status_code == 200
     assert api.get("/api/ops/retention/history", headers=headers).status_code == 200
+
+    # Unset keep_list_id MUST fail closed (never treated as empty set).
+    configure(ops.settings, root, mode="preview", keep_list_id=None)
+    s3 = RetentionService(ops.jobs, ops.settings, kavita_factory=lambda u, k: MockKavita())
+    res_no_keep = s3.preview_cycle([mapping])
+    assert res_no_keep.status == "failed" and res_no_keep.error == "keep_list_not_configured"
