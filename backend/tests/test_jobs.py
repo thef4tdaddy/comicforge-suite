@@ -76,12 +76,8 @@ def test_idempotent_enqueue_returns_the_original_job(library):
     store, _, _, _ = library
     settle(store)
     key = "a" * 64
-    first = store.enqueue(
-        "comics", "book.cbz", "tag", {"Title": "New"}, idempotency_key=key
-    )
-    repeated = store.enqueue(
-        "comics", "book.cbz", "tag", {"Title": "New"}, idempotency_key=key
-    )
+    first = store.enqueue("comics", "book.cbz", "tag", {"Title": "New"}, idempotency_key=key)
+    repeated = store.enqueue("comics", "book.cbz", "tag", {"Title": "New"}, idempotency_key=key)
 
     assert repeated.id == first.id
     assert len(store.list_jobs()) == 1
@@ -114,10 +110,11 @@ def test_core_database_migrates_job_idempotency_column(tmp_path):
         db.execute(
             """CREATE TABLE jobs (
                 id TEXT PRIMARY KEY, library_id TEXT NOT NULL, relative_path TEXT NOT NULL,
-                resource TEXT NOT NULL, kind TEXT NOT NULL, mode TEXT NOT NULL, payload TEXT NOT NULL,
-                expected TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL,
-                available REAL NOT NULL, updated REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-                max_attempts INTEGER NOT NULL, owner TEXT, cancel_requested INTEGER NOT NULL DEFAULT 0,
+                resource TEXT NOT NULL, kind TEXT NOT NULL, mode TEXT NOT NULL,
+                payload TEXT NOT NULL, expected TEXT NOT NULL, status TEXT NOT NULL,
+                created REAL NOT NULL, available REAL NOT NULL, updated REAL NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL,
+                owner TEXT, cancel_requested INTEGER NOT NULL DEFAULT 0,
                 result TEXT, error TEXT
             )"""
         )

@@ -500,8 +500,10 @@ class JobStore:
         if kinds is not None and (
             not isinstance(kinds, tuple)
             or not kinds
-            or any(not isinstance(kind, str) or not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", kind)
-                   for kind in kinds)
+            or any(
+                not isinstance(kind, str) or not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", kind)
+                for kind in kinds
+            )
         ):
             raise ValueError("Invalid job kind filter")
         with self._connect() as db:

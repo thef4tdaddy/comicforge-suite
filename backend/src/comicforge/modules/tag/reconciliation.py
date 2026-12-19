@@ -47,6 +47,7 @@ class ReconciliationReport:
 class _Library:
     id: str
     root: Path
+    kapowarr_root: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -194,7 +195,8 @@ class KapowarrReconciler:
         except (OSError, ValueError, KeyError, TypeError):
             self._record_run("failed", "library_configuration_invalid")
             return ReconciliationReport(
-                "failed", (ReconciliationOutcome("failed", reason="library_configuration_invalid"),),
+                "failed",
+                (ReconciliationOutcome("failed", reason="library_configuration_invalid"),),
                 volume_ids=tuple(volume["id"] for volume in volumes),
             )
 
@@ -299,7 +301,16 @@ class KapowarrReconciler:
             registered = self.jobs.library_root(item["id"])
             if not root.is_absolute() or root.resolve(strict=True) != registered:
                 raise ValueError("Configured library differs from Core inventory")
-            result.append(_Library(item["id"], registered))
+            kapowarr_root_raw = item.get("kapowarr_root")
+            kapowarr_root = None
+            if kapowarr_root_raw is not None:
+                if not isinstance(kapowarr_root_raw, str):
+                    raise ValueError("Invalid Kapowarr root configuration")
+                kapowarr_path = Path(kapowarr_root_raw)
+                if not kapowarr_path.is_absolute() or ".." in kapowarr_path.parts:
+                    raise ValueError("Invalid Kapowarr root configuration")
+                kapowarr_root = kapowarr_path
+            result.append(_Library(item["id"], registered, kapowarr_root))
         return result
 
     def _resolve_path(
@@ -312,10 +323,15 @@ class KapowarrReconciler:
             return None, None, "path_escape"
         if requested.is_absolute():
             path = Path(os.path.abspath(requested))
-            matches = [library for library in libraries if path.is_relative_to(library.root)]
+            matches: list[tuple[_Library, Path]] = []
+            for library in libraries:
+                source_root = library.kapowarr_root or library.root
+                if path.is_relative_to(source_root):
+                    relative_path = path.relative_to(source_root)
+                    matches.append((library, library.root / relative_path))
             if len(matches) != 1:
                 return None, None, "out_of_library"
-            library = matches[0]
+            library, path = matches[0]
         else:
             if len(libraries) != 1:
                 return None, None, "ambiguous_relative_path"
@@ -434,12 +450,24 @@ class KapowarrReconciler:
                 if issue_id is None or file["id"] is None:
                     reason = "missing_confirmed_identity"
                     self._record(
-                        key, library.id, relative, identity, None, None, "review", None,
+                        key,
+                        library.id,
+                        relative,
+                        identity,
+                        None,
+                        None,
+                        "review",
+                        None,
                         {"reason": reason},
                     )
                     outcomes.append(
                         ReconciliationOutcome(
-                            "review", volume["id"], issue_id, file["id"], library.id, relative,
+                            "review",
+                            volume["id"],
+                            issue_id,
+                            file["id"],
+                            library.id,
+                            relative,
                             reason=reason,
                         )
                     )
@@ -491,7 +519,9 @@ class KapowarrReconciler:
             item = inventory[candidate.library.id].get(candidate.relative_path)
             if item is None:
                 self._outcome(candidate, "review", "missing_from_inventory")
-                outcomes.append(self._candidate_outcome(candidate, "review", "missing_from_inventory"))
+                outcomes.append(
+                    self._candidate_outcome(candidate, "review", "missing_from_inventory")
+                )
                 continue
             if item.status == "settling":
                 self._outcome(candidate, "settling", "file_not_settled", item.fingerprint)
@@ -559,7 +589,11 @@ class KapowarrReconciler:
                 )
             except (OSError, ValueError):
                 self._outcome(
-                    candidate, "settling", "source_changed_before_queue", item.fingerprint, signature
+                    candidate,
+                    "settling",
+                    "source_changed_before_queue",
+                    item.fingerprint,
+                    signature,
                 )
                 outcomes.append(
                     self._candidate_outcome(candidate, "settling", "source_changed_before_queue")
@@ -568,7 +602,11 @@ class KapowarrReconciler:
             if job.expected != item.fingerprint:
                 self.jobs.cancel(job.id)
                 self._outcome(
-                    candidate, "settling", "source_changed_before_queue", item.fingerprint, signature
+                    candidate,
+                    "settling",
+                    "source_changed_before_queue",
+                    item.fingerprint,
+                    signature,
                 )
                 outcomes.append(
                     self._candidate_outcome(candidate, "settling", "source_changed_before_queue")
@@ -641,8 +679,7 @@ class KapowarrReconciler:
         if (
             payload.get("schema_version") != 1
             or payload.get("file", {}).get("relative_path") != context.job.relative_path
-            or payload.get("settings", {}).get("library", {}).get("id")
-            != context.job.library_id
+            or payload.get("settings", {}).get("library", {}).get("id") != context.job.library_id
         ):
             raise ReviewJob("Pinned preview identity is invalid")
         if payload.get("archive_kind") == "cbr":
@@ -698,7 +735,11 @@ class KapowarrReconciler:
         return "failed", job.error or "job_cancelled"
 
     def _candidate_outcome(
-        self, candidate: _Candidate, status: str, reason: str | None, job_id: str | None = None
+        self,
+        candidate: _Candidate,
+        status: str,
+        reason: str | None = None,
+        job_id: str | None = None,
     ) -> ReconciliationOutcome:
         return ReconciliationOutcome(
             status,
@@ -715,8 +756,8 @@ class KapowarrReconciler:
         self,
         candidate: _Candidate,
         status: str,
-        reason: str | None,
-        fingerprint: scheduling.Fingerprint | None,
+        reason: str | None = None,
+        fingerprint: scheduling.Fingerprint | None = None,
         signature: str | None = None,
         job_id: str | None = None,
         result: dict[str, Any] | None = None,

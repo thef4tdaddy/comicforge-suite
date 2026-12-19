@@ -221,7 +221,8 @@ def test_partial_kapowarr_failure_queues_nothing(tmp_path):
     assert report.outcomes[0].reason == "kapowarr_snapshot_failed"
     assert jobs.list_jobs() == []
     with jobs._connect() as db:
-        assert db.execute("SELECT status FROM forgetag_reconciliation_runs").fetchone()[0] == "failed"
+        status = db.execute("SELECT status FROM forgetag_reconciliation_runs").fetchone()[0]
+        assert status == "failed"
 
 
 def test_unreadable_archive_is_persisted_as_review(tmp_path):
