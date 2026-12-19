@@ -60,7 +60,7 @@ def test_preview_workflow_only_publishes_preview_channel_tags() -> None:
     workflow = (WORKFLOWS / "container-preview.yml").read_text()
 
     assert "branches:\n      - develop" in workflow
-    assert "comicforge-suite:preview\n" in workflow
+    assert "ghcr.io/${{ github.repository }}:preview\n" in workflow
     assert "preview-sha-${{ github.sha }}" in workflow
     assert ":latest" not in workflow
     assert "packages: write" in workflow
@@ -79,3 +79,20 @@ def test_compose_uses_same_image_for_preview_and_stable_tags() -> None:
     compose = (SCRIPT.parents[2] / "compose.yaml").read_text()
 
     assert "comicforge-suite:${COMICFORGE_TAG:-preview}" in compose
+
+
+def test_all_container_workflows_use_sha256_compatible_checkout() -> None:
+    for name in ("container-validation.yml", "container-preview.yml", "container-release.yml"):
+        workflow = (WORKFLOWS / name).read_text()
+        assert "GIT_DEFAULT_HASH=sha256" in workflow
+        assert "ref: ${{ github.ref }}" in workflow
+        assert 'git rev-parse HEAD' in workflow
+
+
+def test_container_build_includes_frontend_and_conversion() -> None:
+    dockerfile = (SCRIPT.parents[2] / "Dockerfile").read_text()
+    assert "npm ci" in dockerfile
+    assert "npm run build" in dockerfile
+    assert "libarchive13" in dockerfile
+    assert "comicforge-suite[conversion]" in dockerfile
+    assert "comicforge.api.container:create_container_app" in dockerfile

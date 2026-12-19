@@ -6,7 +6,7 @@ validate the image without logging in to GHCR or publishing packages.
 
 ## Select an image channel
 
-The Compose file defaults to the moving `preview` channel:
+The Compose file defaults to the moving `preview` channel for development:
 
 ```sh
 docker compose pull
@@ -43,6 +43,10 @@ Compose persists configuration/state under `./config` and mounts `./library`
 read-only at `/library`. These paths can be changed with
 `COMICFORGE_CONFIG_DIR` and `COMICFORGE_LIBRARY_DIR`; the published container
 does not yet register library roots or start background jobs automatically.
+The runtime sets `COMICFORGE_STATE_DIR=/config/core` in the image, so Core state
+and the settings administrator token (when available) persist beneath the config
+mount. The Svelte frontend and Python API share port 8000; no separate Node.js
+service is required. The image includes the conversion extra and native libarchive.
 Keep the state directory on a local durable filesystem with working POSIX file
 locking. Do not put SQLite state on SMB/NFS. The `/api/health` endpoint backs
 the container healthcheck.
@@ -52,8 +56,8 @@ to an account permitted to access the mounted directories, and make the host
 directories writable/readable as appropriate before starting Compose. The
 library mount is intentionally read-only; change it only when a specific
 authorized write workflow requires it. Do not store secrets in the image or
-Compose file. Supply any future integration secrets through an external secret
-manager or protected environment configuration.
+Compose file. Use the Settings UI for runtime credentials when it is available, or optional
+external secret files. Do not introduce per-feature environment variables.
 
 For example, set `PUID`/`PGID` to the NAS account, create the mount points, and
 grant that account write permission to config and read permission to the
