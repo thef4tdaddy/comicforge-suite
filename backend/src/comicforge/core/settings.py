@@ -430,6 +430,26 @@ class SettingsStore:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT revision FROM settings").fetchone()[0] != change.revision:
                 raise SettingsConflict("Settings changed; reload before saving")
+            if config.retention.mode != "off":
+                has_audit = db.execute(
+                    """SELECT 1 FROM sqlite_master
+                    WHERE type='table' AND name='legacy_migration_audit'"""
+                ).fetchone()
+                if has_audit is not None:
+                    cols = {
+                        r[1]
+                        for r in db.execute("PRAGMA table_info(legacy_migration_audit)").fetchall()
+                    }
+                    if "verification_status" in cols:
+                        incomplete = db.execute(
+                            """SELECT 1 FROM legacy_migration_audit
+                            WHERE verification_status != 'verified'
+                            AND resolved_at IS NULL LIMIT 1"""
+                        ).fetchone()
+                        if incomplete is not None:
+                            raise ValueError(
+                                "Cannot enable retention while legacy migration is incomplete"
+                            )
             for row in db.execute("SELECT id,root FROM libraries"):
                 if roots.get(row["id"]) != Path(row["root"]):
                     raise SettingsConflict("Existing library roots cannot be removed or remapped")

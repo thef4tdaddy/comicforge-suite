@@ -1,13 +1,15 @@
-"""Transactional, single-read, fail-closed legacy Kapowarr-tagger importer (#70, #80)."""
+"""Self-verifying, transactional, recoverable legacy Kapowarr-tagger importer (#70, #80, #93)."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import shutil
+import sqlite3
 import stat
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +27,7 @@ from comicforge.integrations.delivery import ExternalDeliveryService
 from comicforge.migration.legacy import CREDENTIALS, MAX_STATE_BYTES, RUNTIME_NUMBERS
 from comicforge.modules.audit.retention import RetentionService
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _KNOWN_ENV_KEYS = frozenset(
     {
         "SETTLE_SECONDS",
@@ -62,6 +64,47 @@ ROLLBACK_LIMITATIONS = (
     "local export and exact-match completion restoration, without synthesizing Kavita session "
     "timelines, bookmarks, or ratings."
 )
+EXTERNAL_ARTIFACTS_NOTE = (
+    "Original legacy JSON source files, metadata backup files, and journal artifacts remain "
+    "untouched on disk outside ComicForge's SQLite state."
+)
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while True:
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _non_negative_int(value: Any) -> int | None:
+    if value is None:
+        return 0
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and value.isdigit():
+        return int(value)
+    return None
+
+
+def _optional_timestamp(value: Any) -> float | None:
+    if value is None:
+        return None
+    if type(value) in (int, float):
+        return float(value)
+    return None
 
 
 def _read_regular_json(path: Path) -> tuple[Any, str]:
@@ -86,7 +129,9 @@ def _read_regular_json(path: Path) -> tuple[Any, str]:
     return data, hashlib.sha256(raw).hexdigest()
 
 
-def _parse_history_artifact(data: Any) -> tuple[str | None, list[dict[str, Any]], int, int]:
+def _parse_history_artifact(
+    data: Any,
+) -> tuple[str | None, list[dict[str, Any]], int, list[Any]]:
     """Parse real legacy historical-log.json object shape (or legacy list fixture).
 
     Real retention.py writes an object with keys:
@@ -107,14 +152,14 @@ def _parse_history_artifact(data: Any) -> tuple[str | None, list[dict[str, Any]]
             or not isinstance(restorations, list)
         ):
             raise ValueError("Invalid legacy historical-log.json object shape")
-        return scope, records, len(candidates), len(restorations)
+        return scope, records, len(candidates), restorations
     if isinstance(data, list) and all(isinstance(r, dict) for r in data):
-        return None, data, 0, 0
+        return None, data, 0, []
     raise ValueError("Invalid legacy historical-log.json")
 
 
 def _extract_history_record(entry: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Normalize a legacy historical-log record (supporting real retention.py field names)."""
+    """Normalize a legacy historical-log record safely; never raise on malformed IDs."""
     sha = entry.get("sha256") or entry.get("file_sha256")
     cv_vol = entry.get("comicvine_volume_id")
     cv_iss = entry.get("comicvine_issue_id")
@@ -125,6 +170,8 @@ def _extract_history_record(entry: Mapping[str, Any]) -> dict[str, Any] | None:
     sessions = entry.get("series_reading_history")
     if sessions is None:
         sessions = entry.get("sessions", [])
+    kav_series = _non_negative_int(entry.get("kavita_series_id"))
+    kav_chapter = _non_negative_int(entry.get("kavita_chapter_id"))
     if (
         not isinstance(sha, str)
         or not sha
@@ -134,7 +181,20 @@ def _extract_history_record(entry: Mapping[str, Any]) -> dict[str, Any] | None:
         or cv_iss <= 0
         or issue_num is None
         or not isinstance(sessions, list)
+        or kav_series is None
+        or kav_chapter is None
     ):
+        return None
+    if "deleted_at" in entry and entry["deleted_at"] is not None:
+        if _optional_timestamp(entry["deleted_at"]) is None:
+            return None
+    if "restored_at" in entry and entry["restored_at"] is not None:
+        if _optional_timestamp(entry["restored_at"]) is None:
+            return None
+    try:
+        sessions_json = _canonical_json(sessions)
+        raw_json = _canonical_json(dict(entry))
+    except (TypeError, ValueError):
         return None
     return {
         "file_sha256": sha,
@@ -142,16 +202,67 @@ def _extract_history_record(entry: Mapping[str, Any]) -> dict[str, Any] | None:
         "comicvine_issue_id": cv_iss,
         "issue_number": str(issue_num),
         "relative_path": str(entry.get("relative_path") or entry.get("file") or ""),
-        "kavita_series_id": int(entry.get("kavita_series_id") or 0),
-        "kavita_chapter_id": int(entry.get("kavita_chapter_id") or 0),
+        "kavita_series_id": kav_series,
+        "kavita_chapter_id": kav_chapter,
         "sessions": sessions,
-        "deleted_at": entry.get("deleted_at")
-        if isinstance(entry.get("deleted_at"), (int, float))
-        else None,
-        "restored_at": entry.get("restored_at")
-        if isinstance(entry.get("restored_at"), (int, float))
-        else None,
+        "sessions_json": sessions_json,
+        "deleted_at": _optional_timestamp(entry.get("deleted_at")),
+        "restored_at": _optional_timestamp(entry.get("restored_at")),
+        "exported_at": _optional_timestamp(entry.get("exported_at")),
+        "raw_json": raw_json,
+        "raw_sha256": _sha256_bytes(raw_json.encode("utf-8")),
     }
+
+
+def _extract_restoration_record(entry: Any) -> dict[str, Any] | None:
+    """Validate and canonicalize a legacy restoration record for lossless archival."""
+    if not isinstance(entry, dict) or not entry:
+        return None
+    try:
+        raw_json = _canonical_json(entry)
+    except (TypeError, ValueError):
+        return None
+    return {
+        "raw_json": raw_json,
+        "raw_sha256": _sha256_bytes(raw_json.encode("utf-8")),
+    }
+
+
+def _extract_discord_events(
+    discord_state: dict[str, Any] | None,
+) -> tuple[dict[str, str], int]:
+    if discord_state is None:
+        return {}, 0
+    events = discord_state.get("events")
+    if events is None:
+        return {}, 0
+    if not isinstance(events, dict):
+        return {}, 1
+    valid: dict[str, str] = {}
+    malformed = 0
+    for key, value in events.items():
+        if isinstance(key, str) and key and isinstance(value, str):
+            valid[key] = value
+        else:
+            malformed += 1
+    return valid, malformed
+
+
+def has_incomplete_migration(db: sqlite3.Connection) -> bool:
+    """Return True if any legacy migration audit row is incomplete and unresolved."""
+    exists = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_migration_audit'"
+    ).fetchone()
+    if exists is None:
+        return False
+    cols = {row[1] for row in db.execute("PRAGMA table_info(legacy_migration_audit)").fetchall()}
+    if "verification_status" not in cols:
+        return False
+    row = db.execute(
+        """SELECT 1 FROM legacy_migration_audit
+        WHERE verification_status != 'verified' AND resolved_at IS NULL LIMIT 1"""
+    ).fetchone()
+    return row is not None
 
 
 @dataclass(frozen=True)
@@ -161,7 +272,7 @@ class _LoadedBundle:
     history_scope: str | None
     history_records: list[dict[str, Any]]
     history_candidates_count: int
-    history_restorations_count: int
+    history_restorations: list[Any]
     source_hashes: dict[str, str]
     proposed_numeric_settings: dict[str, int]
     invalid_numeric_settings: list[str]
@@ -183,6 +294,20 @@ class LegacyLibraryMapping:
 
 
 @dataclass(frozen=True)
+class LegacyVerificationReport:
+    """Redacted, machine-readable verification report comparing source and persisted state."""
+
+    overall_status: str  # verified | incomplete | failed
+    source_counts: dict[str, int]
+    destination_counts: dict[str, int]
+    history: dict[str, int]
+    restorations: dict[str, int]
+    discord: dict[str, int]
+    held_for_review: dict[str, int]
+    external_artifacts_note: str = EXTERNAL_ARTIFACTS_NOTE
+
+
+@dataclass(frozen=True)
 class LegacyImportResult:
     import_id: str
     already_imported: bool
@@ -196,11 +321,35 @@ class LegacyImportResult:
     discord_state_imported: bool
     unsupported_fields: tuple[str, ...]
     review_items: tuple[str, ...]
+    verification: LegacyVerificationReport
+    backup_path: str | None = None
+    backup_verified: bool = False
     rollback_limitations: str = ROLLBACK_LIMITATIONS
 
 
+def _rows_match(existing: sqlite3.Row, expected: Mapping[str, Any], scope: str) -> bool:
+    existing_sessions = existing["sessions_json"]
+    try:
+        existing_sessions_canonical = _canonical_json(json.loads(existing_sessions))
+    except (TypeError, ValueError):
+        return False
+    return (
+        existing["account_scope"] == scope
+        and existing["comicvine_volume_id"] == expected["comicvine_volume_id"]
+        and existing["comicvine_issue_id"] == expected["comicvine_issue_id"]
+        and existing["issue_number"] == expected["issue_number"]
+        and existing["file_sha256"] == expected["file_sha256"]
+        and existing["relative_path"] == expected["relative_path"]
+        and existing["kavita_series_id"] == expected["kavita_series_id"]
+        and existing["kavita_chapter_id"] == expected["kavita_chapter_id"]
+        and existing_sessions_canonical == expected["sessions_json"]
+        and existing["deleted_at"] == expected["deleted_at"]
+        and existing["restored_at"] == expected["restored_at"]
+    )
+
+
 class LegacyMigrationImporter:
-    """Single-read, transactional, idempotent legacy Kapowarr-tagger importer."""
+    """Single-read, transactional, self-verifying, recoverable legacy Kapowarr-tagger importer."""
 
     def __init__(self, jobs: JobStore, settings: SettingsStore) -> None:
         self.jobs = jobs
@@ -213,27 +362,107 @@ class LegacyMigrationImporter:
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                 version INTEGER NOT NULL
             )""")
-            db.execute("INSERT OR IGNORE INTO legacy_migration_schema VALUES (1,?)", (1,))
-            if (
-                db.execute("SELECT version FROM legacy_migration_schema").fetchone()[0]
-                != _SCHEMA_VERSION
-            ):
-                raise ValueError("Unsupported legacy migration schema")
-            db.execute("""CREATE TABLE IF NOT EXISTS legacy_migration_audit (
-                import_id TEXT PRIMARY KEY,
-                source_bundle_hash TEXT NOT NULL DEFAULT '',
-                imported_at REAL NOT NULL,
-                source_hashes_json TEXT NOT NULL,
-                summary_json TEXT NOT NULL
-            )""")
-            cols = {
-                row[1] for row in db.execute("PRAGMA table_info(legacy_migration_audit)").fetchall()
-            }
-            if "source_bundle_hash" not in cols:
+            row = db.execute("SELECT version FROM legacy_migration_schema").fetchone()
+            if row is None:
+                db.execute("INSERT INTO legacy_migration_schema VALUES (1,?)", (_SCHEMA_VERSION,))
+                self._create_tables(db)
+            elif row[0] == 1:
+                self._create_tables(db)
+                self._migrate_audit_columns(db)
                 db.execute(
-                    """ALTER TABLE legacy_migration_audit
-                    ADD COLUMN source_bundle_hash TEXT NOT NULL DEFAULT ''"""
+                    "UPDATE legacy_migration_schema SET version=? WHERE singleton=1",
+                    (_SCHEMA_VERSION,),
                 )
+            elif row[0] == _SCHEMA_VERSION:
+                self._create_tables(db)
+                self._migrate_audit_columns(db)
+            else:
+                raise ValueError("Unsupported legacy migration schema")
+
+    @staticmethod
+    def _create_tables(db: sqlite3.Connection) -> None:
+        db.execute("""CREATE TABLE IF NOT EXISTS legacy_migration_audit (
+            import_id TEXT PRIMARY KEY,
+            source_bundle_hash TEXT NOT NULL DEFAULT '',
+            imported_at REAL NOT NULL,
+            source_hashes_json TEXT NOT NULL,
+            summary_json TEXT NOT NULL,
+            verification_status TEXT NOT NULL DEFAULT 'incomplete',
+            resolved_at REAL,
+            resolution_note TEXT
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS legacy_history_archive (
+            id TEXT PRIMARY KEY,
+            import_id TEXT NOT NULL,
+            account_scope TEXT NOT NULL,
+            record_index INTEGER NOT NULL,
+            raw_sha256 TEXT NOT NULL,
+            raw_json TEXT NOT NULL,
+            archived_at REAL NOT NULL
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS legacy_restorations_archive (
+            id TEXT PRIMARY KEY,
+            import_id TEXT NOT NULL,
+            account_scope TEXT NOT NULL,
+            restoration_index INTEGER NOT NULL,
+            raw_sha256 TEXT NOT NULL,
+            raw_json TEXT NOT NULL,
+            archived_at REAL NOT NULL
+        )""")
+
+    @staticmethod
+    def _migrate_audit_columns(db: sqlite3.Connection) -> None:
+        cols = {
+            row[1] for row in db.execute("PRAGMA table_info(legacy_migration_audit)").fetchall()
+        }
+        if "source_bundle_hash" not in cols:
+            db.execute(
+                """ALTER TABLE legacy_migration_audit
+                ADD COLUMN source_bundle_hash TEXT NOT NULL DEFAULT ''"""
+            )
+        if "verification_status" not in cols:
+            db.execute(
+                """ALTER TABLE legacy_migration_audit
+                ADD COLUMN verification_status TEXT NOT NULL DEFAULT 'incomplete'"""
+            )
+        if "resolved_at" not in cols:
+            db.execute("ALTER TABLE legacy_migration_audit ADD COLUMN resolved_at REAL")
+        if "resolution_note" not in cols:
+            db.execute("ALTER TABLE legacy_migration_audit ADD COLUMN resolution_note TEXT")
+
+    def _backup_target_state(self, import_id: str) -> tuple[str | None, bool]:
+        """Create a verified pre-import backup of existing target SQLite DB and Discord state."""
+        backup_root = self.jobs.directory / "migration-backups"
+        backup_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        backup_root.chmod(0o700)
+        stamp = int(self.jobs.clock())
+        target_dir = backup_root / f"{stamp}-{import_id[:12]}"
+        target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+        # Consistent SQLite backup via online backup API.
+        db_backup = target_dir / self.jobs.path.name
+        with sqlite3.connect(self.jobs.path) as src_db, sqlite3.connect(db_backup) as dst_db:
+            src_db.backup(dst_db)
+        if not db_backup.is_file() or db_backup.stat().st_size == 0:
+            raise OSError("Target SQLite backup verification failed")
+
+        manifest: dict[str, Any] = {
+            "import_id": import_id,
+            "created": stamp,
+            "files": {self.jobs.path.name: _sha256_file(db_backup)},
+        }
+
+        discord_path = self.jobs.directory / "discord-state.json"
+        if discord_path.is_file() and not discord_path.is_symlink():
+            disc_backup = target_dir / "discord-state.json"
+            shutil.copyfile(discord_path, disc_backup)
+            if _sha256_file(disc_backup) != _sha256_file(discord_path):
+                raise OSError("Target discord-state.json backup verification failed")
+            manifest["files"]["discord-state.json"] = _sha256_file(disc_backup)
+
+        manifest_path = target_dir / "backup-manifest.json"
+        manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+        return str(target_dir), True
 
     def _load_bundle(
         self,
@@ -274,14 +503,14 @@ class LegacyMigrationImporter:
         history_scope: str | None = None
         history_records: list[dict[str, Any]] = []
         history_candidates_count = 0
-        history_restorations_count = 0
+        history_restorations: list[Any] = []
         if history_file is not None:
             hist_data, hist_hash = _read_regular_json(history_file)
             (
                 history_scope,
                 history_records,
                 history_candidates_count,
-                history_restorations_count,
+                history_restorations,
             ) = _parse_history_artifact(hist_data)
             hashes["history"] = hist_hash
 
@@ -305,12 +534,19 @@ class LegacyMigrationImporter:
             history_scope=history_scope,
             history_records=history_records,
             history_candidates_count=history_candidates_count,
-            history_restorations_count=history_restorations_count,
+            history_restorations=history_restorations,
             source_hashes=hashes,
             proposed_numeric_settings=proposed_numeric,
             invalid_numeric_settings=invalid_numeric,
             unsupported_fields=unsupported,
         )
+
+    @staticmethod
+    def _effective_scope(bundle: _LoadedBundle, mapping: LegacyLibraryMapping) -> str:
+        fallback_scope = (
+            f"legacy-unscoped:{mapping.kavita_url}:{mapping.kavita_confirmed_identity or ''}"
+        )
+        return bundle.history_scope or hashlib.sha256(fallback_scope.encode()).hexdigest()
 
     def preview(
         self,
@@ -328,13 +564,29 @@ class LegacyMigrationImporter:
             history_file=history_file,
         )
         files = bundle.state.get("files", {})
-        discord_events = (
-            len(bundle.discord_state.get("events", {}))
-            if bundle.discord_state and isinstance(bundle.discord_state.get("events"), dict)
-            else 0
-        )
+        valid_discord, malformed_discord = _extract_discord_events(bundle.discord_state)
+
+        valid_history = 0
+        malformed_history = 0
+        sessions_found = 0
+        for raw_entry in bundle.history_records:
+            parsed = _extract_history_record(raw_entry)
+            if parsed is None:
+                malformed_history += 1
+            else:
+                valid_history += 1
+                sessions_found += len(parsed["sessions"])
+
+        valid_restorations = 0
+        malformed_restorations = 0
+        for raw_rest in bundle.history_restorations:
+            if _extract_restoration_record(raw_rest) is None:
+                malformed_restorations += 1
+            else:
+                valid_restorations += 1
+
         return {
-            "schema_version": 1,
+            "schema_version": 2,
             "state_sha256": bundle.source_hashes["state"],
             "source_hashes": bundle.source_hashes,
             "observed_files_to_revalidate": len(files),
@@ -363,13 +615,277 @@ class LegacyMigrationImporter:
                 )
                 if name in environment
             ],
-            "discord_dedupe_entries": discord_events,
+            "discord_dedupe_entries": len(valid_discord),
+            "discord_dedupe_malformed": malformed_discord,
             "history_records_found": len(bundle.history_records),
+            "history_records_valid": valid_history,
+            "history_records_malformed": malformed_history,
+            "reading_sessions_found": sessions_found,
             "history_candidates_found": bundle.history_candidates_count,
-            "history_restorations_found": bundle.history_restorations_count,
+            "history_restorations_found": len(bundle.history_restorations),
+            "history_restorations_valid": valid_restorations,
+            "history_restorations_malformed": malformed_restorations,
             "unsupported_fields": bundle.unsupported_fields,
+            "external_artifacts_note": EXTERNAL_ARTIFACTS_NOTE,
             "rollback_limitations": ROLLBACK_LIMITATIONS,
         }
+
+    def _write_discord_state(
+        self,
+        valid_discord: dict[str, str],
+        *,
+        _fail_discord_write: bool = False,
+    ) -> bool:
+        if _fail_discord_write:
+            raise OSError("Simulated Discord dedupe write failure")
+        notifier = DiscordNotifier(self.jobs.directory)
+        with notifier._state_transaction():
+            merged = dict(notifier.state)
+            events = (
+                dict(merged.get("events", {})) if isinstance(merged.get("events"), dict) else {}
+            )
+            events.update(valid_discord)
+            merged["events"] = events
+            notifier._save_state(merged)
+        return True
+
+    def _verify_bundle(
+        self,
+        bundle: _LoadedBundle,
+        mapping: LegacyLibraryMapping,
+        import_id: str,
+        *,
+        history_inserted: int = 0,
+        history_exact_existing: int = 0,
+        history_dup_in_source: int = 0,
+        history_conflicting_in_apply: int = 0,
+        restorations_inserted: int = 0,
+        restorations_exact_existing: int = 0,
+        restorations_conflicting_in_apply: int = 0,
+    ) -> LegacyVerificationReport:
+        """Verify actual persisted SQLite rows and Discord dedupe file against source bundle."""
+        scope = self._effective_scope(bundle, mapping)
+        valid_discord, malformed_discord = _extract_discord_events(bundle.discord_state)
+
+        hist_verified = 0
+        hist_missing = 0
+        hist_conflicting = history_conflicting_in_apply
+        hist_malformed = 0
+        sessions_found = 0
+        seen_rec_ids: dict[str, str] = {}
+
+        rest_verified = 0
+        rest_missing = 0
+        rest_conflicting = restorations_conflicting_in_apply
+        rest_malformed = 0
+
+        with self.jobs._connect() as db:
+            for idx, raw_entry in enumerate(bundle.history_records):
+                parsed = _extract_history_record(raw_entry)
+                if parsed is None:
+                    hist_malformed += 1
+                    continue
+                sessions_found += len(parsed["sessions"])
+                rec_id = hashlib.sha256(
+                    f"{scope}:{parsed['comicvine_volume_id']}:{parsed['comicvine_issue_id']}:{parsed['file_sha256']}".encode()
+                ).hexdigest()
+                arch_id = hashlib.sha256(f"{import_id}:hist:{idx}".encode()).hexdigest()
+
+                if rec_id in seen_rec_ids:
+                    if seen_rec_ids[rec_id] != parsed["raw_sha256"]:
+                        # Count on standalone verify if not already counted during apply.
+                        if history_conflicting_in_apply == 0:
+                            hist_conflicting += 1
+                    continue
+                seen_rec_ids[rec_id] = parsed["raw_sha256"]
+
+                row = db.execute("SELECT * FROM retention_history WHERE id=?", (rec_id,)).fetchone()
+                arch_row = db.execute(
+                    "SELECT raw_sha256, raw_json FROM legacy_history_archive WHERE id=?",
+                    (arch_id,),
+                ).fetchone()
+                if row is None or arch_row is None:
+                    hist_missing += 1
+                elif (
+                    not _rows_match(row, parsed, scope)
+                    or arch_row["raw_sha256"] != parsed["raw_sha256"]
+                    or arch_row["raw_json"] != parsed["raw_json"]
+                ):
+                    if history_conflicting_in_apply == 0:
+                        hist_conflicting += 1
+                else:
+                    hist_verified += 1
+
+            for idx, raw_rest in enumerate(bundle.history_restorations):
+                parsed_r = _extract_restoration_record(raw_rest)
+                if parsed_r is None:
+                    rest_malformed += 1
+                    continue
+                rest_id = hashlib.sha256(f"{import_id}:rest:{idx}".encode()).hexdigest()
+                r_row = db.execute(
+                    "SELECT raw_sha256, raw_json FROM legacy_restorations_archive WHERE id=?",
+                    (rest_id,),
+                ).fetchone()
+                if r_row is None:
+                    rest_missing += 1
+                elif (
+                    r_row["raw_sha256"] != parsed_r["raw_sha256"]
+                    or r_row["raw_json"] != parsed_r["raw_json"]
+                ):
+                    if restorations_conflicting_in_apply == 0:
+                        rest_conflicting += 1
+                else:
+                    rest_verified += 1
+
+            dest_hist_count = db.execute("SELECT COUNT(*) FROM retention_history").fetchone()[0]
+            dest_arch_count = db.execute("SELECT COUNT(*) FROM legacy_history_archive").fetchone()[
+                0
+            ]
+            dest_rest_count = db.execute(
+                "SELECT COUNT(*) FROM legacy_restorations_archive"
+            ).fetchone()[0]
+            dest_deliv_count = db.execute(
+                "SELECT COUNT(*) FROM external_deliveries WHERE state='review'"
+            ).fetchone()[0]
+
+        # Verify actual persisted Discord dedupe file on disk.
+        disc_verified = 0
+        disc_missing = 0
+        disc_conflicting = 0
+        persisted_events: dict[str, Any] = {}
+        discord_path = self.jobs.directory / "discord-state.json"
+        if discord_path.is_file() and not discord_path.is_symlink():
+            try:
+                loaded_disc = json.loads(discord_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_disc, dict) and isinstance(loaded_disc.get("events"), dict):
+                    persisted_events = loaded_disc["events"]
+            except (OSError, ValueError):
+                persisted_events = {}
+        for k, v in valid_discord.items():
+            if k not in persisted_events:
+                disc_missing += 1
+            elif persisted_events[k] != v:
+                disc_conflicting += 1
+            else:
+                disc_verified += 1
+
+        all_clean = (
+            hist_missing == 0
+            and hist_conflicting == 0
+            and hist_malformed == 0
+            and rest_missing == 0
+            and rest_conflicting == 0
+            and rest_malformed == 0
+            and disc_missing == 0
+            and disc_conflicting == 0
+            and malformed_discord == 0
+        )
+        overall_status = "verified" if all_clean else "incomplete"
+
+        files = bundle.state.get("files", {})
+        return LegacyVerificationReport(
+            overall_status=overall_status,
+            source_counts={
+                "history_records": len(bundle.history_records),
+                "reading_sessions": sessions_found,
+                "restorations": len(bundle.history_restorations),
+                "candidates_held_for_review": bundle.history_candidates_count,
+                "pending_refreshes": len(bundle.state.get("pending_refresh", [])),
+                "pending_folders": len(bundle.state.get("pending_folders", [])),
+                "discord_dedupe_entries": len(valid_discord),
+                "malformed_history": hist_malformed,
+                "malformed_restorations": rest_malformed,
+                "malformed_discord": malformed_discord,
+            },
+            destination_counts={
+                "history_rows": dest_hist_count,
+                "history_archive_rows": dest_arch_count,
+                "restoration_archive_rows": dest_rest_count,
+                "review_deliveries": dest_deliv_count,
+                "discord_dedupe_entries": len(persisted_events),
+            },
+            history={
+                "inserted": history_inserted,
+                "exact_existing": history_exact_existing,
+                "duplicate_in_source": history_dup_in_source,
+                "conflicting": hist_conflicting,
+                "malformed": hist_malformed,
+                "missing": hist_missing,
+                "verified": hist_verified,
+            },
+            restorations={
+                "inserted": restorations_inserted,
+                "exact_existing": restorations_exact_existing,
+                "conflicting": rest_conflicting,
+                "malformed": rest_malformed,
+                "missing": rest_missing,
+                "verified": rest_verified,
+            },
+            discord={
+                "expected": len(valid_discord),
+                "verified": disc_verified,
+                "missing": disc_missing,
+                "conflicting": disc_conflicting,
+                "malformed": malformed_discord,
+            },
+            held_for_review={
+                "unverified_done": sum("done" in v for v in files.values()),
+                "candidates": bundle.history_candidates_count,
+                "pending_refreshes": len(bundle.state.get("pending_refresh", [])),
+                "pending_folders": len(bundle.state.get("pending_folders", [])),
+                "pending_scan": 1 if bundle.state.get("pending_scan", False) else 0,
+            },
+        )
+
+    def verify_import(
+        self,
+        state_file: Path,
+        environment: Mapping[str, str],
+        mapping: LegacyLibraryMapping,
+        *,
+        discord_state_file: Path | None = None,
+        history_file: Path | None = None,
+    ) -> LegacyVerificationReport:
+        """Independently verify actual persisted state against a legacy source bundle."""
+        bundle = self._load_bundle(
+            state_file,
+            environment,
+            discord_state_file=discord_state_file,
+            history_file=history_file,
+        )
+        import_id = self._compute_import_id(bundle, mapping)
+        return self._verify_bundle(bundle, mapping, import_id)
+
+    def record_reviewed_resolution(self, import_id: str, note: str) -> None:
+        """Record operator review resolution to unblock retention after incomplete import."""
+        if not isinstance(note, str) or not note.strip():
+            raise ValueError("Resolution note is required")
+        now = self.jobs.clock()
+        with self.jobs._connect() as db:
+            cur = db.execute(
+                """UPDATE legacy_migration_audit
+                SET resolved_at=?, resolution_note=?
+                WHERE import_id=?""",
+                (now, note.strip()[:500], import_id),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(import_id)
+
+    @staticmethod
+    def _compute_import_id(bundle: _LoadedBundle, mapping: LegacyLibraryMapping) -> str:
+        reviewed_scope = {
+            "source_hashes": dict(bundle.source_hashes),
+            "library_id": mapping.library_id,
+            "comicforge_root": str(mapping.comicforge_root),
+            "kapowarr_root": mapping.kapowarr_root,
+            "kavita_root": mapping.kavita_root,
+            "kapowarr_url": mapping.kapowarr_url,
+            "kavita_url": mapping.kavita_url,
+            "kapowarr_identity": mapping.kapowarr_confirmed_identity,
+            "kavita_identity": mapping.kavita_confirmed_identity,
+            "numeric": bundle.proposed_numeric_settings,
+        }
+        return hashlib.sha256(_canonical_json(reviewed_scope).encode("utf-8")).hexdigest()
 
     def import_legacy(
         self,
@@ -381,8 +897,9 @@ class LegacyMigrationImporter:
         history_file: Path | None = None,
         expected_revision: int | None = None,
         _fail_before_commit: bool = False,
+        _fail_discord_write: bool = False,
     ) -> LegacyImportResult:
-        """Single-read, single-SQLite-transaction legacy import enforcing safe defaults."""
+        """Single-read, transactional, self-verifying, recoverable legacy import."""
         bundle = self._load_bundle(
             state_file,
             environment,
@@ -390,26 +907,8 @@ class LegacyMigrationImporter:
             history_file=history_file,
         )
         source_hashes = dict(bundle.source_hashes)
-        bundle_hash = hashlib.sha256(
-            json.dumps(source_hashes, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
-
-        # Nonsecret reviewed scope binds exact source bytes + mapping + nonsecret numeric config.
-        reviewed_scope = {
-            "source_hashes": source_hashes,
-            "library_id": mapping.library_id,
-            "comicforge_root": str(mapping.comicforge_root),
-            "kapowarr_root": mapping.kapowarr_root,
-            "kavita_root": mapping.kavita_root,
-            "kapowarr_url": mapping.kapowarr_url,
-            "kavita_url": mapping.kavita_url,
-            "kapowarr_identity": mapping.kapowarr_confirmed_identity,
-            "kavita_identity": mapping.kavita_confirmed_identity,
-            "numeric": bundle.proposed_numeric_settings,
-        }
-        import_id = hashlib.sha256(
-            json.dumps(reviewed_scope, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
+        bundle_hash = hashlib.sha256(_canonical_json(source_hashes).encode("utf-8")).hexdigest()
+        import_id = self._compute_import_id(bundle, mapping)
 
         # Validate library root path BEFORE entering SQLite transaction.
         raw_root = Path(mapping.comicforge_root)
@@ -420,6 +919,7 @@ class LegacyMigrationImporter:
             raise ValueError("Invalid library root directory")
 
         now = self.jobs.clock()
+        valid_discord, malformed_discord = _extract_discord_events(bundle.discord_state)
         review_items: list[str] = []
         files = bundle.state.get("files", {})
         unverified_done = sum("done" in value for value in files.values())
@@ -433,31 +933,77 @@ class LegacyMigrationImporter:
             )
         if bundle.state.get("pending_scan", False):
             review_items.append("legacy_pending_scan_requires_manual_reconcile")
+        if malformed_discord:
+            review_items.append(f"{malformed_discord} malformed discord dedupe entries skipped")
 
-        # Single atomic SQLite transaction: settings + libraries + deliveries + history + audit!
+        # Check if this exact bundle+mapping was already imported; if so, repair & re-verify!
         with self.jobs._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
             existing = db.execute(
                 "SELECT summary_json FROM legacy_migration_audit WHERE import_id=?", (import_id,)
             ).fetchone()
-            if existing is not None:
-                saved = json.loads(existing["summary_json"])
-                return LegacyImportResult(
-                    import_id=import_id,
-                    already_imported=True,
-                    source_hashes=source_hashes,
-                    settings_revision=saved["settings_revision"],
-                    unverified_done_held=saved["unverified_done_held"],
-                    pending_refreshes_held_for_review=saved["pending_refreshes_held_for_review"],
-                    pending_folders_held_for_review=saved["pending_folders_held_for_review"],
-                    history_records_imported=saved["history_records_imported"],
-                    history_candidates_held_for_review=saved["history_candidates_held_for_review"],
-                    discord_state_imported=saved["discord_state_imported"],
-                    unsupported_fields=tuple(saved["unsupported_fields"]),
-                    review_items=tuple(saved["review_items"]),
+        if existing is not None:
+            saved = json.loads(existing["summary_json"])
+            # Repair incomplete Discord dedupe write if needed.
+            if bundle.discord_state is not None:
+                pre_ver = self._verify_bundle(bundle, mapping, import_id)
+                if pre_ver.discord["missing"] > 0:
+                    self._write_discord_state(
+                        valid_discord, _fail_discord_write=_fail_discord_write
+                    )
+            verification = self._verify_bundle(
+                bundle,
+                mapping,
+                import_id,
+                history_inserted=saved.get("history_inserted", 0),
+                history_exact_existing=saved.get("history_exact_existing", 0),
+                history_dup_in_source=saved.get("history_dup_in_source", 0),
+                history_conflicting_in_apply=saved.get("history_conflicting", 0),
+                restorations_inserted=saved.get("restorations_inserted", 0),
+                restorations_exact_existing=saved.get("restorations_exact_existing", 0),
+                restorations_conflicting_in_apply=saved.get("restorations_conflicting", 0),
+            )
+            with self.jobs._connect() as db:
+                db.execute(
+                    "UPDATE legacy_migration_audit SET verification_status=? WHERE import_id=?",
+                    (verification.overall_status, import_id),
                 )
+            discord_ok = (
+                bundle.discord_state is not None
+                and verification.discord["missing"] == 0
+                and verification.discord["conflicting"] == 0
+            )
+            return LegacyImportResult(
+                import_id=import_id,
+                already_imported=True,
+                source_hashes=source_hashes,
+                settings_revision=saved["settings_revision"],
+                unverified_done_held=saved["unverified_done_held"],
+                pending_refreshes_held_for_review=saved["pending_refreshes_held_for_review"],
+                pending_folders_held_for_review=saved["pending_folders_held_for_review"],
+                history_records_imported=saved["history_records_imported"],
+                history_candidates_held_for_review=saved["history_candidates_held_for_review"],
+                discord_state_imported=discord_ok,
+                unsupported_fields=tuple(saved["unsupported_fields"]),
+                review_items=tuple(saved["review_items"]),
+                verification=verification,
+                backup_path=saved.get("backup_path"),
+                backup_verified=bool(saved.get("backup_verified", False)),
+            )
 
-            # Reject conflicting reimport of the same source bundle with a different mapping/scope.
+        # Back up existing target state BEFORE mutating SQLite or Discord dedupe state!
+        backup_path, backup_verified = self._backup_target_state(import_id)
+
+        history_inserted = 0
+        history_exact_existing = 0
+        history_dup_in_source = 0
+        history_conflicting = 0
+        restorations_inserted = 0
+        restorations_exact_existing = 0
+        restorations_conflicting = 0
+
+        # Single atomic SQLite transaction: settings + libraries + deliveries + history + archives!
+        with self.jobs._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             conflict = db.execute(
                 "SELECT import_id FROM legacy_migration_audit WHERE source_bundle_hash=?",
                 (bundle_hash,),
@@ -517,7 +1063,6 @@ class LegacyMigrationImporter:
                     ),
                 }
             )
-            # Re-validate full RuntimeSettings (overlapping roots, URL rules, etc.).
             validated_cfg = RuntimeSettings.model_validate(updated_cfg.model_dump())
             new_revision = current_revision + 1
             db.execute(
@@ -579,24 +1124,44 @@ class LegacyMigrationImporter:
                 )
                 folders_held += 1
 
-            history_imported = 0
-            if bundle.history_records:
-                # Preserve exact legacy scope hash if present; never guess an account identity.
-                fallback_scope = (
-                    f"legacy-unscoped:{mapping.kavita_url}:"
-                    f"{mapping.kavita_confirmed_identity or ''}"
-                )
-                scope = bundle.history_scope or hashlib.sha256(fallback_scope.encode()).hexdigest()
-                for idx, raw_entry in enumerate(bundle.history_records):
-                    parsed = _extract_history_record(raw_entry)
-                    if parsed is None:
-                        review_items.append(f"history_entry_{idx}_malformed_held_for_review")
+            scope = self._effective_scope(bundle, mapping)
+            seen_in_source: dict[str, dict[str, Any]] = {}
+            for idx, raw_entry in enumerate(bundle.history_records):
+                parsed = _extract_history_record(raw_entry)
+                if parsed is None:
+                    review_items.append(f"history_entry_{idx}_malformed_held_for_review")
+                    continue
+                rec_id = hashlib.sha256(
+                    f"{scope}:{parsed['comicvine_volume_id']}:{parsed['comicvine_issue_id']}:{parsed['file_sha256']}".encode()
+                ).hexdigest()
+                arch_id = hashlib.sha256(f"{import_id}:hist:{idx}".encode()).hexdigest()
+
+                if rec_id in seen_in_source:
+                    prev = seen_in_source[rec_id]
+                    if prev["raw_sha256"] == parsed["raw_sha256"]:
+                        history_dup_in_source += 1
+                    else:
+                        history_conflicting += 1
+                        review_items.append(f"history_entry_{idx}_conflicting_in_source")
+                    continue
+                seen_in_source[rec_id] = parsed
+
+                existing_row = db.execute(
+                    "SELECT * FROM retention_history WHERE id=?", (rec_id,)
+                ).fetchone()
+                if existing_row is not None:
+                    if _rows_match(existing_row, parsed, scope):
+                        history_exact_existing += 1
+                    else:
+                        history_conflicting += 1
+                        review_items.append(f"history_entry_{idx}_conflicts_with_existing_row")
                         continue
-                    rec_id = hashlib.sha256(
-                        f"{scope}:{parsed['comicvine_volume_id']}:{parsed['comicvine_issue_id']}:{parsed['file_sha256']}".encode()
-                    ).hexdigest()
+                else:
+                    exported_ts = (
+                        parsed["exported_at"] if parsed["exported_at"] is not None else now
+                    )
                     db.execute(
-                        """INSERT OR IGNORE INTO retention_history (
+                        """INSERT INTO retention_history (
                             id, account_scope, comicvine_volume_id, comicvine_issue_id,
                             issue_number, file_sha256, library_id, relative_path,
                             kavita_series_id, kavita_chapter_id, sessions_json, exported_at,
@@ -613,57 +1178,136 @@ class LegacyMigrationImporter:
                             parsed["relative_path"],
                             parsed["kavita_series_id"],
                             parsed["kavita_chapter_id"],
-                            json.dumps(parsed["sessions"], sort_keys=True),
-                            now,
+                            parsed["sessions_json"],
+                            exported_ts,
                             parsed["deleted_at"],
                             parsed["restored_at"],
                         ),
                     )
-                    history_imported += 1
+                    history_inserted += 1
+
+                # Preserve complete original legacy record losslessly (all fields & timestamps).
+                db.execute(
+                    """INSERT OR IGNORE INTO legacy_history_archive VALUES (?,?,?,?,?,?,?)""",
+                    (
+                        arch_id,
+                        import_id,
+                        scope,
+                        idx,
+                        parsed["raw_sha256"],
+                        parsed["raw_json"],
+                        now,
+                    ),
+                )
+
+            # Preserve legacy restoration records losslessly without synthesizing Kavita sessions.
+            for idx, raw_rest in enumerate(bundle.history_restorations):
+                parsed_r = _extract_restoration_record(raw_rest)
+                if parsed_r is None:
+                    review_items.append(f"restoration_entry_{idx}_malformed_held_for_review")
+                    continue
+                rest_id = hashlib.sha256(f"{import_id}:rest:{idx}".encode()).hexdigest()
+                existing_rest = db.execute(
+                    "SELECT raw_sha256, raw_json FROM legacy_restorations_archive WHERE id=?",
+                    (rest_id,),
+                ).fetchone()
+                if existing_rest is not None:
+                    if (
+                        existing_rest["raw_sha256"] == parsed_r["raw_sha256"]
+                        and existing_rest["raw_json"] == parsed_r["raw_json"]
+                    ):
+                        restorations_exact_existing += 1
+                    else:
+                        restorations_conflicting += 1
+                        review_items.append(f"restoration_entry_{idx}_conflicting")
+                else:
+                    db.execute(
+                        """INSERT INTO legacy_restorations_archive VALUES (?,?,?,?,?,?,?)""",
+                        (
+                            rest_id,
+                            import_id,
+                            scope,
+                            idx,
+                            parsed_r["raw_sha256"],
+                            parsed_r["raw_json"],
+                            now,
+                        ),
+                    )
+                    restorations_inserted += 1
 
             if _fail_before_commit:
                 raise RuntimeError("Simulated mid-transaction failure")
 
-            discord_imported = False
             summary = {
                 "settings_revision": new_revision,
                 "unverified_done_held": unverified_done,
                 "pending_refreshes_held_for_review": refreshes_held,
                 "pending_folders_held_for_review": folders_held,
-                "history_records_imported": history_imported,
+                "history_records_imported": history_inserted,
+                "history_inserted": history_inserted,
+                "history_exact_existing": history_exact_existing,
+                "history_dup_in_source": history_dup_in_source,
+                "history_conflicting": history_conflicting,
+                "restorations_inserted": restorations_inserted,
+                "restorations_exact_existing": restorations_exact_existing,
+                "restorations_conflicting": restorations_conflicting,
                 "history_candidates_held_for_review": bundle.history_candidates_count,
-                "discord_state_imported": bundle.discord_state is not None,
+                "discord_state_imported": False,
                 "unsupported_fields": bundle.unsupported_fields,
                 "review_items": review_items,
+                "backup_path": backup_path,
+                "backup_verified": backup_verified,
             }
+            initial_status = "pending_discord" if bundle.discord_state is not None else "incomplete"
             db.execute(
-                "INSERT INTO legacy_migration_audit VALUES (?,?,?,?,?)",
+                """INSERT INTO legacy_migration_audit (
+                    import_id, source_bundle_hash, imported_at, source_hashes_json,
+                    summary_json, verification_status, resolved_at, resolution_note
+                ) VALUES (?,?,?,?,?,?,NULL,NULL)""",
                 (
                     import_id,
                     bundle_hash,
                     now,
                     json.dumps(source_hashes, sort_keys=True),
                     json.dumps(summary),
+                    initial_status,
                 ),
             )
 
-        # Write external Discord dedupe file atomically only AFTER SQLite transaction committed.
+        # Write external Discord dedupe file atomically AFTER SQLite commit.
+        # Failure leaves audit status='pending_discord' so identical retry repairs & verifies!
+        discord_imported = False
         if bundle.discord_state is not None:
-            notifier = DiscordNotifier(self.jobs.directory)
-            with notifier._state_transaction():
-                merged = dict(notifier.state)
-                if isinstance(bundle.discord_state.get("events"), dict):
-                    events = dict(merged.get("events", {}))
-                    events.update(
-                        {
-                            str(k): str(v)
-                            for k, v in bundle.discord_state["events"].items()
-                            if isinstance(k, str) and isinstance(v, str)
-                        }
-                    )
-                    merged["events"] = events
-                notifier._save_state(merged)
-            discord_imported = True
+            discord_imported = self._write_discord_state(
+                valid_discord, _fail_discord_write=_fail_discord_write
+            )
+
+        # Verify actual persisted destination rows + Discord dedupe file before declaring status.
+        verification = self._verify_bundle(
+            bundle,
+            mapping,
+            import_id,
+            history_inserted=history_inserted,
+            history_exact_existing=history_exact_existing,
+            history_dup_in_source=history_dup_in_source,
+            history_conflicting_in_apply=history_conflicting,
+            restorations_inserted=restorations_inserted,
+            restorations_exact_existing=restorations_exact_existing,
+            restorations_conflicting_in_apply=restorations_conflicting,
+        )
+        discord_ok = (
+            discord_imported
+            and verification.discord["missing"] == 0
+            and verification.discord["conflicting"] == 0
+        )
+        with self.jobs._connect() as db:
+            summary["discord_state_imported"] = discord_ok
+            db.execute(
+                """UPDATE legacy_migration_audit
+                SET verification_status=?, summary_json=?
+                WHERE import_id=?""",
+                (verification.overall_status, json.dumps(summary), import_id),
+            )
 
         return LegacyImportResult(
             import_id=import_id,
@@ -673,9 +1317,40 @@ class LegacyMigrationImporter:
             unverified_done_held=unverified_done,
             pending_refreshes_held_for_review=refreshes_held,
             pending_folders_held_for_review=folders_held,
-            history_records_imported=history_imported,
+            history_records_imported=history_inserted,
             history_candidates_held_for_review=bundle.history_candidates_count,
-            discord_state_imported=discord_imported,
+            discord_state_imported=discord_ok,
             unsupported_fields=tuple(bundle.unsupported_fields),
             review_items=tuple(review_items),
+            verification=verification,
+            backup_path=backup_path,
+            backup_verified=backup_verified,
         )
+
+
+def format_verification_summary(report: LegacyVerificationReport) -> str:
+    """Concise, redacted operator-readable summary (no secrets or private reading rows)."""
+    h = report.history
+    r = report.restorations
+    d = report.discord
+    held = report.held_for_review
+    return (
+        f"Migration verification: {report.overall_status.upper()}\n"
+        f"  History: source={report.source_counts['history_records']} "
+        f"(sessions={report.source_counts['reading_sessions']}) | "
+        f"verified={h['verified']} inserted={h['inserted']} exact_existing={h['exact_existing']} "
+        f"dup={h['duplicate_in_source']} conflicting={h['conflicting']} "
+        f"malformed={h['malformed']} missing={h['missing']}\n"
+        f"  Restorations: source={report.source_counts['restorations']} | "
+        f"verified={r['verified']} inserted={r['inserted']} "
+        f"conflicting={r['conflicting']} malformed={r['malformed']} missing={r['missing']}\n"
+        f"  Discord dedupe: expected={d['expected']} verified={d['verified']} "
+        f"missing={d['missing']} conflicting={d['conflicting']} malformed={d['malformed']}\n"
+        f"  Held for review: done={held['unverified_done']} candidates={held['candidates']} "
+        f"refreshes={held['pending_refreshes']} folders={held['pending_folders']} "
+        f"pending_scan={held['pending_scan']}"
+    )
+
+
+def result_to_dict(result: LegacyImportResult) -> dict[str, Any]:
+    return asdict(result)
