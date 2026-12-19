@@ -40,6 +40,27 @@ python -m ruff check .
 python -m ruff format --check .
 ```
 
+## Continuous integration
+
+The GitHub Actions checks run for pull requests targeting `develop` or `main`.
+The backend workflow also runs on pushes to `develop`; the frontend workflow
+runs on pushes to `develop` when frontend files or its workflow change. Both
+workflows cancel superseded runs for the same pull request or branch.
+
+The exact check names to use when configuring future branch protection rulesets
+are:
+
+- `Backend CI / checks` — backend install/import, pytest with informational
+  coverage, and Ruff lint/format checks. The workflow retains `coverage.xml` as
+  the `backend-coverage` artifact for 14 days.
+- `Frontend CI / checks` — Svelte Check, ESLint, Prettier, Vitest, and Vite
+  build.
+
+After confirming successful runs, repository maintainers can manually add these
+checks to the `develop` and `main` rulesets as appropriate. Coverage is
+informational; Codecov is not a required check and no Codecov upload is
+configured.
+
 ## Project conventions
 
 - Keep shared configuration, inventory, archive I/O, jobs, and flow execution
