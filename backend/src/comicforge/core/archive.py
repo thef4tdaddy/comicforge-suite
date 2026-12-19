@@ -18,7 +18,7 @@ import tempfile
 import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass
@@ -280,7 +280,9 @@ def _tags(root: ET.Element) -> dict[str, str]:
 
 
 def _inspect_zip(
-    path: Path, limits: ArchiveLimits
+    path: Path,
+    limits: ArchiveLimits,
+    on_member_chunk: Callable[[str, bytes], None] | None = None,
 ) -> tuple[tuple[tuple[str, int, str], ...], bytes | None, bytes]:
     entries = []
     metadata = None
@@ -299,6 +301,8 @@ def _inspect_zip(
                     if count > info.file_size:
                         raise ValueError("Archive member exceeds declared size")
                     digest.update(block)
+                    if on_member_chunk is not None:
+                        on_member_chunk(info.filename, block)
             if count != info.file_size:
                 raise ValueError("Incomplete archive member")
             entries.append((info.filename, count, digest.hexdigest()))
@@ -306,12 +310,19 @@ def _inspect_zip(
 
 
 def inspect_archive(
-    path: Path, root: Path, *, limits: ArchiveLimits = DEFAULT_LIMITS
+    path: Path,
+    root: Path,
+    *,
+    limits: ArchiveLimits = DEFAULT_LIMITS,
+    on_member_chunk: Callable[[str, bytes], None] | None = None,
 ) -> ArchiveSnapshot:
     path = _source(path, root)
     _check_directory_budget(path, limits)
     before = _identity(path)
-    members, metadata, comment = _inspect_zip(path, limits)
+    if on_member_chunk is None:
+        members, metadata, comment = _inspect_zip(path, limits)
+    else:
+        members, metadata, comment = _inspect_zip(path, limits, on_member_chunk)
     tags = _tags(_xml(metadata))
     if _identity(path) != before:
         raise ValueError("Source changed during inspection")
