@@ -7,7 +7,7 @@ body:
     id: area
     attributes:
       label: Module or area
-      description: Choose the closest area; the selection is for triage and is not automatically converted to a label.
+      description: Choose the closest area; recognized selections receive a matching existing area label.
       options:
         - ForgeCore
         - ForgeTag
@@ -15,6 +15,11 @@ body:
         - ForgeAudit
         - ForgeLists
         - ForgeSync
+        - Backend
+        - Frontend
+        - Deployment
+        - Security
+        - MCP
         - Documentation
         - Repository tooling
         - General, cross-cutting, or not sure

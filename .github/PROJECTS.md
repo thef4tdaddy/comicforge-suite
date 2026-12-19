@@ -2,25 +2,9 @@
 
 ## Labels and area automation
 
-Create these repository labels before merging or enabling the workflows. Existing `bug` and `enhancement` labels continue to be applied by the issue forms.
+Reuse the repository's existing labels: `area: core`, `area: backend`, `area: frontend`, `area: tag`, `area: optimize`, `area: audit`, `area: lists`, `area: sync`, `area: mcp`, `area: ci`, `area: deployment`, `area: security`, and `documentation`.
 
-| Label | Area |
-| --- | --- |
-| `area:forgecore` | ForgeCore |
-| `area:forgetag` | ForgeTag |
-| `area:forgeoptimize` | ForgeOptimize |
-| `area:forgeaudit` | ForgeAudit |
-| `area:forgelists` | ForgeLists |
-| `area:forgesync` | ForgeSync |
-| `area:docs` | Documentation |
-| `area:tooling` | Repository tooling |
-| `area:general` | Cross-cutting or other |
-
-`.github/label-rules.json` is the allowlist shared by the labeler and maintenance report. The labeler runs on `pull_request_target` events of type `opened`, `reopened`, `synchronize`, and `edited`; it adds matching area labels based on changed paths and recognized branch prefixes. It never removes or replaces labels. Add or update rules there when modules or branch naming conventions change. Paths not covered by a rule receive no inferred area label.
-
-Issue forms retain the `bug` or `enhancement` label and ask reporters to select a module or area. That selection is intake information only and is not automatically translated into labels. Free-form issue text is never parsed for labels, priority, phase, or agent readiness; apply those judgments manually.
-
-The label workflow uses `pull_request_target` to allow label writes, but checks out and executes only the repository's default branch. It does not check out or run code from the pull request's base or head branch. Its permissions are limited to reading contents and pull requests and writing issue labels.
+The shared allowlist in `.github/label-rules.json` maps actual repository paths and recognized branch prefixes to labels. Scheduled runs reconcile open pull requests every 30 minutes; manual runs on the default branch are also available. No privileged pull-request event or untrusted PR checkout is needed. Issue opening, reopening or editing maps the first issue-form area field to an allowlisted label; unmatched values are left for manual triage. Existing labels are never removed, and priorities, phases and agent readiness are always manual.
 
 ## Repository maintenance workflow
 
@@ -28,7 +12,7 @@ The label workflow uses `pull_request_target` to allow label writes, but checks 
 
 - old topic branches that are not protected and are not associated with an open same-repository PR;
 - open pull requests not updated within the threshold;
-- open issues and pull requests missing an allowlisted area label; and
+- open issues and pull requests missing an allowlisted area or documentation label; and
 - unrecognized `area:` labels.
 
 The report is read-only. Old or abandoned branches are never deleted or treated as safe to delete. Protected branches, the default branch, `main`, `develop`, `release`, `release/*`, `release-*`, `release_*`, `releases/*`, and branches used by open PRs are excluded from stale-branch reporting. No issue or pull request is automatically closed or deleted.
@@ -37,14 +21,9 @@ For merged pull requests, prefer GitHub's built-in **Automatically delete head b
 
 ## GitHub Projects setup
 
-Create one GitHub Project named **ComicForge** and configure its Status options as **Todo**, **In Progress**, **Future**, and **Done**. Configure these views:
+Use the existing **ComicForge Development** GitHub Project rather than creating a duplicate. Suggested status options are Backlog, Ready, In Progress, In Review, Blocked and Done. Use views filtered by `phase: foundation`, `phase: mvp`, `phase: future`, `bug`, and `agent-ready` respectively.
 
-1. **Backlog** — items with Status **Todo**.
-2. **Active development** — items with Status **In Progress**.
-3. **Bugs** — filter to the `bug` label.
-4. **Future work** — items with Status **Future**.
-
-Use the Project's native status field and built-in workflows: set new project items to **Todo**, and keep the built-in rules that set closed issues and merged pull requests to **Done**. Do not enable auto-close workflows; no issue should be closed by project automation. Set **Future** manually when appropriate rather than inferring it from text or labels. Configure native auto-add to include all issues from this repository (not pull requests); no project token, PAT, or API automation is needed. Native auto-add is not retroactive: use **Add item** in the Project to add existing issues (or select a batch from the repository) when first setting it up.
+Configure native project auto-add for issues in this repository and use native status automation for closed issues and merged PRs. Add existing issues manually in bulk because auto-add is not retroactive. No project token or automatic issue closure is needed.
 
 ## Permissions, verification, and rollback
 

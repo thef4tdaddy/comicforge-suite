@@ -17,34 +17,48 @@ class LabelRulesTests(unittest.TestCase):
     def test_paths_and_branch_prefixes_add_only_allowlisted_areas(self):
         rules = automation.load_rules()
         labels = automation.labels_for_changes(
-            ["src/forgetag/reconcile.py", ".github/workflows/area-labeler.yml"],
+            ["backend/src/comicforge/modules/tag/reconcile.py", ".github/workflows/area-labeler.yml"],
             "feature/forgeoptimize/compression",
             rules,
         )
 
-        self.assertEqual(labels, {"area:forgetag", "area:forgeoptimize", "area:tooling"})
+        self.assertEqual(labels, {"area: tag", "area: optimize", "area: ci", "area: backend"})
 
     def test_unmatched_changes_do_not_infer_an_area(self):
         self.assertEqual(automation.labels_for_changes(["random.txt"], "experiment", automation.load_rules()), set())
 
-    @patch.dict(os.environ, {"GITHUB_REPOSITORY": "owner/repo", "PR_NUMBER": "7"})
-    @patch.object(automation, "api_pages", return_value=[{"filename": "README.md"}])
-    @patch.object(automation, "api_request")
-    def test_labeler_posts_matching_labels_additively(self, api_request, _api_pages):
-        api_request.return_value = {"head": {"ref": "docs/update"}}
-
-        automation.run_labeler()
-
-        api_request.assert_has_calls(
-            [
-                call("/repos/owner/repo/pulls/7"),
-                call(
-                    "/repos/owner/repo/issues/7/labels",
-                    method="POST",
-                    payload={"labels": ["area:docs"]},
-                ),
-            ]
+    def test_actual_frontend_core_and_migration_paths(self):
+        self.assertEqual(
+            automation.labels_for_changes(
+                ["frontend/src/app.html", "backend/src/comicforge/core/config.py",
+                 "migration/forgetag/README.md"], "topic", automation.load_rules()),
+            {"area: frontend", "area: backend", "area: core", "area: tag"},
         )
+
+    def test_issue_only_uses_first_allowlisted_form_field(self):
+        self.assertEqual(automation.issue_area("### Module or area\n\nForgeTag\n\n### Details"), "area: tag")
+        self.assertIsNone(automation.issue_area("Free text\n### Module or area\n\nForgeTag"))
+        self.assertIsNone(automation.issue_area("### Module or area\n\npriority: p0"))
+
+    @patch.dict(os.environ, {"GITHUB_REPOSITORY": "owner/repo"})
+    @patch.object(automation, "api_pages")
+    @patch.object(automation, "api_request")
+    def test_labeler_posts_matching_labels_additively(self, api_request, api_pages):
+        api_pages.side_effect = [
+            [{"number": 7, "head": {"ref": "docs/update"}, "labels": [{"name": "bug"}]}],
+            [{"filename": "README.md"}],
+        ]
+        automation.run_labeler()
+        api_request.assert_called_once_with(
+            "/repos/owner/repo/issues/7/labels", method="POST",
+            payload={"labels": ["documentation"]},
+        )
+
+    @patch.dict(os.environ, {"GITHUB_REPOSITORY": "owner/repo"})
+    @patch.object(automation, "api_request")
+    def test_existing_labels_not_reposted(self, api_request):
+        automation.add_labels({"number": 7, "labels": [{"name": "area: tag"}]}, {"area: tag"})
+        api_request.assert_not_called()
 
 
 class MaintenanceRulesTests(unittest.TestCase):

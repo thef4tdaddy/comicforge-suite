@@ -84,15 +84,54 @@ def repo_path():
     return f"/repos/{os.environ['GITHUB_REPOSITORY']}"
 
 
+ISSUE_AREA_LABELS = {
+    "ForgeCore": "area: core",
+    "ForgeTag": "area: tag",
+    "ForgeOptimize": "area: optimize",
+    "ForgeAudit": "area: audit",
+    "ForgeLists": "area: lists",
+    "ForgeSync": "area: sync",
+    "Documentation": "documentation",
+    "Repository tooling": "area: ci",
+    "Backend": "area: backend",
+    "Frontend": "area: frontend",
+    "Deployment": "area: deployment",
+    "Security": "area: security",
+    "MCP": "area: mcp",
+}
+
+
+def issue_area(body):
+    # Only the first form field is recognized; never infer priority or readiness.
+    lines = (body or "").strip().splitlines()
+    if not lines or lines[0].strip() != "### Module or area":
+        return None
+    value = next((line.strip() for line in lines[1:] if line.strip()), "")
+    return ISSUE_AREA_LABELS.get(value)
+
+
+def add_labels(item, labels):
+    existing = {label["name"] for label in item.get("labels", [])}
+    missing = sorted((set(labels) & AREA_LABELS) - existing)
+    if missing:
+        api_request(f"{repo_path()}/issues/{item['number']}/labels",
+                    method="POST", payload={"labels": missing})
+        print(f"Item #{item['number']}: added {', '.join(missing)}")
+
+
 def run_labeler():
-    number = int(os.environ["PR_NUMBER"])
-    pull_request = api_request(f"{repo_path()}/pulls/{number}")
-    changed_files = api_pages(f"{repo_path()}/pulls/{number}/files")
-    paths = [file["filename"] for file in changed_files]
-    labels = sorted(labels_for_changes(paths, pull_request["head"]["ref"], load_rules()) & AREA_LABELS)
-    if labels:
-        api_request(f"{repo_path()}/issues/{number}/labels", method="POST", payload={"labels": labels})
-    print(f"Area labels to add: {', '.join(labels) if labels else 'none'}")
+    # Schedule/manual runs use only trusted default branch code. No PR checkout.
+    if os.environ.get("ISSUE_NUMBER"):
+        item = api_request(f"{repo_path()}/issues/{int(os.environ['ISSUE_NUMBER'])}")
+        if item["state"] == "open" and "pull_request" not in item:
+            label = issue_area(item.get("body"))
+            if label:
+                add_labels(item, {label})
+        return
+    for pull in api_pages(f"{repo_path()}/pulls", {"state": "open"}):
+        changed_files = api_pages(f"{repo_path()}/pulls/{pull['number']}/files")
+        paths = [file["filename"] for file in changed_files]
+        add_labels(pull, labels_for_changes(paths, pull["head"]["ref"], load_rules()))
 
 
 def markdown_list(items, empty_message):
