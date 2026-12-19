@@ -1,0 +1,64 @@
+name: Bug report
+description: Report unexpected behavior in ComicForge
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Module or area
+      description: Choose the closest area; the selection is for triage and is not automatically converted to a label.
+      options:
+        - ForgeCore
+        - ForgeTag
+        - ForgeOptimize
+        - ForgeAudit
+        - ForgeLists
+        - ForgeSync
+        - Documentation
+        - Repository tooling
+        - General, cross-cutting, or not sure
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened?
+      description: Describe the problem and the expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: false
+  - type: input
+    id: version
+    attributes:
+      label: ComicForge version or commit
+    validations:
+      required: false
+  - type: input
+    id: environment
+    attributes:
+      label: Deployment type or operating system
+    validations:
+      required: false
+  - type: input
+    id: integration
+    attributes:
+      label: Related integration and version
+    validations:
+      required: false
+  - type: textarea
+    id: context
+    attributes:
+      label: Logs and additional context
+      description: Remove credentials, API keys, private file paths, and personal information. Describe comic archive structure rather than uploading copyrighted content.
+    validations:
+      required: false

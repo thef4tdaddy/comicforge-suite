@@ -1,0 +1,50 @@
+name: Feature request
+description: Suggest an improvement to ComicForge
+title: "[Feature] "
+labels: [enhancement]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Module or area
+      description: Choose the closest area; the selection is for triage and is not automatically converted to a label.
+      options:
+        - ForgeCore
+        - ForgeTag
+        - ForgeOptimize
+        - ForgeAudit
+        - ForgeLists
+        - ForgeSync
+        - Documentation
+        - Repository tooling
+        - General, cross-cutting, or not sure
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What problem would this feature solve?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe the desired behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: What other approaches have you considered?
+    validations:
+      required: false
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Include relevant examples or constraints.
+    validations:
+      required: false
