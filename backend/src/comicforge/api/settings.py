@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 
@@ -14,7 +15,12 @@ from comicforge.core.jobs import JobStore
 from comicforge.core.settings import SettingsConflict, SettingsStore, SettingsUpdate, token_matches
 
 
-def settings_router(directory: Path, external_secrets: Path | None = None) -> APIRouter:
+def settings_router(
+    directory: Path,
+    external_secrets: Path | None = None,
+    *,
+    on_settings_changed: Callable[[], None] | None = None,
+) -> APIRouter:
     router = APIRouter(prefix="/api/settings", tags=["settings"])
 
     @lru_cache(maxsize=1)
@@ -56,7 +62,10 @@ def settings_router(directory: Path, external_secrets: Path | None = None) -> AP
                 raise HTTPException(413, "Settings request too large")
         try:
             change = SettingsUpdate.model_validate_json(raw)
-            return response(registry.update(change))
+            updated = registry.update(change)
+            if on_settings_changed is not None:
+                on_settings_changed()
+            return response(updated)
         except SettingsConflict:
             raise HTTPException(
                 409, "Settings changed or a registered library cannot be remapped"

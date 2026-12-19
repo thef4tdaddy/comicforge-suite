@@ -17,7 +17,6 @@ from comicforge.core.lifecycle import DynamicImportWebhook, RuntimeLifecycle
 from comicforge.core.logging import configure_logging
 from comicforge.core.operations import OperationsService
 from comicforge.core.settings import SettingsStore
-from comicforge.integrations.delivery import ExternalDeliveryService
 
 
 class _LazyWebhookMount:
@@ -40,6 +39,9 @@ def create_app(
     start_lifecycle: bool = False,
     reconciler_factory: Callable[..., Any] | None = None,
     client_factory: Callable[..., Any] | None = None,
+    kavita_factory: Callable[..., Any] | None = None,
+    notifier_factory: Callable[..., Any] | None = None,
+    retention_mappings_provider: Callable[..., Any] | None = None,
     clock: Callable[[], float] | None = None,
 ) -> FastAPI:
     application_settings = settings or Settings.from_environment()
@@ -65,6 +67,9 @@ def create_app(
             store,
             reconciler_factory=reconciler_factory,
             client_factory=client_factory,
+            kavita_factory=kavita_factory,
+            notifier_factory=notifier_factory,
+            retention_mappings_provider=retention_mappings_provider,
             clock=clock,
         )
         lifecycle_holder.append(service)
@@ -73,12 +78,17 @@ def create_app(
     @lru_cache(maxsize=1)
     def get_ops() -> OperationsService:
         lifecycle = get_lifecycle()
-        deliveries = ExternalDeliveryService(
+        return OperationsService(
             lifecycle.jobs,
             lifecycle.settings,
-            clock=clock,
+            lifecycle,
+            lifecycle.deliveries,
+            notifier_factory=notifier_factory,
         )
-        return OperationsService(lifecycle.jobs, lifecycle.settings, lifecycle, deliveries)
+
+    def _wake_on_settings_change() -> None:
+        if lifecycle_holder:
+            lifecycle_holder[0].wake("settings_changed")
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -93,7 +103,9 @@ def create_app(
     application = FastAPI(title="ComicForge", lifespan=lifespan)
     application.state.get_lifecycle = get_lifecycle
     application.state.get_ops = get_ops
-    application.include_router(settings_router(state, external))
+    application.include_router(
+        settings_router(state, external, on_settings_changed=_wake_on_settings_change)
+    )
     application.include_router(operations_router(get_ops))
     application.mount("/hooks", _LazyWebhookMount(get_lifecycle), name="hooks")
 
