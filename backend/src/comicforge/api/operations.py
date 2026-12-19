@@ -7,11 +7,31 @@ from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from comicforge.core.operations import OperationsService
 from comicforge.core.settings import token_matches
+from comicforge.integrations.cbl_export import ConfirmedSelectionItem, LibraryQueryExportService
 from comicforge.integrations.delivery import DeliveryState
 from comicforge.modules.audit.retention import RetentionService
+
+
+class _SelectionItemModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    series: str = Field(min_length=1, max_length=256)
+    number: str = Field(min_length=1, max_length=64)
+    volume: str | None = Field(default=None, max_length=64)
+    year: int | None = Field(default=None, ge=1900, le=3000)
+    comicvine_volume_id: int | None = Field(default=None, gt=0)
+    comicvine_issue_id: int | None = Field(default=None, gt=0)
+    kapowarr_volume_id: int | None = Field(default=None, gt=0)
+    kapowarr_issue_id: int | None = Field(default=None, gt=0)
+
+
+class _CustomCblExportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    name: str = Field(min_length=1, max_length=256)
+    items: list[_SelectionItemModel] = Field(min_length=1, max_length=500)
 
 
 def operations_router(get_ops: Callable[[], OperationsService]) -> APIRouter:
@@ -121,5 +141,45 @@ def operations_router(get_ops: Callable[[], OperationsService]) -> APIRouter:
         ops = authorize(request)
         service = RetentionService(ops.jobs, ops.settings)
         return response({"history": service.export_reading_history(limit=limit)})
+
+    @router.get("/query/inventory")
+    def query_inventory(
+        request: Request,
+        library_id: str | None = None,
+        status: str | None = None,
+        search: str | None = None,
+        offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=100, ge=1, le=500),
+    ):
+        ops = authorize(request)
+        exporter = LibraryQueryExportService(ops.jobs, ops.settings)
+        return response(
+            exporter.query_local_inventory(
+                library_id=library_id,
+                status=status,
+                search=search,
+                offset=offset,
+                limit=limit,
+            )
+        )
+
+    @router.post("/export/cbl")
+    async def export_custom_cbl(request: Request):
+        ops = authorize(request)
+        raw = bytearray()
+        async for chunk in request.stream():
+            raw.extend(chunk)
+            if len(raw) > 256 * 1024:
+                raise HTTPException(413, "Export request too large")
+        try:
+            body = _CustomCblExportRequest.model_validate_json(raw)
+        except (ValidationError, ValueError):
+            raise HTTPException(422, "Invalid CBL export request") from None
+        exporter = LibraryQueryExportService(ops.jobs, ops.settings)
+        result = exporter.export_custom_selection(
+            body.name,
+            [ConfirmedSelectionItem(**item.model_dump()) for item in body.items],
+        )
+        return response({"json": result.json_payload, "cbl_xml": result.cbl_xml})
 
     return router

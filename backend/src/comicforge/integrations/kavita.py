@@ -221,6 +221,36 @@ class KavitaClient:
         except (KeyError, TypeError, ValueError):
             raise KavitaError("Invalid Keep list") from None
 
+    def reading_lists(self) -> list[dict[str, Any]]:
+        """Read-only retrieval of Kavita reading lists without mutating state."""
+        items = self.paged("ReadingList/lists", {"includePromoted": True})
+        result: list[dict[str, Any]] = []
+        for item in items:
+            if (
+                not isinstance(item, dict)
+                or "id" not in item
+                or not isinstance(item.get("title"), str)
+            ):
+                raise KavitaError("Invalid reading list summary")
+            result.append(
+                {
+                    "id": int(item["id"]),
+                    "title": item["title"],
+                    "summary": str(item.get("summary") or ""),
+                }
+            )
+        return result
+
+    def reading_list_items(self, list_id: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Read-only ordered retrieval of a Kavita reading list and its items."""
+        info, _ = self._request(f"ReadingList?readingListId={list_id}")
+        if not isinstance(info, dict) or info.get("id") != list_id:
+            raise KavitaError("Reading list unavailable")
+        items, _ = self._request(f"ReadingList/items?readingListId={list_id}")
+        if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+            raise KavitaError("Invalid reading list items")
+        return info, list(items)
+
     def chapter(self, chapter_id: int) -> dict[str, Any]:
         chapter, _ = self._request(f"Series/chapter?chapterId={chapter_id}")
         if not isinstance(chapter, dict) or chapter.get("id") != chapter_id:
