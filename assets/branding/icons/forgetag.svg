@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="ForgeTag icon">
+<defs>
+      <linearGradient id="tag-metal" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#d0bcff"/><stop offset="1" stop-color="#9382e5"/>
+      </linearGradient>
+    </defs>
+    <rect x="4" y="4" width="248" height="248" rx="54" fill="#171a32"/>
+    <rect x="8" y="8" width="240" height="240" rx="50" fill="none" stroke="#363951" stroke-width="2"/>
+    <path d="M128 22v15m-23-7 7 12m39-12-7 12" stroke="#d0bcff" stroke-width="5" stroke-linecap="round"/>
+    <rect x="50" y="57" width="117" height="138" rx="12" fill="#ffedcb" stroke="#171a32" stroke-width="6" transform="rotate(-8 108 126)"/>
+<path d="M69 75h66v37H69zM64 125h39v49H64z" fill="#5d65a9" transform="rotate(-8 108 126)"/>
+<path d="M119 97 161 70l46 12 6 48-63 64-67-67z" fill="url(#tag-metal)" stroke="#171a32" stroke-width="7" stroke-linejoin="round"/>
+<circle cx="181" cy="101" r="10" fill="#171a32"/><path d="m112 133 38 38m-24-52 39 38" stroke="#171a32" stroke-width="7" stroke-linecap="round"/>
+<path d="M191 90q18-21 30-4" fill="none" stroke="#ffedcb" stroke-width="5" stroke-linecap="round"/>
+    <path d="M69 202h118l-13 14H82z" fill="#9382e5"/>
+    <path d="M99 198h58" stroke="#d0bcff" stroke-width="4" stroke-linecap="round"/>
+</svg>

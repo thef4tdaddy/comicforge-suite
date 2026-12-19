@@ -1,10 +1,6 @@
-<p align="center">
-  <img src="assets/comicforge.svg" alt="ComicForge logo" width="132" />
-</p>
-
-<h1 align="center">ComicForge</h1>
-
-<p align="center"><strong>Engineered for comic collectors.</strong></p>
+<h1 align="center">
+  <img src="assets/branding/banner.png" alt="ComicForge — Engineered for comic collectors" width="960" />
+</h1>
 
 <p align="center">
   A self-hosted suite for managing, organizing, and optimizing digital comic libraries.
@@ -25,12 +21,14 @@ The project name is a nod to the spirit of invention: building better tools for 
 
 | Module | Purpose |
 | --- | --- |
-| **ForgeCore** | Shared configuration, job management, and processing infrastructure. |
-| **ForgeTag** | Comic metadata reconciliation, archive tagging, and ComicVine mapping. |
-| **ForgeOptimize** | Intelligent image and archive compression with quality and integrity checks. |
-| **ForgeAudit** | Library health, duplicates, and metadata consistency. |
-| **ForgeLists** | Reading orders, collections, and CBL export. |
-| **ForgeSync** | Optional integrations with readers and library managers. |
+| <img src="assets/branding/icons/forgecore.svg" width="32" height="32" alt="" /> **ForgeCore** | Shared configuration, job management, and processing infrastructure. |
+| <img src="assets/branding/icons/forgetag.svg" width="32" height="32" alt="" /> **ForgeTag** | Comic metadata reconciliation, archive tagging, and ComicVine mapping. |
+| <img src="assets/branding/icons/forgeoptimize.svg" width="32" height="32" alt="" /> **ForgeOptimize** | Intelligent image and archive compression with quality and integrity checks. |
+| <img src="assets/branding/icons/forgeaudit.svg" width="32" height="32" alt="" /> **ForgeAudit** | Library health, duplicates, and metadata consistency. |
+| <img src="assets/branding/icons/forgelists.svg" width="32" height="32" alt="" /> **ForgeLists** | Reading orders, collections, and CBL export. |
+| <img src="assets/branding/icons/forgesync.svg" width="32" height="32" alt="" /> **ForgeSync** | Optional integrations with readers and library managers. |
+
+[View the branding kit and module artwork](assets/branding/README.md).
 
 ForgeTag and ForgeOptimize are the initial priorities. Other modules are proposed and may change as development progresses.
 

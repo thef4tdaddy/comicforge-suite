@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 900" width="1280" height="900" role="img" aria-label="ComicForge suite brand board">
+<rect width="1280" height="900" rx="24" fill="#171a32"/><rect x="2" y="2" width="1276" height="896" rx="22" fill="none" stroke="#363951" stroke-width="2"/><svg x="58" y="38" width="160" height="160" viewBox="0 0 256 256">
+  <title id="title">ComicForge</title>
+  <desc id="desc">An open comic book resting on a golden forge anvil.</desc>
+  <defs>
+    <linearGradient id="metal" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffd477"/>
+      <stop offset="1" stop-color="#f39a35"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="248" height="248" rx="54" fill="#171a32"/>
+  <rect x="8" y="8" width="240" height="240" rx="50" fill="none" stroke="#363951" stroke-width="2"/>
+  <!-- Forged metal base -->
+  <path d="M43 149h170l-27 26h-33c-2 15 6 26 18 34H84c12-8 20-19 18-34H68z" fill="url(#metal)"/>
+  <path d="M83 209h89l12 11H72z" fill="#f39a35"/>
+  <!-- Open comic, divided into distinct panels -->
+  <path d="M45 60c29-7 57-2 83 15 26-17 54-22 83-15v82c-30-5-57 0-83 17-26-17-53-22-83-17z" fill="#ffedcb" stroke="#171a32" stroke-width="7" stroke-linejoin="round"/>
+  <path d="M128 76v77" stroke="#171a32" stroke-width="6" stroke-linecap="round"/>
+  <path d="M58 72c20-3 38 1 58 11v27c-20-9-38-12-58-10z" fill="#f3a548"/>
+  <path d="M58 108c20-2 38 1 58 10v18c-20-8-38-11-58-9z" fill="#5d65a9"/>
+  <path d="M140 83c20-10 38-14 58-11v55c-20-2-38 1-58 9z" fill="#5d65a9"/>
+  <path d="M141 128l22-29 13 13 22-24v39c-20-2-38 1-57 9z" fill="#f3a548"/>
+  <circle cx="182" cy="87" r="6" fill="#ffedcb"/>
+  <!-- Forge sparks -->
+  <path d="M128 22v19M105 31l8 14M151 31l-8 14" stroke="#ffd477" stroke-width="5" stroke-linecap="round"/>
+</svg><text x="246" y="118" font-family="DejaVu Sans, sans-serif" font-weight="700" font-size="72" letter-spacing="-2.5" fill="#ffedcb">Comic<tspan fill="#ffd477">Forge</tspan></text><text x="250" y="166" fill="#a9afd9" font-family="DejaVu Sans, sans-serif" font-size="25" font-weight="400" text-anchor="start" >Suite identity</text><path d="M60 221H1220" stroke="#363951" stroke-width="2"/><rect x="55" y="254" width="358" height="218" rx="20" fill="#202440" stroke="#363951" stroke-width="1.5"/><svg x="71" y="302" width="128" height="128" viewBox="0 0 256 256"><defs>
+      <linearGradient id="core-metal" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#ffd477"/><stop offset="1" stop-color="#f39a35"/>
+      </linearGradient>
+    </defs>
+    <rect x="4" y="4" width="248" height="248" rx="54" fill="#171a32"/>
+    <rect x="8" y="8" width="240" height="240" rx="50" fill="none" stroke="#363951" stroke-width="2"/>
+    <path d="M128 22v15m-23-7 7 12m39-12-7 12" stroke="#ffd477" stroke-width="5" stroke-linecap="round"/>
+    <path d="M128 52 197 91v79l-69 39-69-39V91z" fill="url(#core-metal)" stroke="#171a32" stroke-width="6" stroke-linejoin="round"/>
+<path d="M128 80 171 105v50l-43 25-43-25v-50z" fill="#171a32" stroke="#ffedcb" stroke-width="5" stroke-linejoin="round"/>
+<path d="M128 104v51m-22-38 22 13 22-13m-44 25 22-12 22 12" fill="none" stroke="#ffedcb" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="128" cy="130" r="12" fill="#ffd477" stroke="#171a32" stroke-width="4"/>
+    <path d="M69 202h118l-13 14H82z" fill="#f39a35"/>
+    <path d="M99 198h58" stroke="#ffd477" stroke-width="4" stroke-linecap="round"/></svg><text x="213" y="343" fill="#ffedcb" font-family="DejaVu Sans, sans-serif" font-size="24" font-weight="700" text-anchor="start" >ForgeCore</text><text x="213" y="376" fill="#a9afd9" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" text-anchor="start" >Shared engine</text><rect x="213" y="405" width="60" height="11" rx="5.5" fill="#ffd477"/><rect x="280" y="405" width="60" height="11" rx="5.5" fill="#f39a35"/><rect x="461" y="254" width="358" height="218" rx="20" fill="#202440" stroke="#363951" stroke-width="1.5"/><svg x="477" y="302" width="128" height="128" viewBox="0 0 256 256"><defs>
+      <linearGradient id="tag-metal" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#d0bcff"/><stop offset="1" stop-color="#9382e5"/>
+      </linearGradient>
+    </defs>
+    <rect x="4" y="4" width="248" height="248" rx="54" fill="#171a32"/>
+    <rect x="8" y="8" width="240" height="240" rx="50" fill="none" stroke="#363951" stroke-width="2"/>
+    <path d="M128 22v15m-23-7 7 12m39-12-7 12" stroke="#d0bcff" stroke-width="5" stroke-linecap="round"/>
+    <rect x="50" y="57" width="117" height="138" rx="12" fill="#ffedcb" stroke="#171a32" stroke-width="6" transform="rotate(-8 108 126)"/>
+<path d="M69 75h66v37H69zM64 125h39v49H64z" fill="#5d65a9" transform="rotate(-8 108 126)"/>
+<path d="M119 97 161 70l46 12 6 48-63 64-67-67z" fill="url(#tag-metal)" stroke="#171a32" stroke-width="7" stroke-linejoin="round"/>
+<circle cx="181" cy="101" r="10" fill="#171a32"/><path d="m112 133 38 38m-24-52 39 38" stroke="#171a32" stroke-width="7" stroke-linecap="round"/>
+<path d="M191 90q18-21 30-4" fill="none" stroke="#ffedcb" stroke-width="5" stroke-linecap="round"/>
+    <path d="M69 202h118l-13 14H82z" fill="#9382e5"/>
+    <path d="M99 198h58" stroke="#d0bcff" stroke-width="4" stroke-linecap="round"/></svg><text x="619" y="343" fill="#ffedcb" font-family="DejaVu Sans, sans-serif" font-size="24" font-weight="700" text-anchor="start" >ForgeTag</text><text x="619" y="376" fill="#a9afd9" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" text-anchor="start" >Metadata</text><rect x="619" y="405" width="60" height="11" rx="5.5" fill="#d0bcff"/><rect x="686" y="405" width="60" height="11" rx="5.5" fill="#9382e5"/><rect x="867" y="254" width="358" height="218" rx="20" fill="#202440" stroke="#363951" stroke-width="1.5"/><svg x="883" y="302" width="128" height="128" viewBox="0 0 256 256"><defs>
+      <linearGradient id="optimize-metal" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#ffbd7d"/><stop offset="1" stop-color="#ee8249"/>
+      </linearGradient>
+    </defs>
+    <rect x="4" y="4" width="248" height="248" rx="54" fill="#171a32"/>
+    <rect x="8" y="8" width="240" height="240" rx="50" fill="none" stroke="#363951" stroke-width="2"/>
+    <path d="M128 22v15m-23-7 7 12m39-12-7 12" stroke="#ffbd7d" stroke-width="5" stroke-linecap="round"/>
+    <rect x="61" y="58" width="134" height="134" rx="12" fill="#ffedcb" stroke="#171a32" stroke-width="7"/>
+<rect x="78" y="75" width="100" height="100" rx="5" fill="#5d65a9"/>
+<path d="m78 155 33-37 20 23 24-31 23 29v36H78z" fill="url(#optimize-metal)"/>
+<circle cx="155" cy="96" r="9" fill="#ffedcb"/>
+<path d="M44 82v31h31M212 82v31h-31M44 168v-31h31m137 31v-31h-31" stroke="#171a32" stroke-width="17" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M44 82v31h31M212 82v31h-31M44 168v-31h31m137 31v-31h-31" stroke="#ffbd7d" stroke-width="9" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M69 202h118l-13 14H82z" fill="#ee8249"/>
+    <path d="M99 198h58" stroke="#ffbd7d" stroke-width="4" stroke-linecap="round"/></svg><text x="1025" y="343" fill="#ffedcb" font-family="DejaVu Sans, sans-serif" font-size="20" font-weight="700" text-anchor="start" >ForgeOptimize</text><text x="1025" y="376" fill="#a9afd9" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" text-anchor="start" >Compression</text><rect x="1025" y="405" width="60" height="11" rx="5.5" fill="#ffbd7d"/><rect x="1092" y="405" width="60" height="11" rx="5.5" fill="#ee8249"/><rect x="55" y="502" width="358" height="218" rx="20" fill="#202440" stroke="#363951" stroke-width="1.5"/><svg x="71" y="550" width="128" height="128" viewBox="0 0 256 256"><defs>
+      <linearGradient id="audit-metal" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#7fe3d0"/><stop offset="1" stop-color="#36b6ad"/>
+      </linearGradient>
+    </defs>
+    <rect x="4" y="4" width="248" height="248" rx="54" fill="#171a32"/>
+    <rect x="8" y="8" width="240" height="240" rx="50" fill="none" stroke="#363951" stroke-width="2"/>
+    <path d="M128 22v15m-23-7 7 12m39-12-7 12" stroke="#7fe3d0" stroke-width="5" stroke-linecap="round"/>
+    <rect x="53" y="56" width="117" height="139" rx="12" fill="#ffedcb" stroke="#171a32" stroke-width="7"/>
+<path d="M70 76h81v27H70zM70 116h44v13H70zM70 141h33v13H70z" fill="#5d65a9"/>
+<path d="m157 154 42 42" stroke="#171a32" stroke-width="25" stroke-linecap="round"/>
+<path d="m157 154 42 42" stroke="#36b6ad" stroke-width="14" stroke-linecap="round"/>
+<circle cx="143" cy="127" r="49" fill="url(#audit-metal)" stroke="#171a32" stroke-width="7"/>
+<circle cx="143" cy="127" r="33" fill="#171a32"/>
+<path d="m126 128 12 12 23-27" fill="none" stroke="#ffedcb" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M69 202h118l-13 14H82z" fill="#36b6ad"/>
+    <path d="M99 198h58" stroke="#7fe3d0" stroke-width="4" stroke-linecap="round"/></svg><text x="213" y="591" fill="#ffedcb" font-family="DejaVu Sans, sans-serif" font-size="24" font-weight="700" text-anchor="start" >ForgeAudit</text><text x="213" y="624" fill="#a9afd9" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" text-anchor="start" >Integrity</text><rect x="213" y="653" width="60" height="11" rx="5.5" fill="#7fe3d0"/><rect x="280" y="653" width="60" height="11" rx="5.5" fill="#36b6ad"/><rect x="461" y="502" width="358" height="218" rx="20" fill="#202440" stroke="#363951" stroke-width="1.5"/><svg x="477" y="550" width="128" height="128" viewBox="0 0 256 256"><defs>
+      <linearGradient id="lists-metal" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#a0c4ff"/><stop offset="1" stop-color="#658be5"/>
+      </linearGradient>
+    </defs>
+    <rect x="4" y="4" width="248" height="248" rx="54" fill="#171a32"/>
+    <rect x="8" y="8" width="240" height="240" rx="50" fill="none" stroke="#363951" stroke-width="2"/>
+    <path d="M128 22v15m-23-7 7 12m39-12-7 12" stroke="#a0c4ff" stroke-width="5" stroke-linecap="round"/>
+    <path d="M73 65h109q15 0 15 15v98q0 15-15 15H73q-9 0-9-9V74q0-9 9-9z" fill="#5d65a9" stroke="#171a32" stroke-width="6" transform="rotate(7 130 128)"/>
+<rect x="53" y="54" width="136" height="140" rx="12" fill="#ffedcb" stroke="#171a32" stroke-width="7"/>
+<path d="M71 72h100v29H71z" fill="url(#lists-metal)"/>
+<path d="M99 120h68m-68 24h68m-68 24h68" stroke="#171a32" stroke-width="7" stroke-linecap="round"/>
+<circle cx="78" cy="120" r="5" fill="#658be5"/><circle cx="78" cy="144" r="5" fill="#658be5"/><circle cx="78" cy="168" r="5" fill="#658be5"/>
+<path d="M137 55h23v32l-11-8-12 8z" fill="#171a32"/>
+    <path d="M69 202h118l-13 14H82z" fill="#658be5"/>
+    <path d="M99 198h58" stroke="#a0c4ff" stroke-width="4" stroke-linecap="round"/></svg><text x="619" y="591" fill="#ffedcb" font-family="DejaVu Sans, sans-serif" font-size="24" font-weight="700" text-anchor="start" >ForgeLists</text><text x="619" y="624" fill="#a9afd9" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" text-anchor="start" >Reading lists</text><rect x="619" y="653" width="60" height="11" rx="5.5" fill="#a0c4ff"/><rect x="686" y="653" width="60" height="11" rx="5.5" fill="#658be5"/><rect x="867" y="502" width="358" height="218" rx="20" fill="#202440" stroke="#363951" stroke-width="1.5"/><svg x="883" y="550" width="128" height="128" viewBox="0 0 256 256"><defs>
+      <linearGradient id="sync-metal" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#b9e594"/><stop offset="1" stop-color="#79b75c"/>
+      </linearGradient>
+    </defs>
+    <rect x="4" y="4" width="248" height="248" rx="54" fill="#171a32"/>
+    <rect x="8" y="8" width="240" height="240" rx="50" fill="none" stroke="#363951" stroke-width="2"/>
+    <path d="M128 22v15m-23-7 7 12m39-12-7 12" stroke="#b9e594" stroke-width="5" stroke-linecap="round"/>
+    <rect x="46" y="65" width="77" height="102" rx="10" fill="#ffedcb" stroke="#171a32" stroke-width="7"/>
+<rect x="133" y="91" width="77" height="102" rx="10" fill="#ffedcb" stroke="#171a32" stroke-width="7"/>
+<path d="M60 81h49v33H60zM60 125h49v25H60zM147 107h49v33h-49zM147 151h49v25h-49z" fill="#5d65a9"/>
+<path d="M80 56h68a28 28 0 0 1 28 28v5m-15-16 15 16 16-16M176 202h-68a28 28 0 0 1-28-28v-5m-16 16 16-16 16 16" stroke="#171a32" stroke-width="16" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M80 56h68a28 28 0 0 1 28 28v5m-15-16 15 16 16-16M176 202h-68a28 28 0 0 1-28-28v-5m-16 16 16-16 16 16" stroke="#b9e594" stroke-width="8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M69 202h118l-13 14H82z" fill="#79b75c"/>
+    <path d="M99 198h58" stroke="#b9e594" stroke-width="4" stroke-linecap="round"/></svg><text x="1025" y="591" fill="#ffedcb" font-family="DejaVu Sans, sans-serif" font-size="24" font-weight="700" text-anchor="start" >ForgeSync</text><text x="1025" y="624" fill="#a9afd9" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400" text-anchor="start" >Integrations</text><rect x="1025" y="653" width="60" height="11" rx="5.5" fill="#b9e594"/><rect x="1092" y="653" width="60" height="11" rx="5.5" fill="#79b75c"/><text x="60" y="803" fill="#ffedcb" font-family="DejaVu Sans, sans-serif" font-size="22" font-weight="700" text-anchor="start" >Suite palette</text><rect x="60" y="822" width="42" height="42" rx="8" fill="#171a32" stroke="#69708e" stroke-width="1"/><text x="114" y="838" fill="#ffedcb" font-family="DejaVu Sans, sans-serif" font-size="16" font-weight="700" text-anchor="start" >Midnight</text><text x="114" y="858" fill="#a9afd9" font-family="DejaVu Sans, sans-serif" font-size="13" font-weight="400" text-anchor="start" >#171A32</text><rect x="254" y="822" width="42" height="42" rx="8" fill="#363951" stroke="#69708e" stroke-width="1"/><text x="308" y="838" fill="#ffedcb" font-family="DejaVu Sans, sans-serif" font-size="16" font-weight="700" text-anchor="start" >Panel</text><text x="308" y="858" fill="#a9afd9" font-family="DejaVu Sans, sans-serif" font-size="13" font-weight="400" text-anchor="start" >#363951</text><rect x="448" y="822" width="42" height="42" rx="8" fill="#ffedcb" stroke="#69708e" stroke-width="1"/><text x="502" y="838" fill="#ffedcb" font-family="DejaVu Sans, sans-serif" font-size="16" font-weight="700" text-anchor="start" >Parchment</text><text x="502" y="858" fill="#a9afd9" font-family="DejaVu Sans, sans-serif" font-size="13" font-weight="400" text-anchor="start" >#FFEDCB</text><rect x="642" y="822" width="42" height="42" rx="8" fill="#ffd477" stroke="#69708e" stroke-width="1"/><text x="696" y="838" fill="#ffedcb" font-family="DejaVu Sans, sans-serif" font-size="16" font-weight="700" text-anchor="start" >Forge gold</text><text x="696" y="858" fill="#a9afd9" font-family="DejaVu Sans, sans-serif" font-size="13" font-weight="400" text-anchor="start" >#FFD477</text><rect x="836" y="822" width="42" height="42" rx="8" fill="#f39a35" stroke="#69708e" stroke-width="1"/><text x="890" y="838" fill="#ffedcb" font-family="DejaVu Sans, sans-serif" font-size="16" font-weight="700" text-anchor="start" >Ember</text><text x="890" y="858" fill="#a9afd9" font-family="DejaVu Sans, sans-serif" font-size="13" font-weight="400" text-anchor="start" >#F39A35</text><rect x="1030" y="822" width="42" height="42" rx="8" fill="#5d65a9" stroke="#69708e" stroke-width="1"/><text x="1084" y="838" fill="#ffedcb" font-family="DejaVu Sans, sans-serif" font-size="16" font-weight="700" text-anchor="start" >Indigo</text><text x="1084" y="858" fill="#a9afd9" font-family="DejaVu Sans, sans-serif" font-size="13" font-weight="400" text-anchor="start" >#5D65A9</text>
+</svg>

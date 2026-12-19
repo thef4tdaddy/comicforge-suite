@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="ForgeLists icon">
+<defs>
+      <linearGradient id="lists-metal" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#a0c4ff"/><stop offset="1" stop-color="#658be5"/>
+      </linearGradient>
+    </defs>
+    <rect x="4" y="4" width="248" height="248" rx="54" fill="#171a32"/>
+    <rect x="8" y="8" width="240" height="240" rx="50" fill="none" stroke="#363951" stroke-width="2"/>
+    <path d="M128 22v15m-23-7 7 12m39-12-7 12" stroke="#a0c4ff" stroke-width="5" stroke-linecap="round"/>
+    <path d="M73 65h109q15 0 15 15v98q0 15-15 15H73q-9 0-9-9V74q0-9 9-9z" fill="#5d65a9" stroke="#171a32" stroke-width="6" transform="rotate(7 130 128)"/>
+<rect x="53" y="54" width="136" height="140" rx="12" fill="#ffedcb" stroke="#171a32" stroke-width="7"/>
+<path d="M71 72h100v29H71z" fill="url(#lists-metal)"/>
+<path d="M99 120h68m-68 24h68m-68 24h68" stroke="#171a32" stroke-width="7" stroke-linecap="round"/>
+<circle cx="78" cy="120" r="5" fill="#658be5"/><circle cx="78" cy="144" r="5" fill="#658be5"/><circle cx="78" cy="168" r="5" fill="#658be5"/>
+<path d="M137 55h23v32l-11-8-12 8z" fill="#171a32"/>
+    <path d="M69 202h118l-13 14H82z" fill="#658be5"/>
+    <path d="M99 198h58" stroke="#a0c4ff" stroke-width="4" stroke-linecap="round"/>
+</svg>

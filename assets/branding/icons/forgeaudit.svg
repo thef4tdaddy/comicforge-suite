@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="ForgeAudit icon">
+<defs>
+      <linearGradient id="audit-metal" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#7fe3d0"/><stop offset="1" stop-color="#36b6ad"/>
+      </linearGradient>
+    </defs>
+    <rect x="4" y="4" width="248" height="248" rx="54" fill="#171a32"/>
+    <rect x="8" y="8" width="240" height="240" rx="50" fill="none" stroke="#363951" stroke-width="2"/>
+    <path d="M128 22v15m-23-7 7 12m39-12-7 12" stroke="#7fe3d0" stroke-width="5" stroke-linecap="round"/>
+    <rect x="53" y="56" width="117" height="139" rx="12" fill="#ffedcb" stroke="#171a32" stroke-width="7"/>
+<path d="M70 76h81v27H70zM70 116h44v13H70zM70 141h33v13H70z" fill="#5d65a9"/>
+<path d="m157 154 42 42" stroke="#171a32" stroke-width="25" stroke-linecap="round"/>
+<path d="m157 154 42 42" stroke="#36b6ad" stroke-width="14" stroke-linecap="round"/>
+<circle cx="143" cy="127" r="49" fill="url(#audit-metal)" stroke="#171a32" stroke-width="7"/>
+<circle cx="143" cy="127" r="33" fill="#171a32"/>
+<path d="m126 128 12 12 23-27" fill="none" stroke="#ffedcb" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M69 202h118l-13 14H82z" fill="#36b6ad"/>
+    <path d="M99 198h58" stroke="#7fe3d0" stroke-width="4" stroke-linecap="round"/>
+</svg>
