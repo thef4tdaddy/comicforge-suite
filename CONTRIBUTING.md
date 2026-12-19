@@ -20,16 +20,25 @@ python -m pip install --editable "backend[dev]"
 On Windows, create the environment with `py -3.13 -m venv .venv` and activate
 it with `.venv\Scripts\activate`.
 
-Run the configured lint and format checks from `backend/`:
+Start the development server from `backend/`:
+
+```sh
+python -m uvicorn comicforge.api.app:app --reload
+```
+
+The API is available at `http://127.0.0.1:8000`. Health and package version
+information are exposed at `/api/health` and `/api/version`. Configure the
+structured log level with `COMICFORGE_LOG_LEVEL` (`DEBUG`, `INFO`, `WARNING`,
+`ERROR`, or `CRITICAL`); it defaults to `INFO`.
+
+Run the backend tests and configured lint and format checks from `backend/`:
 
 ```sh
 cd backend
+python -m pytest
 python -m ruff check .
 python -m ruff format --check .
 ```
-
-There are no tests yet. When tests are added, run them from `backend/` with
-`python -m pytest`.
 
 ## Project conventions
 

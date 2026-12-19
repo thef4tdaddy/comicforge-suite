@@ -21,6 +21,9 @@ jobs:
         run: python -m pip install --editable "backend[dev]"
       - name: Verify package imports
         run: python -c "import comicforge; import comicforge.core"
+      - name: Run pytest
+        working-directory: backend
+        run: python -m pytest
       - name: Check Ruff lint
         working-directory: backend
         run: python -m ruff check .
