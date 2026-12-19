@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 
 from comicforge.api.operations import operations_router
 from comicforge.api.settings import settings_router
@@ -110,12 +111,40 @@ def create_app(
     application.mount("/hooks", _LazyWebhookMount(get_lifecycle), name="hooks")
 
     @application.get("/api/health")
-    def health() -> dict[str, str]:
+    def health() -> JSONResponse:
         if lifecycle_holder:
-            status = lifecycle_holder[0].status()
-            if not status["healthy"]:
-                return {"status": "degraded"}
-        return {"status": "ok"}
+            code, payload = lifecycle_holder[0].readiness()
+            status_val = "ok" if payload["status"] == "ok" else "degraded"
+            return JSONResponse(
+                {"status": status_val},
+                status_code=code,
+                headers={"Cache-Control": "no-store"},
+            )
+        return JSONResponse(
+            {"status": "ok"}, status_code=200, headers={"Cache-Control": "no-store"}
+        )
+
+    @application.get("/api/health/live")
+    def health_live() -> JSONResponse:
+        return JSONResponse(
+            {"status": "ok"}, status_code=200, headers={"Cache-Control": "no-store"}
+        )
+
+    @application.get("/api/health/ready")
+    def health_ready() -> JSONResponse:
+        try:
+            service = lifecycle_holder[0] if lifecycle_holder else get_lifecycle()
+            code, payload = service.readiness()
+        except Exception:
+            code = 503
+            payload = {
+                "status": "unhealthy",
+                "ready": False,
+                "storage": "unavailable",
+                "scheduler": "unknown",
+                "cycle_status": "unknown",
+            }
+        return JSONResponse(payload, status_code=code, headers={"Cache-Control": "no-store"})
 
     @application.get("/api/version")
     def application_version() -> dict[str, str]:

@@ -22,6 +22,29 @@
   let notice = $state('');
   let pendingRollbackId = $state<string | null>(null);
 
+  const monitorPaths = [
+    {
+      label: 'Readiness & scheduler (recommended for Uptime Kuma)',
+      path: '/api/health/ready',
+    },
+    {
+      label: 'Process liveness (Docker HEALTHCHECK)',
+      path: '/api/health/live',
+    },
+    { label: 'Legacy health summary', path: '/api/health' },
+  ];
+
+  async function copyMonitorUrl(path: string) {
+    const full =
+      typeof window !== 'undefined' ? window.location.origin + path : path;
+    try {
+      await navigator.clipboard.writeText(full);
+      notice = `Copied ${path} monitor URL.`;
+    } catch {
+      notice = `Monitor URL: ${full}`;
+    }
+  }
+
   async function refreshAll() {
     if (!token) return;
     busy = true;
@@ -503,6 +526,23 @@
       {#if reportJson}
         <textarea rows="10" readonly value={reportJson}></textarea>
       {/if}
+    </section>
+
+    <section aria-labelledby="mon-title">
+      <h2 id="mon-title">Monitoring endpoints (Uptime Kuma)</h2>
+      <p>
+        Public, unauthenticated endpoints that expose no credentials, paths, or
+        library details. Point Uptime Kuma at <code>/api/health/ready</code>
+        (HTTP 200 when ready, HTTP 503 when unhealthy or stalled).
+      </p>
+      <ul>
+        {#each monitorPaths as item (item.path)}
+          <li class="monitor-row">
+            <span>{item.label}: <code>{item.path}</code></span>
+            <button onclick={() => copyMonitorUrl(item.path)}>Copy URL</button>
+          </li>
+        {/each}
+      </ul>
     </section>
   {/if}
 
