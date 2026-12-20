@@ -51,6 +51,20 @@ def _secret(name: str) -> str:
     return value
 
 
+def _safe_identity_value(value: Any) -> str | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        text = str(value) if value > 0 else ""
+    elif isinstance(value, str):
+        text = value.strip()
+    else:
+        return None
+    if not text or len(text) > 256 or any(ord(c) < 32 or ord(c) == 127 for c in text):
+        return None
+    return text
+
+
 class KavitaClient:
     """Kavita API operations; reading-progress writes require explicit authorization."""
 
@@ -144,6 +158,72 @@ class KavitaClient:
         ):
             return {"status": "invalid_response"}
         return {"status": "connected", "accessible_libraries": len(data)}
+
+    def detect_identity(self) -> dict[str, Any]:
+        """Query read-only user/server endpoints to detect identity; never fabricate."""
+        for route in ("Users/myself", "Account"):
+            try:
+                data, _ = self._request(route)
+            except KavitaError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            username = _safe_identity_value(
+                data.get("username") if data.get("username") is not None else data.get("userName")
+            )
+            user_id = _safe_identity_value(
+                data.get("id") if data.get("id") is not None else data.get("userId")
+            )
+            if username and user_id:
+                combined = f"{username} (id:{user_id})"
+                detected = combined if len(combined) <= 256 else username
+                return {
+                    "detected_identity": detected,
+                    "source": route,
+                    "username": username,
+                    "user_id": user_id,
+                }
+            if username:
+                return {
+                    "detected_identity": username,
+                    "source": route,
+                    "username": username,
+                    "user_id": None,
+                }
+            if user_id:
+                return {
+                    "detected_identity": f"user:{user_id}",
+                    "source": route,
+                    "username": None,
+                    "user_id": user_id,
+                }
+
+        try:
+            server_info, _ = self._request("Server/server-info")
+        except KavitaError:
+            server_info = None
+        if isinstance(server_info, dict):
+            install_id = _safe_identity_value(
+                server_info.get("installId")
+                if server_info.get("installId") is not None
+                else server_info.get("serverId")
+            )
+            if install_id:
+                combined = f"server:{install_id}"
+                detected = combined if len(combined) <= 256 else install_id
+                return {
+                    "detected_identity": detected,
+                    "source": "Server/server-info",
+                    "username": None,
+                    "user_id": None,
+                }
+
+        return {
+            "detected_identity": None,
+            "source": None,
+            "username": None,
+            "user_id": None,
+        }
 
     def request_folder_scan(
         self,

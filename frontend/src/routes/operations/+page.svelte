@@ -1,5 +1,13 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
+  import { onDestroy, onMount } from 'svelte';
+  import {
+    clearAdminToken,
+    dashboardPollIntervalMs,
+    getAdminToken,
+    getAuthGeneration,
+    setAdminToken,
+  } from '../../lib/auth';
   import {
     formatTimestamp,
     opsRequest,
@@ -9,7 +17,7 @@
     type RetentionReport,
   } from '../../lib/ops';
 
-  let token = $state('');
+  let token = $state(getAdminToken());
   let dashboard = $state<DashboardData | null>(null);
   let jobs = $state<OpsJob[]>([]);
   let deliveries = $state<OpsDelivery[]>([]);
@@ -21,6 +29,24 @@
   let busy = $state(false);
   let notice = $state('');
   let pendingRollbackId = $state<string | null>(null);
+  let pollTimer: ReturnType<typeof setTimeout> | null = null;
+  let destroyed = false;
+
+  function stopPolling() {
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function schedulePoll() {
+    stopPolling();
+    if (destroyed || !token || !dashboard) return;
+    const delay = dashboardPollIntervalMs(dashboard.lifecycle.last_status);
+    pollTimer = setTimeout(() => {
+      void fetchOperations(true);
+    }, delay);
+  }
 
   const monitorPaths = [
     {
@@ -45,10 +71,14 @@
     }
   }
 
-  async function refreshAll() {
-    if (!token) return;
-    busy = true;
-    notice = '';
+  async function fetchOperations(silent = false) {
+    const reqToken = token.trim();
+    if (!reqToken) return;
+    const reqGen = getAuthGeneration();
+    if (!silent) {
+      busy = true;
+      notice = '';
+    }
     try {
       const parts: string[] = [];
       if (filterLibrary)
@@ -60,23 +90,62 @@
       const query = parts.length ? `?${parts.join('&')}` : '';
 
       const [dash, jobRes, delRes, retRes] = await Promise.all([
-        opsRequest<DashboardData>(token, '/dashboard'),
-        opsRequest<{ jobs: OpsJob[] }>(token, '/jobs' + query),
-        opsRequest<{ deliveries: OpsDelivery[] }>(token, '/deliveries'),
-        opsRequest<RetentionReport>(token, '/retention'),
+        opsRequest<DashboardData>(reqToken, '/dashboard'),
+        opsRequest<{ jobs: OpsJob[] }>(reqToken, '/jobs' + query),
+        opsRequest<{ deliveries: OpsDelivery[] }>(reqToken, '/deliveries'),
+        opsRequest<RetentionReport>(reqToken, '/retention'),
       ]);
+      if (
+        destroyed ||
+        reqGen !== getAuthGeneration() ||
+        token.trim() !== reqToken
+      ) {
+        return;
+      }
+      if (!setAdminToken(reqToken, reqGen)) {
+        return;
+      }
       dashboard = dash;
       jobs = jobRes.jobs;
       deliveries = delRes.deliveries;
       retention = retRes;
+      schedulePoll();
     } catch {
-      dashboard = null;
-      notice =
-        'Could not unlock operations. Check the local admin token and backend.';
+      if (
+        destroyed ||
+        reqGen !== getAuthGeneration() ||
+        token.trim() !== reqToken
+      ) {
+        return;
+      }
+      if (!silent) {
+        dashboard = null;
+        notice =
+          'Could not unlock operations. Check the local admin token and backend.';
+      } else {
+        schedulePoll();
+      }
     } finally {
-      busy = false;
+      if (!silent && !destroyed) {
+        busy = false;
+      }
     }
   }
+
+  async function refreshAll() {
+    await fetchOperations(false);
+  }
+
+  onMount(() => {
+    if (token) {
+      void refreshAll();
+    }
+  });
+
+  onDestroy(() => {
+    destroyed = true;
+    stopPolling();
+  });
 
   async function triggerReconcile() {
     busy = true;
@@ -183,6 +252,8 @@
   }
 
   function lock() {
+    stopPolling();
+    clearAdminToken();
     token = '';
     dashboard = null;
     jobs = [];
@@ -258,22 +329,114 @@
             : 'Fallback poll'}
         </span>
       </div>
+      {#if dashboard.disabled_reasons && dashboard.disabled_reasons.length > 0}
+        <div class="callout-warn" role="status">
+          <strong>Processing is currently disabled:</strong>
+          <ul>
+            {#each dashboard.disabled_reasons as reason (reason)}
+              <li>{reason}</li>
+            {/each}
+          </ul>
+        </div>
+      {/if}
       <dl class="meta-grid">
+        <div>
+          <dt>Scheduler &amp; progress</dt>
+          <dd>
+            {dashboard.lifecycle.running ? 'Running' : 'Not started'} · status
+            <code>{dashboard.lifecycle.last_status}</code>
+            {#if dashboard.lifecycle.cycle_progress}
+              · {dashboard.lifecycle.cycle_progress.phase}
+              ({dashboard.lifecycle.cycle_progress.volumes_processed}/{dashboard
+                .lifecycle.cycle_progress.volumes_total} volumes,
+              {dashboard.lifecycle.cycle_progress.batches_processed} batches)
+            {/if}
+          </dd>
+        </div>
         <div>
           <dt>Last successful cycle</dt>
           <dd>{formatTimestamp(dashboard.lifecycle.last_success_at)}</dd>
         </div>
         <div>
-          <dt>Next scheduled cycle</dt>
+          <dt>Last failed cycle</dt>
           <dd>
-            {formatTimestamp(dashboard.lifecycle.next_cycle_at)}
-            {#if dashboard.lifecycle.delay_reason}
-              ({dashboard.lifecycle.delay_reason})
+            {formatTimestamp(dashboard.lifecycle.last_failed_at ?? null)}
+            {#if dashboard.lifecycle.last_failed_error || dashboard.lifecycle.last_error}
+              · <code>
+                {dashboard.lifecycle.last_failed_error ??
+                  dashboard.lifecycle.last_error}
+              </code>
             {/if}
           </dd>
         </div>
         <div>
-          <dt>Kapowarr adapter</dt>
+          <dt>Next scheduled cycle</dt>
+          <dd>
+            {formatTimestamp(dashboard.lifecycle.next_cycle_at)}
+            {#if dashboard.lifecycle.next_run_seconds != null}
+              (in {Math.ceil(dashboard.lifecycle.next_run_seconds)}s)
+            {/if}
+            {#if dashboard.lifecycle.delay_reason}
+              · {dashboard.lifecycle.delay_reason}
+            {/if}
+          </dd>
+        </div>
+        <div>
+          <dt>Inbound webhook</dt>
+          <dd>
+            {dashboard.lifecycle.webhook_verified
+              ? 'Verified'
+              : 'Fallback polling'}
+            · last received:
+            {formatTimestamp(dashboard.lifecycle.webhook_last_received ?? null)}
+          </dd>
+        </div>
+        <div>
+          <dt>Queue totals</dt>
+          <dd>
+            queued {dashboard.queue_counts.queued ?? 0} · running
+            {dashboard.queue_counts.running ?? 0} · completed
+            {dashboard.queue_counts.completed ?? 0} · review
+            {dashboard.queue_counts.review ?? 0} · failed
+            {dashboard.queue_counts.failed ?? 0}
+          </dd>
+        </div>
+      </dl>
+      {#if dashboard.integrations}
+        <h3>Integrations (configured vs verified)</h3>
+        <dl class="meta-grid">
+          {#each Object.entries(dashboard.integrations) as [name, info] (name)}
+            <div>
+              <dt>{name}</dt>
+              <dd>
+                {info.configured ? 'Configured' : 'Not configured'} ·
+                <strong>
+                  {info.verified ? 'Verified' : 'Unverified'}
+                </strong>
+                {#if info.identity_status}
+                  · identity: <code>{info.identity_status}</code>
+                {/if}
+                {#if info.last_tested_at}
+                  · tested {formatTimestamp(info.last_tested_at)}
+                {/if}
+              </dd>
+            </div>
+          {/each}
+        </dl>
+      {/if}
+      {#if dashboard.modules}
+        <h3>Modules</h3>
+        <div class="badges">
+          {#each Object.entries(dashboard.modules) as [mod, info] (mod)}
+            <span class="badge">
+              {mod}: {info.status}
+            </span>
+          {/each}
+        </div>
+      {/if}
+      <dl class="meta-grid">
+        <div>
+          <dt>Kapowarr deliveries</dt>
           <dd>
             {dashboard.adapters.kapowarr.enabled ? 'Enabled' : 'Disabled'} · eligible
             {dashboard.adapters.kapowarr.eligible}, accepted
@@ -282,7 +445,7 @@
           </dd>
         </div>
         <div>
-          <dt>Kavita adapter</dt>
+          <dt>Kavita deliveries</dt>
           <dd>
             {dashboard.adapters.kavita.enabled ? 'Enabled' : 'Disabled'} · eligible
             {dashboard.adapters.kavita.eligible}, accepted

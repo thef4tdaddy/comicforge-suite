@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,8 +22,18 @@ from comicforge.integrations.kavita import KavitaClient, KavitaError
 
 _SCHEMA_VERSION = 3
 _THREE_DAYS = 3 * 86400
-_MAX_VOLUMES = 100
-_MAX_FILES = 10_000
+_DEFAULT_BATCH_SIZE = 50
+_DEFAULT_FETCH_RETRIES = 2
+_DEFAULT_RETRY_BACKOFF_SECONDS = 0.25
+_DEFAULT_MAX_REVIEW_SAMPLES = 200
+
+
+class _SnapshotError(RuntimeError):
+    """Sanitized snapshot fetch/validation failure reason."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 def _positive_int(value: Any) -> int | None:
@@ -109,6 +120,7 @@ class RetentionMappingResolution:
     status: str  # completed | failed
     mappings: tuple[ConfirmedRetentionMapping, ...] = ()
     review: tuple[dict[str, Any], ...] = ()
+    review_total: int = 0
     error: str | None = None
     kavita_inventory: list[dict[str, Any]] | None = None
 
@@ -158,7 +170,28 @@ class RetentionService:
         deliveries: ExternalDeliveryService | None = None,
         notifier_factory: Callable[[str | None], DiscordNotifier] | None = None,
         clock: Callable[[], float] | None = None,
+        max_volumes: int | None = None,
+        max_files: int | None = None,
+        batch_size: int = _DEFAULT_BATCH_SIZE,
+        fetch_retries: int = _DEFAULT_FETCH_RETRIES,
+        retry_backoff_seconds: float = _DEFAULT_RETRY_BACKOFF_SECONDS,
+        max_review_samples: int = _DEFAULT_MAX_REVIEW_SAMPLES,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
+        if (
+            (max_volumes is not None and (type(max_volumes) is not int or max_volumes < 1))
+            or (max_files is not None and (type(max_files) is not int or max_files < 1))
+            or type(batch_size) is not int
+            or batch_size < 1
+            or type(max_review_samples) is not int
+            or max_review_samples < 1
+            or type(fetch_retries) is not int
+            or fetch_retries < 0
+            or isinstance(retry_backoff_seconds, bool)
+            or not isinstance(retry_backoff_seconds, (int, float))
+            or retry_backoff_seconds < 0
+        ):
+            raise ValueError("Invalid retention snapshot bounds")
         self.jobs = jobs
         self.settings = settings
         self._kavita_factory = kavita_factory or (lambda url, key: KavitaClient(url, key))
@@ -166,6 +199,13 @@ class RetentionService:
         self._deliveries = deliveries
         self._notifier_factory = notifier_factory
         self._clock = clock or jobs.clock
+        self._max_volumes = max_volumes
+        self._max_files = max_files
+        self._batch_size = batch_size
+        self._max_review_samples = max_review_samples
+        self._fetch_retries = fetch_retries
+        self._retry_backoff_seconds = float(retry_backoff_seconds)
+        self._sleep = sleep
 
         with self.jobs._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -191,6 +231,11 @@ class RetentionService:
                 )
             elif row[0] != _SCHEMA_VERSION:
                 raise ValueError("Unsupported retention schema")
+            db.execute("""CREATE TABLE IF NOT EXISTS retention_snapshot_stage (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                volume_id INTEGER NOT NULL,
+                payload TEXT NOT NULL
+            )""")
 
     @staticmethod
     def _create_last_run_table(db) -> None:
@@ -325,12 +370,126 @@ class RetentionService:
             return lib, relative, "file_missing_or_unsafe"
         return lib, relative, None
 
+    def _fetch_with_retry(
+        self,
+        operation: Callable[[], Any],
+        *,
+        stopping: Callable[[], bool] | None,
+        failure_reason: str,
+    ) -> Any:
+        for attempt in range(self._fetch_retries + 1):
+            if stopping is not None and stopping():
+                raise _SnapshotError("kapowarr_snapshot_cancelled")
+            try:
+                return operation()
+            except KapowarrAPIError:
+                if attempt >= self._fetch_retries:
+                    raise _SnapshotError(failure_reason) from None
+                delay = self._retry_backoff_seconds * (2**attempt)
+                if delay > 0:
+                    self._sleep(delay)
+                if stopping is not None and stopping():
+                    raise _SnapshotError("kapowarr_snapshot_cancelled")
+
+    def _clear_kapowarr_stage(self) -> None:
+        with self.jobs._connect() as db:
+            db.execute("DELETE FROM retention_snapshot_stage")
+
+    def _iter_staged_kapowarr_volumes(self):
+        """Stream staged Kapowarr volumes in bounded batches from SQLite."""
+        last_seq = 0
+        while True:
+            with self.jobs._connect() as db:
+                rows = db.execute(
+                    """SELECT seq, payload FROM retention_snapshot_stage
+                    WHERE seq > ? ORDER BY seq LIMIT ?""",
+                    (last_seq, self._batch_size),
+                ).fetchall()
+            if not rows:
+                break
+            last_seq = rows[-1]["seq"]
+            for row in rows:
+                yield json.loads(row["payload"])
+
+    def _stage_kapowarr_snapshot(
+        self,
+        kap_client: KapowarrClient,
+        *,
+        stopping: Callable[[], bool] | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> int:
+        """Fetch Kapowarr volumes in bounded batches and flush each batch to SQLite staging."""
+        identifiers = self._fetch_with_retry(
+            kap_client.list_volumes,
+            stopping=stopping,
+            failure_reason="kapowarr_volume_fetch_failed",
+        )
+        if not isinstance(identifiers, list):
+            raise _SnapshotError("kapowarr_snapshot_invalid")
+        if self._max_volumes is not None and len(identifiers) > self._max_volumes:
+            raise _SnapshotError("kapowarr_snapshot_limit_exceeded")
+        vol_ids: list[int] = []
+        seen_vol_ids: set[int] = set()
+        for item in identifiers:
+            vid = _positive_int(item.get("id")) if isinstance(item, dict) else None
+            if vid is None or vid in seen_vol_ids:
+                raise _SnapshotError("kapowarr_snapshot_invalid")
+            seen_vol_ids.add(vid)
+            vol_ids.append(vid)
+
+        self._clear_kapowarr_stage()
+        total_volumes = len(vol_ids)
+        total_files = 0
+        processed_volumes = 0
+        if on_progress is not None:
+            on_progress(0, total_volumes)
+
+        for batch_start in range(0, total_volumes, self._batch_size):
+            if stopping is not None and stopping():
+                raise _SnapshotError("kapowarr_snapshot_cancelled")
+            batch = vol_ids[batch_start : batch_start + self._batch_size]
+            staged_rows: list[tuple[int, str]] = []
+            for vid in batch:
+                if stopping is not None and stopping():
+                    raise _SnapshotError("kapowarr_snapshot_cancelled")
+                vol = self._fetch_with_retry(
+                    lambda volume_id=vid: kap_client.get_volume(volume_id),
+                    stopping=stopping,
+                    failure_reason="kapowarr_volume_fetch_failed",
+                )
+                if (
+                    not isinstance(vol, dict)
+                    or _positive_int(vol.get("id")) != vid
+                    or not isinstance(vol.get("issues"), list)
+                ):
+                    raise _SnapshotError("kapowarr_snapshot_invalid")
+                for iss in vol["issues"]:
+                    if isinstance(iss, dict) and isinstance(iss.get("files"), list):
+                        total_files += len(iss["files"])
+                        if self._max_files is not None and total_files > self._max_files:
+                            raise _SnapshotError("kapowarr_snapshot_limit_exceeded")
+                staged_rows.append(
+                    (vid, json.dumps(vol, sort_keys=True, separators=(",", ":"), allow_nan=False))
+                )
+                processed_volumes += 1
+            with self.jobs._connect() as db:
+                db.executemany(
+                    "INSERT INTO retention_snapshot_stage(volume_id, payload) VALUES (?,?)",
+                    staged_rows,
+                )
+            if on_progress is not None:
+                on_progress(processed_volumes, total_volumes)
+
+        return processed_volumes
+
     def resolve_mappings(
         self,
         *,
         cycle: SettingsCycleSnapshot | None = None,
         kapowarr: KapowarrClient | None = None,
         kavita: KavitaClient | None = None,
+        stopping: Callable[[], bool] | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> RetentionMappingResolution:
         """Resolve live 1:1 confirmed Kapowarr + Kavita + local file + ComicVine mappings."""
         snap = cycle or self.settings.cycle_snapshot()
@@ -367,140 +526,139 @@ class RetentionService:
         kav_client = kavita or self._kavita_factory(kav_cfg["url"], kav_key)
 
         try:
-            identifiers = kap_client.list_volumes()
-            if not isinstance(identifiers, list) or len(identifiers) > _MAX_VOLUMES:
-                raise ValueError("Kapowarr volume snapshot exceeds limit")
-            vol_ids: list[int] = []
-            for item in identifiers:
-                vid = _positive_int(item.get("id")) if isinstance(item, dict) else None
-                if vid is None or vid in vol_ids:
-                    raise ValueError("Invalid Kapowarr volume list")
-                vol_ids.append(vid)
-            volumes: list[dict[str, Any]] = []
-            total_files = 0
-            for vid in vol_ids:
-                vol = kap_client.get_volume(vid)
-                if (
-                    not isinstance(vol, dict)
-                    or _positive_int(vol.get("id")) != vid
-                    or not isinstance(vol.get("issues"), list)
-                ):
-                    raise ValueError("Invalid Kapowarr volume")
-                for iss in vol["issues"]:
-                    if isinstance(iss, dict) and isinstance(iss.get("files"), list):
-                        total_files += len(iss["files"])
-                        if total_files > _MAX_FILES:
-                            raise ValueError("Kapowarr file snapshot exceeds limit")
-                volumes.append(vol)
+            self._stage_kapowarr_snapshot(kap_client, stopping=stopping, on_progress=on_progress)
+        except _SnapshotError as err:
+            self._clear_kapowarr_stage()
+            return RetentionMappingResolution(status="failed", error=err.reason)
         except (KapowarrAPIError, OSError, RuntimeError, ValueError, KeyError, TypeError):
+            self._clear_kapowarr_stage()
             return RetentionMappingResolution(status="failed", error="kapowarr_snapshot_failed")
+
+        if stopping is not None and stopping():
+            self._clear_kapowarr_stage()
+            return RetentionMappingResolution(status="failed", error="kapowarr_snapshot_cancelled")
 
         try:
             inventory = kav_client.inventory()
             if not isinstance(inventory, list):
                 raise RetentionError("Invalid Kavita inventory")
         except (KavitaError, RetentionError, OSError, RuntimeError, ValueError):
+            self._clear_kapowarr_stage()
             return RetentionMappingResolution(status="failed", error="kavita_data_unavailable")
 
         review: list[dict[str, Any]] = []
+        review_total = 0
+
+        def _add_review(item: dict[str, Any]) -> None:
+            nonlocal review_total
+            review_total += 1
+            if len(review) < self._max_review_samples:
+                review.append(item)
+
         ambiguous_paths: set[tuple[str, str]] = set()
 
-        # 1. Resolve Kapowarr entries (require strict 1:1 file + real ComicVine volume & issue).
+        # 1. Resolve Kapowarr entries (streamed from SQLite staging in batches; Kavita join maps
+        #    and confirmed mappings remain in-memory working sets for this cycle).
         kap_raw: list[dict[str, Any]] = []
         kap_path_counts: dict[tuple[str, str], int] = {}
         kap_file_counts: dict[int, int] = {}
         kap_issue_counts: dict[int, int] = {}
         kap_cv_counts: dict[tuple[int, int], int] = {}
 
-        for vol in volumes:
-            vol_id = _positive_int(vol.get("id"))
-            cv_vol_id = _positive_int(vol.get("comicvine_id"))
-            for iss in vol.get("issues", []):
-                if not isinstance(iss, dict) or not isinstance(iss.get("files"), list):
-                    continue
-                files = iss["files"]
-                if not files:
-                    continue
-                if len(files) != 1:
-                    for f in files:
-                        fp = f.get("filepath") if isinstance(f, dict) else None
-                        lib, rel, _ = self._resolve_mapped_path(
-                            fp,
-                            libraries,
-                            root_attr="kapowarr_root",
-                            allow_relative=True,
-                            volume_id=vol_id,
-                        )
-                        if lib is not None and rel is not None:
-                            ambiguous_paths.add((lib.id, rel))
-                            review.append(
-                                {
-                                    "library_id": lib.id,
-                                    "relative_path": rel,
-                                    "reason": "issue_maps_to_multiple_files",
-                                }
+        try:
+            for vol in self._iter_staged_kapowarr_volumes():
+                vol_id = _positive_int(vol.get("id"))
+                cv_vol_id = _positive_int(vol.get("comicvine_id"))
+                for iss in vol.get("issues", []):
+                    if not isinstance(iss, dict) or not isinstance(iss.get("files"), list):
+                        continue
+                    files = iss["files"]
+                    if not files:
+                        continue
+                    if len(files) != 1:
+                        for f in files:
+                            fp = f.get("filepath") if isinstance(f, dict) else None
+                            lib, rel, _ = self._resolve_mapped_path(
+                                fp,
+                                libraries,
+                                root_attr="kapowarr_root",
+                                allow_relative=True,
+                                volume_id=vol_id,
                             )
-                    continue
-                f = files[0]
-                if not isinstance(f, dict):
-                    continue
-                lib, rel, err = self._resolve_mapped_path(
-                    f.get("filepath"),
-                    libraries,
-                    root_attr="kapowarr_root",
-                    allow_relative=True,
-                    volume_id=vol_id,
-                )
-                if err or lib is None or rel is None:
-                    review.append(
-                        {
-                            "library_id": lib.id if lib else None,
-                            "relative_path": rel,
-                            "reason": err or "invalid_kapowarr_path",
-                        }
+                            if lib is not None and rel is not None:
+                                ambiguous_paths.add((lib.id, rel))
+                                _add_review(
+                                    {
+                                        "library_id": lib.id,
+                                        "relative_path": rel,
+                                        "reason": "issue_maps_to_multiple_files",
+                                    }
+                                )
+                        continue
+                    f = files[0]
+                    if not isinstance(f, dict):
+                        continue
+                    lib, rel, err = self._resolve_mapped_path(
+                        f.get("filepath"),
+                        libraries,
+                        root_attr="kapowarr_root",
+                        allow_relative=True,
+                        volume_id=vol_id,
                     )
-                    continue
-                issue_id = _positive_int(iss.get("id"))
-                file_id = _positive_int(f.get("id"))
-                cv_issue_id = _positive_int(iss.get("comicvine_id"))
-                issue_num = (
-                    str(iss["issue_number"]).strip() if iss.get("issue_number") is not None else ""
-                )
-                if (
-                    vol_id is None
-                    or issue_id is None
-                    or file_id is None
-                    or cv_vol_id is None
-                    or cv_issue_id is None
-                    or not issue_num
-                ):
-                    ambiguous_paths.add((lib.id, rel))
-                    review.append(
+                    if err or lib is None or rel is None:
+                        _add_review(
+                            {
+                                "library_id": lib.id if lib else None,
+                                "relative_path": rel,
+                                "reason": err or "invalid_kapowarr_path",
+                            }
+                        )
+                        continue
+                    issue_id = _positive_int(iss.get("id"))
+                    file_id = _positive_int(f.get("id"))
+                    cv_issue_id = _positive_int(iss.get("comicvine_id"))
+                    issue_num = (
+                        str(iss["issue_number"]).strip()
+                        if iss.get("issue_number") is not None
+                        else ""
+                    )
+                    if (
+                        vol_id is None
+                        or issue_id is None
+                        or file_id is None
+                        or cv_vol_id is None
+                        or cv_issue_id is None
+                        or not issue_num
+                    ):
+                        ambiguous_paths.add((lib.id, rel))
+                        _add_review(
+                            {
+                                "library_id": lib.id,
+                                "relative_path": rel,
+                                "reason": "missing_confirmed_identity",
+                            }
+                        )
+                        continue
+                    pk = (lib.id, rel)
+                    kap_path_counts[pk] = kap_path_counts.get(pk, 0) + 1
+                    kap_file_counts[file_id] = kap_file_counts.get(file_id, 0) + 1
+                    kap_issue_counts[issue_id] = kap_issue_counts.get(issue_id, 0) + 1
+                    cv_key = (cv_vol_id, cv_issue_id)
+                    kap_cv_counts[cv_key] = kap_cv_counts.get(cv_key, 0) + 1
+                    kap_raw.append(
                         {
                             "library_id": lib.id,
                             "relative_path": rel,
-                            "reason": "missing_confirmed_identity",
+                            "kapowarr_volume_id": vol_id,
+                            "kapowarr_issue_id": issue_id,
+                            "kapowarr_file_id": file_id,
+                            "comicvine_volume_id": cv_vol_id,
+                            "comicvine_issue_id": cv_issue_id,
+                            "issue_number": issue_num,
                         }
                     )
-                    continue
-                pk = (lib.id, rel)
-                kap_path_counts[pk] = kap_path_counts.get(pk, 0) + 1
-                kap_file_counts[file_id] = kap_file_counts.get(file_id, 0) + 1
-                kap_issue_counts[issue_id] = kap_issue_counts.get(issue_id, 0) + 1
-                cv_key = (cv_vol_id, cv_issue_id)
-                kap_cv_counts[cv_key] = kap_cv_counts.get(cv_key, 0) + 1
-                kap_raw.append(
-                    {
-                        "library_id": lib.id,
-                        "relative_path": rel,
-                        "kapowarr_volume_id": vol_id,
-                        "kapowarr_issue_id": issue_id,
-                        "kapowarr_file_id": file_id,
-                        "comicvine_volume_id": cv_vol_id,
-                        "comicvine_issue_id": cv_issue_id,
-                        "issue_number": issue_num,
-                    }
-                )
+        finally:
+            self._clear_kapowarr_stage()
 
         kap_by_path: dict[tuple[str, str], dict[str, Any]] = {}
         for entry in kap_raw:
@@ -514,7 +672,7 @@ class RetentionService:
                 or kap_cv_counts[cv_key] > 1
             ):
                 ambiguous_paths.add(pk)
-                review.append(
+                _add_review(
                     {
                         "library_id": entry["library_id"],
                         "relative_path": entry["relative_path"],
@@ -542,7 +700,7 @@ class RetentionService:
                 continue
             files = chapter.get("files")
             if not isinstance(files, list) or not files:
-                review.append(
+                _add_review(
                     {
                         "kavita_chapter_id": chapter_id,
                         "reason": "kavita_chapter_missing_files",
@@ -557,7 +715,7 @@ class RetentionService:
                     )
                     if lib is not None and rel is not None:
                         ambiguous_paths.add((lib.id, rel))
-                review.append(
+                _add_review(
                     {
                         "kavita_chapter_id": chapter_id,
                         "reason": "kavita_chapter_multiple_files",
@@ -567,7 +725,7 @@ class RetentionService:
             f0 = files[0]
             fp = f0.get("filePath") if isinstance(f0, dict) else None
             if not isinstance(fp, str) or not fp.strip():
-                review.append(
+                _add_review(
                     {
                         "kavita_chapter_id": chapter_id,
                         "reason": "kavita_chapter_missing_filepath",
@@ -578,7 +736,7 @@ class RetentionService:
                 fp, libraries, root_attr="kavita_root", allow_relative=False
             )
             if err or lib is None or rel is None:
-                review.append(
+                _add_review(
                     {
                         "library_id": lib.id if lib else None,
                         "relative_path": rel,
@@ -608,7 +766,7 @@ class RetentionService:
                 or kav_chapter_counts[entry["kavita_chapter_id"]] > 1
             ):
                 ambiguous_paths.add(pk)
-                review.append(
+                _add_review(
                     {
                         "library_id": entry["library_id"],
                         "relative_path": entry["relative_path"],
@@ -630,7 +788,7 @@ class RetentionService:
                 continue
             kav_entry = kav_by_path.get(pk)
             if kav_entry is None:
-                review.append(
+                _add_review(
                     {
                         "library_id": kap_entry["library_id"],
                         "relative_path": kap_entry["relative_path"],
@@ -655,7 +813,7 @@ class RetentionService:
 
         for pk, kav_entry in kav_by_path.items():
             if pk not in kap_by_path and pk not in ambiguous_paths:
-                review.append(
+                _add_review(
                     {
                         "library_id": kav_entry["library_id"],
                         "relative_path": kav_entry["relative_path"],
@@ -668,6 +826,7 @@ class RetentionService:
             status="completed",
             mappings=tuple(mappings),
             review=tuple(review),
+            review_total=review_total,
             kavita_inventory=inventory,
         )
 
@@ -985,6 +1144,10 @@ class RetentionService:
             )
         if self._has_incomplete_migration():
             return RetentionWriteReport(status="failed", error="incomplete_legacy_migration")
+        verifications = self.settings.integration_verifications()
+        for name in ("kapowarr", "kavita"):
+            if verifications.get(name, {}).get("identity_status") == "mismatch":
+                return RetentionWriteReport(status="failed", error="integration_identity_mismatch")
         if ret.get("keep_list_id") is None:
             return RetentionWriteReport(status="failed", error="keep_list_not_configured")
 
@@ -1008,6 +1171,8 @@ class RetentionService:
         if preview.status != "completed":
             return RetentionWriteReport(status="failed", error=preview.error or "preview_failed")
 
+        pinned_kap_fp = self.settings.integration_fingerprint("kapowarr", cfg, kap_key)
+        pinned_kav_fp = self.settings.integration_fingerprint("kavita", cfg, kav_key)
         scope = _account_scope(kav_cfg["url"], kav_key, kav_cfg["confirmed_identity"])
         kavita = self._kavita_factory(kav_cfg["url"], kav_key)
         kapowarr = self._kapowarr_factory(kap_cfg["url"], kap_key)
@@ -1022,6 +1187,36 @@ class RetentionService:
         preserved_partial: list[dict[str, Any]] = []
         now = self._clock()
         cap = ret["max_deletions_per_cycle"]
+
+        cycle_invalidated = False
+
+        def stale_cycle_reason() -> str | None:
+            """Revalidate the pinned cycle immediately before each external mutation."""
+            try:
+                live = self.settings.cycle_snapshot()
+                live_verifs = self.settings.integration_verifications()
+                if any(
+                    live_verifs.get(name, {}).get("identity_status") == "mismatch"
+                    for name in ("kapowarr", "kavita")
+                ):
+                    return "integration_identity_mismatch"
+                if live.revision != cycle.revision:
+                    return "settings_changed_before_delete"
+                for name, expected in (("kapowarr", pinned_kap_fp), ("kavita", pinned_kav_fp)):
+                    secret = live.credentials.get(f"{name}_api_key")
+                    credential = secret.get_secret_value() if secret is not None else ""
+                    if (
+                        self.settings.integration_fingerprint(name, live.settings, credential)
+                        != expected
+                    ):
+                        return "settings_changed_before_delete"
+            except (OSError, ValueError):
+                return "settings_changed_before_delete"
+            return None
+
+        def hold_stale_candidate(key: str, reason: str) -> None:
+            self._mark_candidate_review(key, reason, now)
+            review.append({"candidate_key": key, "reason": reason})
 
         for candidate in preview.eligible_preview:
             if len(deleted) >= cap:
@@ -1043,6 +1238,12 @@ class RetentionService:
             # Coordinate shared per-file writer lock before checking/mutating.
             lock_dir = archive._state_dir(self.jobs.archive_state, lib_root.resolve())
             with archive._writer_lock(file_path, lock_dir):
+                reason = stale_cycle_reason()
+                if reason:
+                    hold_stale_candidate(key, reason)
+                    cycle_invalidated = True
+                    break
+
                 # Pre-unmonitor rechecks: Keep, completion, SHA-256, pending jobs, history.
                 try:
                     live_keep = kavita.keep(ret["keep_list_id"])
@@ -1080,6 +1281,11 @@ class RetentionService:
                     )
 
                 # Step 1: Unmonitor issue via Kapowarr.
+                reason = stale_cycle_reason()
+                if reason:
+                    hold_stale_candidate(key, reason)
+                    cycle_invalidated = True
+                    break
                 try:
                     kapowarr.unmonitor_issue(mapping.kapowarr_issue_id, authorized=True)
                 except (KapowarrAPIError, OSError, RuntimeError, ValueError):
@@ -1154,6 +1360,11 @@ class RetentionService:
                     continue
 
                 # Step 4: Delete via Kapowarr API.
+                reason = stale_cycle_reason()
+                if reason:
+                    hold_stale_candidate(key, f"{reason}_after_unmonitor")
+                    cycle_invalidated = True
+                    break
                 try:
                     kapowarr.delete_file(mapping.kapowarr_file_id, authorized=True)
                 except (KapowarrAPIError, OSError, RuntimeError, ValueError):
@@ -1242,7 +1453,7 @@ class RetentionService:
             )
 
         # Exact-match reimport restoration (CV volume + CV issue + SHA-256 + account scope).
-        for mapping in mappings:
+        for mapping in () if cycle_invalidated else mappings:
             key = _candidate_key(mapping.library_id, mapping.relative_path)
             if key in duplicate_keys:
                 continue
@@ -1289,6 +1500,16 @@ class RetentionService:
                     file_digest,
                 ):
                     continue
+                reason = stale_cycle_reason()
+                if reason:
+                    review.append(
+                        {
+                            "library_id": mapping.library_id,
+                            "relative_path": mapping.relative_path,
+                            "reason": f"{reason}_before_restore",
+                        }
+                    )
+                    break
                 try:
                     kavita.restore(
                         mapping.kavita_series_id, mapping.kavita_chapter_id, authorized=True

@@ -6,6 +6,7 @@ must use the shared archive transaction for writes.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -144,6 +145,10 @@ class JobStore:
         self.path = self.directory / "core.sqlite3"
         self.archive_state = self.directory / "archive-state"
         self.clock = clock
+        self._settings_credential_reader: Callable[[sqlite3.Connection, str], str | None] | None = (
+            None
+        )
+        self._settings_external_secrets_configured = False
         if self.path.is_symlink():
             raise ValueError("Unsafe database path")
         with self._connect() as db:
@@ -219,7 +224,12 @@ class JobStore:
         return root
 
     def scan_library(
-        self, library_id: str, *, settle: float = 300, inspect: bool = False
+        self,
+        library_id: str,
+        *,
+        settle: float = 300,
+        inspect: bool = False,
+        return_items: bool = True,
     ) -> list[InventoryItem]:
         """Read-only files, persistent observations; no implicit jobs or mutations."""
         if not math.isfinite(settle) or settle < 0:
@@ -321,7 +331,36 @@ class JobStore:
                 WHERE library_id=? AND relative_path=?""",
                 [(library_id, relative) for relative in prior.keys() - seen],
             )
-        return self.inventory(library_id)
+        return self.inventory(library_id) if return_items else []
+
+    def inventory_batch(
+        self, library_id: str, relative_paths: list[str] | set[str] | tuple[str, ...]
+    ) -> dict[str, InventoryItem]:
+        """Load only a bounded batch of inventory rows for one library from SQLite."""
+        paths = list(dict.fromkeys(relative_paths))
+        if not paths:
+            return {}
+        result: dict[str, InventoryItem] = {}
+        with self._connect() as db:
+            for start in range(0, len(paths), 200):
+                chunk = paths[start : start + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = db.execute(
+                    f"SELECT * FROM inventory WHERE library_id=? "
+                    f"AND relative_path IN ({placeholders})",
+                    [library_id, *chunk],
+                ).fetchall()
+                for row in rows:
+                    item = InventoryItem(
+                        row["library_id"],
+                        row["relative_path"],
+                        row["status"],
+                        _fp(row["fingerprint"]) if row["fingerprint"] else None,
+                        row["digest"],
+                        row["reason"],
+                    )
+                    result[item.relative_path] = item
+        return result
 
     def inventory(self, library_id: str) -> list[InventoryItem]:
         with self._connect() as db:
@@ -433,6 +472,10 @@ class JobStore:
                         "library_id": library_id,
                         "library_root": str(root),
                         "confirmed_identities": identities,
+                        "integration_fingerprints": self._integration_fingerprints(
+                            db, current["settings"]
+                        ),
+                        "requires_credential_reader": self._settings_external_secrets_configured,
                     }
                     serialized_payload = _json(job_payload)
             if idempotency_key is not None:
@@ -510,6 +553,34 @@ class JobStore:
             "settings": config.model_dump(mode="json"),
         }
 
+    def _integration_fingerprints(
+        self, db: sqlite3.Connection, settings: Mapping[str, Any]
+    ) -> dict[str, str]:
+        fingerprints = {}
+        for name in ("kapowarr", "kavita"):
+            secret_key = f"{name}_api_key"
+            if self._settings_credential_reader is not None:
+                cred = self._settings_credential_reader(db, secret_key)
+            else:
+                row = db.execute(
+                    "SELECT value FROM setting_secrets WHERE name=?", (secret_key,)
+                ).fetchone()
+                cred = row["value"] if row else None
+            cred_hash = hashlib.sha256(cred.encode("utf-8")).hexdigest() if cred else ""
+            section = settings.get(name) or {}
+            payload = json.dumps(
+                {
+                    "integration": name,
+                    "url": section.get("url") or "",
+                    "confirmed_identity": section.get("confirmed_identity"),
+                    "cred_hash": cred_hash,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            fingerprints[name] = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return fingerprints
+
     def settings_pin_is_current(self, job: Job) -> bool:
         if job.mode != "write" or "__settings_pin" not in job.payload:
             return True
@@ -517,21 +588,43 @@ class JobStore:
         if not isinstance(pin, dict):
             return False
         with self._connect() as db:
+            db.execute("BEGIN")
             current = self._settings_snapshot(db)
             root = db.execute("SELECT root FROM libraries WHERE id=?", (job.library_id,)).fetchone()
-        identities = (
-            {
-                name: current["settings"][name]["confirmed_identity"]
-                for name in ("kapowarr", "kavita")
-                if current["settings"][name]["confirmed_identity"] is not None
-            }
-            if current
-            else {}
-        )
+            if not current or not root:
+                return False
+            # Revalidate integration identity status and credential fingerprints at publish time.
+            has_iv = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='integration_verifications'"
+            ).fetchone()
+            if has_iv is not None:
+                mismatched = db.execute(
+                    """SELECT integration FROM integration_verifications
+                    WHERE integration IN ('kapowarr', 'kavita')
+                    AND identity_status = 'mismatch' LIMIT 1"""
+                ).fetchone()
+                if mismatched is not None:
+                    return False
+            pinned_fps = pin.get("integration_fingerprints")
+            if not isinstance(pinned_fps, dict) or set(pinned_fps) != {"kapowarr", "kavita"}:
+                return False
+            if self._settings_credential_reader is None and (
+                pin.get("requires_credential_reader") or pin.get("external_integration_credentials")
+            ):
+                return False
+            try:
+                if pinned_fps != self._integration_fingerprints(db, current["settings"]):
+                    return False
+            except (OSError, ValueError, sqlite3.Error):
+                return False
+        identities = {
+            name: current["settings"][name]["confirmed_identity"]
+            for name in ("kapowarr", "kavita")
+            if current["settings"][name]["confirmed_identity"] is not None
+        }
         return bool(
-            current
-            and root
-            and current["revision"] == pin.get("revision")
+            current["revision"] == pin.get("revision")
             and current["settings"] == pin.get("settings")
             and identities == pin.get("confirmed_identities")
             and root["root"] == pin.get("library_root")
