@@ -130,6 +130,16 @@ export type RetentionReport = {
   history_records: number;
 };
 
+export class OpsRequestError extends Error {
+  readonly status: number;
+
+  constructor(status: number) {
+    super(`Operational request failed (${status})`);
+    this.name = 'OpsRequestError';
+    this.status = status;
+  }
+}
+
 export async function opsRequest<T>(
   token: string,
   path: string,
@@ -149,7 +159,7 @@ export async function opsRequest<T>(
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   if (!response.ok) {
-    throw new Error(`Operational request failed (${response.status})`);
+    throw new OpsRequestError(response.status);
   }
   return (await response.json()) as T;
 }

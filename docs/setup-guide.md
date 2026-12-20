@@ -132,6 +132,17 @@ sessions. It keeps settings, library state and existing automation keys. Keep
 the original token file until account recovery has been verified. Legacy
 compatibility cleanup is tracked in #122.
 
+**Rollback and database restore notes:**
+- **Image rollback:** Downgrading to a pre-enrollment image restores acceptance of
+  `/config/core/admin-token` as a bearer credential and ignores enrolled password
+  sessions and API keys. Rotate or remove `/config/core/admin-token` (or restrict
+  network access) before reopening a downgraded container.
+- **Database backup restore:** `core.sqlite3` stores enrolled credentials, active
+  sessions, and API key hashes. After restoring an older database snapshot, run
+  the password recovery command above (which signs out restored browser sessions)
+  and review/revoke any restored API keys under **Settings → Account** before
+  reopening access.
+
 ## 3. Library Mount & Path Mapping
 
 Different containers frequently mount the same host comic directory at different paths. ComicForge translates paths **relative to each configured library root** and rejects paths outside the root or overlapping roots across libraries.

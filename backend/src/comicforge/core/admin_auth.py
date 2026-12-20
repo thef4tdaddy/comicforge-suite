@@ -19,10 +19,15 @@ SESSION_SECONDS = 12 * 3600
 REMEMBER_SECONDS = 30 * 86400
 _WINDOW_SECONDS = 300
 _MAX_ATTEMPTS = 10
+_MAX_RATE_BUCKETS = 256
 
 
 def _digest(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _bucket_key(bucket: str) -> str:
+    return _digest(bucket)[:32]
 
 
 class RateLimited(Exception):
@@ -47,6 +52,9 @@ class AdminAuth:
             db.execute("""CREATE TABLE IF NOT EXISTS admin_login_limit (
                 id INTEGER PRIMARY KEY CHECK(id=1), started REAL NOT NULL, attempts INTEGER NOT NULL
             )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS admin_rate_limits (
+                bucket TEXT PRIMARY KEY, started REAL NOT NULL, attempts INTEGER NOT NULL
+            )""")
 
         if self.account() is None:
             admin_token(jobs.directory)
@@ -56,27 +64,53 @@ class AdminAuth:
             row = db.execute("SELECT username FROM admin_account WHERE id=1").fetchone()
         return row["username"] if row is not None else None
 
-    def _reserve_attempt(self) -> None:
+    def _reserve_attempt(self, bucket: str = "global") -> None:
         now = self.jobs.clock()
+        key = _bucket_key(bucket)
         with self.jobs._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT started,attempts FROM admin_login_limit WHERE id=1").fetchone()
-            if row is None or now - row["started"] >= _WINDOW_SECONDS or now < row["started"]:
-                db.execute("INSERT OR REPLACE INTO admin_login_limit VALUES (1,?,1)", (now,))
+            db.execute(
+                "DELETE FROM admin_rate_limits WHERE ? - started >= ? OR ? < started",
+                (now, _WINDOW_SECONDS, now),
+            )
+            row = db.execute(
+                "SELECT started,attempts FROM admin_rate_limits WHERE bucket=?", (key,)
+            ).fetchone()
+            if row is None:
+                count = db.execute("SELECT COUNT(*) FROM admin_rate_limits").fetchone()[0]
+                if count >= _MAX_RATE_BUCKETS:
+                    db.execute(
+                        """DELETE FROM admin_rate_limits WHERE bucket IN (
+                            SELECT bucket FROM admin_rate_limits ORDER BY started ASC LIMIT ?
+                        )""",
+                        (count - _MAX_RATE_BUCKETS + 1,),
+                    )
+                db.execute("INSERT INTO admin_rate_limits VALUES (?,?,1)", (key, now))
             elif row["attempts"] >= _MAX_ATTEMPTS:
                 raise RateLimited
             else:
-                db.execute("UPDATE admin_login_limit SET attempts=attempts+1 WHERE id=1")
+                db.execute(
+                    "UPDATE admin_rate_limits SET attempts=attempts+1 WHERE bucket=?", (key,)
+                )
 
-    def enroll(self, username: str, password: str, bootstrap: str) -> None:
+    def enroll(
+        self,
+        username: str,
+        password: str,
+        bootstrap: str,
+        remembered: bool = False,
+        *,
+        bucket: str = "global",
+    ) -> str:
         if self.account() is not None:
             raise FileExistsError
-        self._reserve_attempt()
+        self._reserve_attempt(bucket)
         if not token_matches(self.jobs.directory, bootstrap):
             raise PermissionError
         if secrets.compare_digest(password.encode("utf-8"), bootstrap.encode("utf-8")):
             raise ValueError("Choose a new password")
         encoded = _HASHER.hash(password)
+        key = _bucket_key(bucket)
         with self.jobs._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             result = db.execute(
@@ -84,7 +118,9 @@ class AdminAuth:
             )
             if result.rowcount != 1:
                 raise FileExistsError
-            db.execute("DELETE FROM admin_login_limit")
+            session_id = self._new_session(db, remembered)
+            db.execute("DELETE FROM admin_rate_limits WHERE bucket=?", (key,))
+        return session_id
 
     def _new_session(self, db, remembered: bool) -> str:
         secret = secrets.token_urlsafe(32)
@@ -100,8 +136,10 @@ class AdminAuth:
         )
         return secret
 
-    def login(self, username: str, password: str, remembered: bool) -> str:
-        self._reserve_attempt()
+    def login(
+        self, username: str, password: str, remembered: bool, *, bucket: str = "global"
+    ) -> str:
+        self._reserve_attempt(bucket)
         with self.jobs._connect() as db:
             row = db.execute(
                 "SELECT username,password_hash FROM admin_account WHERE id=1"
@@ -115,6 +153,7 @@ class AdminAuth:
             valid = False
         if not valid or username != row["username"]:
             raise PermissionError
+        key = _bucket_key(bucket)
         with self.jobs._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if (
@@ -123,7 +162,7 @@ class AdminAuth:
             ):
                 raise PermissionError
             secret = self._new_session(db, remembered)
-            db.execute("DELETE FROM admin_login_limit")
+            db.execute("DELETE FROM admin_rate_limits WHERE bucket=?", (key,))
         return secret
 
     def session(self, secret: str) -> bool:
@@ -144,7 +183,10 @@ class AdminAuth:
                 db.execute("DELETE FROM admin_sessions WHERE digest=?", (_digest(secret),))
 
     def change_password(self, session: str, old: str, new: str) -> tuple[str, bool]:
-        self._reserve_attempt()
+        if len(session) != 43:
+            raise PermissionError
+        pw_bucket = f"pw:{_digest(session)[:16]}"
+        self._reserve_attempt(pw_bucket)
         with self.jobs._connect() as db:
             row = db.execute(
                 """SELECT password_hash, remembered FROM admin_account JOIN admin_sessions
@@ -170,7 +212,7 @@ class AdminAuth:
             if result.rowcount != 1:
                 raise PermissionError
             db.execute("DELETE FROM admin_sessions")
-            db.execute("DELETE FROM admin_login_limit")
+            db.execute("DELETE FROM admin_rate_limits WHERE bucket=?", (_bucket_key(pw_bucket),))
             remembered = bool(row["remembered"])
             return self._new_session(db, remembered), remembered
 
@@ -199,20 +241,43 @@ class AdminAuth:
                 )
             ]
 
-    def create_key(self, label: str) -> str:
+    def create_key(self, label: str, *, session_id: str | None = None) -> str:
         secret = "cf_api_" + secrets.token_urlsafe(32)
+        now = self.jobs.clock()
         with self.jobs._connect() as db:
             db.execute("BEGIN IMMEDIATE")
+            if session_id is not None:
+                if (
+                    len(session_id) != 43
+                    or db.execute(
+                        "SELECT 1 FROM admin_sessions WHERE digest=? AND expires>?",
+                        (_digest(session_id), now),
+                    ).fetchone()
+                    is None
+                ):
+                    raise PermissionError
             if db.execute("SELECT COUNT(*) FROM admin_api_keys").fetchone()[0] >= 20:
                 raise ValueError("Revoke a key before creating another one")
             db.execute(
                 "INSERT INTO admin_api_keys VALUES (?,?,?,?)",
-                (secrets.token_hex(12), label, _digest(secret), self.jobs.clock()),
+                (secrets.token_hex(12), label, _digest(secret), now),
             )
         return secret
 
-    def revoke_key(self, key_id: str) -> None:
+    def revoke_key(self, key_id: str, *, session_id: str | None = None) -> None:
+        now = self.jobs.clock()
         with self.jobs._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if session_id is not None:
+                if (
+                    len(session_id) != 43
+                    or db.execute(
+                        "SELECT 1 FROM admin_sessions WHERE digest=? AND expires>?",
+                        (_digest(session_id), now),
+                    ).fetchone()
+                    is None
+                ):
+                    raise PermissionError
             db.execute("DELETE FROM admin_api_keys WHERE id=?", (key_id,))
 
     def recover_password(self, password: str) -> None:
@@ -223,7 +288,7 @@ class AdminAuth:
             db.execute("BEGIN IMMEDIATE")
             db.execute("UPDATE admin_account SET password_hash=? WHERE id=1", (encoded,))
             db.execute("DELETE FROM admin_sessions")
-            db.execute("DELETE FROM admin_login_limit")
+            db.execute("DELETE FROM admin_rate_limits")
 
 
 def main() -> None:

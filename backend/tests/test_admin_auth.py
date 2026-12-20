@@ -157,3 +157,49 @@ def test_password_change_recovery_and_rate_limit(tmp_path):
         ).status_code
         == 200
     )
+
+
+def test_rate_limit_isolates_callers_and_password_changes_and_binds_key_mutations(tmp_path):
+    now = [1000.0]
+    app = create_app(state_directory=tmp_path, clock=lambda: now[0])
+    auth = app.state.get_admin_auth()
+    bootstrap = (tmp_path / "admin-token").read_text(encoding="utf-8").strip()
+
+    # Enrollment atomically creates the session in one transaction.
+    session_id = auth.enroll("ed", PASSWORD, bootstrap, remembered=False, bucket="ip:10.0.0.1")
+    assert auth.session(session_id)
+
+    # An untrusted caller exhausting its own login budget does not block another caller
+    # or an authenticated password change.
+    for _ in range(10):
+        try:
+            auth.login("ed", "wrong passphrase", False, bucket="ip:198.51.100.9")
+        except PermissionError:
+            pass
+    try:
+        auth.login("ed", PASSWORD, False, bucket="ip:198.51.100.9")
+        raise AssertionError("Expected RateLimited for exhausted untrusted caller")
+    except Exception as exc:
+        assert type(exc).__name__ == "RateLimited"
+
+    other_session = auth.login("ed", PASSWORD, False, bucket="ip:10.0.0.2")
+    assert auth.session(other_session)
+    new_session, _ = auth.change_password(session_id, PASSWORD, "updated passphrase")
+    assert auth.session(new_session)
+
+    # Revoked session cannot commit API key creation or revocation.
+    key = auth.create_key("Automation", session_id=new_session)
+    assert auth.bearer(key)
+    key_id = auth.keys()[0]["id"]
+    auth.logout(new_session)
+    try:
+        auth.create_key("Should fail", session_id=new_session)
+        raise AssertionError("Expected PermissionError for revoked session")
+    except PermissionError:
+        pass
+    try:
+        auth.revoke_key(key_id, session_id=new_session)
+        raise AssertionError("Expected PermissionError for revoked session")
+    except PermissionError:
+        pass
+    assert auth.bearer(key)

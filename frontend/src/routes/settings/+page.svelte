@@ -659,8 +659,7 @@
   </nav>
   {#if settingsPage === 'Account'}
     <section class="surface"><AdminAccount /></section>
-  {/if}
-  {#if settingsPage === 'Libraries'}
+  {:else if settingsPage === 'Libraries'}
     <section class="surface">
       <h2>Libraries</h2>
       <p>
@@ -1138,7 +1137,7 @@
         </div>
       </div>
     </section>
-  {:else}
+  {:else if settingsPage === 'Import / export'}
     <section class="surface">
       <h2>Configuration import / export</h2>
       <p>

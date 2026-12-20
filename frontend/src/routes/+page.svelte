@@ -23,6 +23,7 @@
     type BackendStatus,
   } from '../lib/backend';
   import {
+    OpsRequestError,
     createNextRunTicker,
     formatArchivePlanningActivity,
     formatCyclePhase,
@@ -126,8 +127,16 @@
       dashboard = dash;
       nextRunTicker.update(dash.lifecycle);
       schedulePoll();
-    } catch {
+    } catch (error) {
       if (destroyed || reqGen !== getAuthGeneration() || !signedIn) {
+        return;
+      }
+      if (error instanceof OpsRequestError && error.status === 401) {
+        stopPolling();
+        nextRunTicker.stop();
+        signedIn = false;
+        dashboard = null;
+        notice = 'Your session expired. Sign in again.';
         return;
       }
       if (!silent) {

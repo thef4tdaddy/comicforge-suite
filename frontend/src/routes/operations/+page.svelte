@@ -8,6 +8,7 @@
     getAuthGeneration,
   } from '../../lib/auth';
   import {
+    OpsRequestError,
     formatTimestamp,
     sessionOpsRequest as opsRequest,
     type DashboardData,
@@ -135,8 +136,18 @@
       deliveries = delRes.deliveries;
       retention = retRes;
       schedulePoll();
-    } catch {
+    } catch (error) {
       if (destroyed || reqGen !== getAuthGeneration() || !signedIn) {
+        return;
+      }
+      if (error instanceof OpsRequestError && error.status === 401) {
+        stopPolling();
+        signedIn = false;
+        dashboard = null;
+        jobs = [];
+        deliveries = [];
+        retention = null;
+        notice = 'Your session expired. Sign in again.';
         return;
       }
       if (!silent) {

@@ -97,9 +97,14 @@ def _session_response(request: Request, session_id: str, remember: bool) -> JSON
     return result
 
 
-async def _authenticate(action, *args):
+def _caller_bucket(request: Request) -> str:
+    host = request.client.host if request.client and request.client.host else "unknown"
+    return f"ip:{host}"
+
+
+async def _authenticate(action, *args, **kwargs):
     try:
-        return await run_in_threadpool(action, *args)
+        return await run_in_threadpool(lambda: action(*args, **kwargs))
     except RateLimited:
         raise HTTPException(429, "Too many attempts. Wait five minutes and retry.") from None
     except PermissionError:
@@ -130,15 +135,25 @@ def admin_auth_router() -> APIRouter:
     async def enroll(request: Request):
         body = await _input(request, _Enroll)
         auth = _auth(request)
-        await _authenticate(auth.enroll, body.username, body.password, body.bootstrap)
-        session_id = await _authenticate(auth.login, body.username, body.password, body.remember)
+        session_id = await _authenticate(
+            auth.enroll,
+            body.username,
+            body.password,
+            body.bootstrap,
+            body.remember,
+            bucket=_caller_bucket(request),
+        )
         return _session_response(request, session_id, body.remember)
 
     @router.post("/login")
     async def login(request: Request):
         body = await _input(request, _Login)
         session_id = await _authenticate(
-            _auth(request).login, body.username, body.password, body.remember
+            _auth(request).login,
+            body.username,
+            body.password,
+            body.remember,
+            bucket=_caller_bucket(request),
         )
         return _session_response(request, session_id, body.remember)
 
@@ -172,9 +187,13 @@ def admin_auth_router() -> APIRouter:
     @router.post("/keys")
     async def create_key(request: Request):
         body = await _input(request, _Key)
-        _session(request)
+        session_id = _session(request)
         try:
-            key = _auth(request).create_key(body.label.strip() or "Automation")
+            key = _auth(request).create_key(
+                body.label.strip() or "Automation", session_id=session_id
+            )
+        except PermissionError:
+            raise HTTPException(401, "Sign in required") from None
         except ValueError:
             raise HTTPException(409, "Revoke an existing API key first") from None
         return _response({"key": key})
@@ -182,8 +201,11 @@ def admin_auth_router() -> APIRouter:
     @router.delete("/keys/{key_id}")
     def revoke_key(key_id: str, request: Request):
         _browser_action(request)
-        _session(request)
-        _auth(request).revoke_key(key_id)
+        session_id = _session(request)
+        try:
+            _auth(request).revoke_key(key_id, session_id=session_id)
+        except PermissionError:
+            raise HTTPException(401, "Sign in required") from None
         return _response({"revoked": True})
 
     return router
