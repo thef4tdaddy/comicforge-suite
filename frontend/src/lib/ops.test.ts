@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  OpsRequestError,
   createNextRunTicker,
   formatArchivePlanningActivity,
   formatCyclePhase,
@@ -30,22 +31,28 @@ describe('opsRequest', () => {
       method: 'GET',
       headers: {
         Authorization: 'Bearer admin-tok',
+        'X-ComicForge-Request': '1',
         Accept: 'application/json',
       },
       cache: 'no-store',
     });
   });
 
-  it('rejects unsuccessful responses', async () => {
+  it('rejects unsuccessful responses with status preserved', async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 401 });
-    await expect(
-      opsRequest(
+    let caught: unknown;
+    try {
+      await opsRequest(
         'bad',
         '/dashboard',
         'GET',
         fetchMock as unknown as typeof fetch,
-      ),
-    ).rejects.toThrow('401');
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(OpsRequestError);
+    expect((caught as OpsRequestError).status).toBe(401);
   });
 
   it('formats null timestamps cleanly', () => {

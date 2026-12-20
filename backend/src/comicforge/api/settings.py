@@ -14,8 +14,9 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
+from comicforge.api.auth import authorize_admin
 from comicforge.core.jobs import JobStore
-from comicforge.core.settings import SettingsConflict, SettingsStore, SettingsUpdate, token_matches
+from comicforge.core.settings import SettingsConflict, SettingsStore, SettingsUpdate
 
 logger = logging.getLogger("comicforge.settings")
 
@@ -46,12 +47,7 @@ def settings_router(
     def authorize(request: Request) -> SettingsStore:
         try:
             registry = store()
-            authorization = request.headers.get("authorization", "")
-            token = (
-                authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else ""
-            )
-            if not token_matches(registry.jobs.directory, token):
-                raise HTTPException(401, "Admin authorization required")
+            authorize_admin(request)
             return registry
         except (OSError, ValueError):
             raise HTTPException(503, "Settings storage unavailable") from None

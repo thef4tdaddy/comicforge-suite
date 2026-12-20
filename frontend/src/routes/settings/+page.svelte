@@ -1,20 +1,22 @@
 <script lang="ts">
+  import AdminSignIn from '../../lib/AdminSignIn.svelte';
+  import { accountRequest, adminActionHeaders } from '../../lib/session';
+  import AdminAccount from '../../lib/AdminAccount.svelte';
   const settingsPages = [
     'Libraries',
     'Processing',
     'Retention',
     'Integrations',
     'Import / export',
+    'Account',
   ] as const;
   let settingsPage = $state<(typeof settingsPages)[number]>('Libraries');
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy } from 'svelte';
   import {
     DEFAULT_DOCKER_WEBHOOK_BASE,
     buildWebhookEndpoint,
-    getAdminToken,
+    clearAdminToken,
     getAuthGeneration,
-    isAdminRequestCurrent,
-    setAdminToken,
   } from '../../lib/auth';
   import {
     confirmDetectedIdentity,
@@ -101,7 +103,7 @@
     forgelists: 'ForgeLists — Reading orders & CBL (planned)',
     forgesync: 'ForgeSync — Extended reader sync (planned)',
   };
-  let token = $state(getAdminToken());
+  let signedIn = $state(false);
   let data = $state<Snapshot | null>(null);
   let savedSettings = $state('');
   let pending = $state<Partial<Record<Credential, string | null>>>({});
@@ -155,13 +157,11 @@
   let destroyed = false;
 
   function captureSession() {
-    const requestToken = token;
     const generation = getAuthGeneration();
     return {
-      token: requestToken,
       generation,
       current: () =>
-        isAdminRequestCurrent(requestToken, generation, token, destroyed),
+        signedIn && !destroyed && generation === getAuthGeneration(),
     };
   }
 
@@ -177,7 +177,7 @@
     return fetch('/api/settings' + path, {
       method,
       headers: {
-        Authorization: 'Bearer ' + token,
+        ...adminActionHeaders,
         'Content-Type': 'application/json',
       },
       cache: 'no-store',
@@ -329,7 +329,7 @@
   }
 
   async function load() {
-    if (!token.trim()) return;
+    if (!signedIn) return;
     const session = captureSession();
     busy = true;
     notice = '';
@@ -339,7 +339,6 @@
       if (!response.ok) throw new Error('Could not unlock settings.');
       const snapshot = (await response.json()) as Snapshot;
       if (!session.current()) return;
-      if (!setAdminToken(session.token, session.generation)) return;
       data = snapshot;
       savedSettings = JSON.stringify(data.settings);
       pending = {};
@@ -351,18 +350,11 @@
     } catch {
       if (!session.current()) return;
       data = null;
-      notice =
-        'Could not unlock settings. Check the local admin token and backend.';
+      notice = 'Could not load settings. Check your session and backend.';
     } finally {
       if (session.current()) busy = false;
     }
   }
-
-  onMount(() => {
-    if (token) {
-      void load();
-    }
-  });
 
   function addLibrary() {
     if (!data || !libraryId.trim() || !libraryRoot.trim()) return;
@@ -595,6 +587,30 @@
       notice = 'Invalid settings export.';
     }
   }
+  async function lock() {
+    try {
+      await accountRequest('/logout', 'POST');
+    } catch {
+      notice = 'Could not sign out. Try again.';
+      return;
+    }
+    clearAdminToken();
+    data = null;
+    savedSettings = '';
+    signedIn = false;
+    revealedWebhookToken = null;
+    webhookStatus = null;
+    webhookNotice = '';
+    modalCredential = null;
+    modalValue = '';
+    confirmRotateWebhook = false;
+    busy = false;
+    pending = {};
+    volumeIds = {};
+    confirmedActions = '';
+    notice = '';
+  }
+
   function discardChanges() {
     if (!data || !savedSettings) return;
     data.settings = JSON.parse(savedSettings) as Config;
@@ -608,21 +624,13 @@
 <svelte:head><title>Settings · ComicForge</title></svelte:head>
 
 {#if !data}
-  <section class="surface">
-    <h2>Unlock configuration</h2>
-    <p>
-      Enter the local administrator token from the persistent state directory.
-      It is not saved in the browser.
-    </p>
-    <label>
-      Admin token <input
-        type="password"
-        bind:value={token}
-        disabled={busy}
-        autocomplete="off"
-      />
-    </label>
-    <button disabled={busy || !token} onclick={load}>Unlock</button>
+  <section class="surface" aria-label="Administrator sign-in">
+    <AdminSignIn
+      onSignedIn={() => {
+        signedIn = true;
+        void load();
+      }}
+    />
   </section>
 {:else}
   {#if !data.setup_complete}<p>
@@ -647,8 +655,11 @@
         {page}
       </button>
     {/each}
+    <button onclick={lock}>Sign out</button>
   </nav>
-  {#if settingsPage === 'Libraries'}
+  {#if settingsPage === 'Account'}
+    <section class="surface"><AdminAccount /></section>
+  {:else if settingsPage === 'Libraries'}
     <section class="surface">
       <h2>Libraries</h2>
       <p>
@@ -1126,7 +1137,7 @@
         </div>
       </div>
     </section>
-  {:else}
+  {:else if settingsPage === 'Import / export'}
     <section class="surface">
       <h2>Configuration import / export</h2>
       <p>
