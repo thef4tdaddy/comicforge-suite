@@ -164,6 +164,7 @@ class ForgeTagJobService:
                         "before_sha256": result.before_sha256,
                         "backup": result.backup.name,
                         "backup_sha256": result.backup_sha256,
+                        "changed_fields": [field for field, _, _ in plan.changes],
                     },
                 )
 

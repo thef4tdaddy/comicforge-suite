@@ -7,6 +7,8 @@ This guide walks through deploying ComicForge with Docker Compose, unlocking the
 
 ---
 
+For an ordered test plan before replacing Kapowarr-Tagger, see the [Cerebro parity acceptance guide](cerebro-parity-acceptance.md).
+
 ## 1. Docker & Docker Compose Quickstart
 
 ComicForge ships as a single multi-architecture container (`linux/amd64` and `linux/arm64`) that serves both the Svelte web UI and the FastAPI backend on port `8000`.

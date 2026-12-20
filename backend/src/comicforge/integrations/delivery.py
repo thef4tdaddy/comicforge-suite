@@ -30,6 +30,7 @@ DeliveryState = Literal["pending_verification", "eligible", "accepted", "failed"
 RefreshState = Literal["not_checked", "accepted", "library_scan_requested", "verified"]
 
 _ADDITIVE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("dismissed_at", "REAL"),
     ("grouping_changed", "INTEGER NOT NULL DEFAULT 0"),
     ("expected_series", "TEXT"),
     ("expected_issue", "TEXT"),
@@ -95,6 +96,7 @@ class DeliveryRecord:
     created: float
     updated: float
     accepted_at: float | None
+    dismissed_at: float | None = None
     grouping_changed: bool = False
     expected_series: str | None = None
     expected_issue: str | None = None
@@ -397,7 +399,7 @@ class ExternalDeliveryService:
         with self.jobs._connect() as db:
             rows = db.execute(
                 """SELECT * FROM external_deliveries
-                WHERE state='eligible' AND next_attempt_at<=?
+                WHERE dismissed_at IS NULL AND state='eligible' AND next_attempt_at<=?
                 ORDER BY created, id""",
                 (now,),
             ).fetchall()
@@ -524,7 +526,8 @@ class ExternalDeliveryService:
         with self.jobs._connect() as db:
             rows = db.execute(
                 """SELECT * FROM external_deliveries
-                WHERE adapter='kavita_scan'
+                WHERE dismissed_at IS NULL
+                  AND adapter='kavita_scan'
                   AND state='accepted'
                   AND grouping_changed=1
                   AND refresh_state IN ('accepted', 'library_scan_requested')
@@ -686,7 +689,8 @@ class ExternalDeliveryService:
         with self.jobs._connect() as db:
             row = db.execute(
                 """SELECT 1 FROM external_deliveries
-                WHERE adapter='kavita_scan'
+                WHERE dismissed_at IS NULL
+                  AND adapter='kavita_scan'
                   AND state='accepted'
                   AND refresh_state='library_scan_requested'
                   AND endpoint_url=?
@@ -770,7 +774,7 @@ class ExternalDeliveryService:
             ).fetchone()
             if row is None:
                 raise KeyError("Unknown delivery")
-            if row["state"] not in ("failed", "review"):
+            if row["dismissed_at"] is not None or row["state"] not in ("failed", "review"):
                 raise ValueError("Only failed or review deliveries can be retried")
             endpoint_url = row["endpoint_url"]
             confirmed_identity = row["confirmed_identity"]
@@ -795,6 +799,20 @@ class ExternalDeliveryService:
             ).fetchone()
         return self._record(updated)
 
+    def dismiss(self, delivery_ids: list[str]) -> int:
+        """Stop tracking selected failed or held requests while retaining their history."""
+        if not 1 <= len(delivery_ids) <= 100:
+            raise ValueError("Select between 1 and 100 deliveries")
+        now = self._clock()
+        with self.jobs._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            cursor = db.executemany(
+                """UPDATE external_deliveries SET dismissed_at=?, updated=?
+                WHERE id=? AND dismissed_at IS NULL AND state IN ('failed','review')""",
+                [(now, now, delivery_id) for delivery_id in delivery_ids],
+            )
+            return cursor.rowcount
+
     def list_deliveries(
         self, *, state: DeliveryState | None = None, limit: int = 100
     ) -> list[DeliveryRecord]:
@@ -809,7 +827,9 @@ class ExternalDeliveryService:
                 ).fetchall()
             else:
                 rows = db.execute(
-                    "SELECT * FROM external_deliveries ORDER BY created, id LIMIT ?", (limit,)
+                    """SELECT * FROM external_deliveries
+                    ORDER BY dismissed_at IS NOT NULL, created, id LIMIT ?""",
+                    (limit,),
                 ).fetchall()
         return [self._record(row) for row in rows]
 
@@ -821,7 +841,8 @@ class ExternalDeliveryService:
                 (row["adapter"], row["state"]): row["n"]
                 for row in db.execute(
                     """SELECT adapter, state, COUNT(*) AS n
-                    FROM external_deliveries GROUP BY adapter, state"""
+                    FROM external_deliveries WHERE dismissed_at IS NULL
+                    GROUP BY adapter, state"""
                 ).fetchall()
             }
         result: dict[str, Any] = {}
@@ -925,6 +946,7 @@ class ExternalDeliveryService:
             created=row["created"],
             updated=row["updated"],
             accepted_at=row["accepted_at"],
+            dismissed_at=row["dismissed_at"],
             grouping_changed=bool(row["grouping_changed"]),
             expected_series=row["expected_series"],
             expected_issue=row["expected_issue"],

@@ -3,6 +3,11 @@
  * localStorage, sessionStorage, or cookies) plus webhook endpoint & polling helpers.
  */
 
+import { readonly, writable } from 'svelte/store';
+
+const unlocked = writable(false);
+export const adminUnlocked = readonly(unlocked);
+
 let inMemoryAdminToken = '';
 let authGeneration = 0;
 
@@ -31,6 +36,7 @@ export function setAdminToken(
     return false;
   }
   inMemoryAdminToken = token.trim();
+  unlocked.set(Boolean(inMemoryAdminToken));
   return true;
 }
 
@@ -48,6 +54,7 @@ export function isAdminRequestCurrent(
 export function clearAdminToken(): void {
   authGeneration += 1;
   inMemoryAdminToken = '';
+  unlocked.set(false);
 }
 
 export function buildWebhookEndpoint(baseUrl: string, token: string): string {

@@ -253,6 +253,7 @@ class KapowarrReconciler:
         stopping: Callable[[], bool] | None = None,
         on_progress: Callable[[int, int], None] | None = None,
         on_phase_progress: Callable[[str, int, int, int], None] | None = None,
+        on_archive_activity: Callable[[bool], None] | None = None,
     ) -> ReconciliationReport:
         settings_snapshot = self.settings.snapshot()
         config = settings_snapshot["settings"]
@@ -309,6 +310,7 @@ class KapowarrReconciler:
                 batches_processed=batches_processed,
                 stopping=stopping,
                 on_phase_progress=on_phase_progress,
+                on_archive_activity=on_archive_activity,
             )
         except (archive.InspectionCancelled, _SnapshotError) as error:
             reason = (
@@ -686,6 +688,7 @@ class KapowarrReconciler:
         batches_processed: int = 0,
         stopping: Callable[[], bool] | None = None,
         on_phase_progress: Callable[[str, int, int, int], None] | None = None,
+        on_archive_activity: Callable[[bool], None] | None = None,
     ) -> ReconciliationReport:
         self._record_buffer = []
         try:
@@ -698,6 +701,7 @@ class KapowarrReconciler:
                 batches_processed=batches_processed,
                 stopping=stopping,
                 on_phase_progress=on_phase_progress,
+                on_archive_activity=on_archive_activity,
             )
         finally:
             self._record_buffer = None
@@ -892,6 +896,7 @@ class KapowarrReconciler:
         batches_processed: int = 0,
         stopping: Callable[[], bool] | None = None,
         on_phase_progress: Callable[[str, int, int, int], None] | None = None,
+        on_archive_activity: Callable[[bool], None] | None = None,
     ) -> ReconciliationReport:
         total_volumes = len(volume_ids)
         policy_key = _validation_policy_key(config)
@@ -1200,6 +1205,7 @@ class KapowarrReconciler:
                                 if on_phase_progress is not None
                                 else None
                             ),
+                            on_archive_activity=on_archive_activity,
                         )
                     }
 

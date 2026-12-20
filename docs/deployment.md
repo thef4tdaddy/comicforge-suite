@@ -84,6 +84,18 @@ never assume that an older binary can safely read a newer schema. Backing up
 configuration/state does not back up comic-library files. Verify the library
 separately, and do not roll back while a writer is active.
 
+## Container log levels
+
+The published `preview` and `preview-sha-*` images default to `DEBUG`,
+including reconciliation batch progress. Stable release images, including
+`latest`, and ordinary Docker builds default to `INFO`. Normal logs include
+startup configuration, cycle summaries, processing pauses, delivery outcomes
+and errors. Successful health probes and dashboard polling remain quiet.
+
+To override either default, set `COMICFORGE_LOG_LEVEL` in the container's
+environment (for example, `INFO` to quiet a preview instance or `DEBUG` to
+diagnose a stable instance).
+
 ## Release workflow
 
 1. Prepare and review a semantic-version tag on `main`.

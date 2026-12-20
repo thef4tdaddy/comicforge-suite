@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from comicforge.core.operations import OperationsService
@@ -129,6 +129,13 @@ def operations_router(get_ops: Callable[[], OperationsService]) -> APIRouter:
                 409,
                 "Metadata rollback requires an eligible completed CBZ write and settled source",
             ) from None
+
+    @router.post("/deliveries/dismiss")
+    def dismiss_deliveries(
+        request: Request, delivery_ids: list[str] = Body(min_length=1, max_length=100)
+    ):
+        ops = authorize(request)
+        return response({"dismissed": ops.deliveries.dismiss(delivery_ids)})
 
     @router.post("/deliveries/{delivery_id}/retry")
     def retry_delivery(delivery_id: str, request: Request, rebind: bool = False):
