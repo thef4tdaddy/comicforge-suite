@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [ "$#" -lt 1 ]; then
-  echo "usage: $0 OCI_ARCHIVE_PATH [OCI_ARCHIVE_PATH ...]" >&2
+  echo "usage: $0 OCI_LAYOUT_DIR [OCI_LAYOUT_DIR ...]" >&2
   exit 1
 fi
 
@@ -27,19 +27,21 @@ chmod +x "$TRIVY_BIN"
 echo "=== Confirming Trivy binary execution ==="
 "$TRIVY_BIN" --version
 
-for archive in "$@"; do
-  test -s "$archive"
-  echo "=== [Informational] Scanning all HIGH/CRITICAL findings (including unfixed): ${archive} ==="
+for layout_dir in "$@"; do
+  test -d "$layout_dir"
+  test -f "$layout_dir/oci-layout"
+  test -f "$layout_dir/index.json"
+  echo "=== [Informational] Scanning all HIGH/CRITICAL findings (including unfixed): ${layout_dir} ==="
   "$TRIVY_BIN" image \
-    --input "$archive" \
+    --input "$layout_dir" \
     --format table \
     --vuln-type os,library \
     --severity CRITICAL,HIGH \
     --exit-code 0
 
-  echo "=== [Fail-closed gate] Scanning fixable HIGH/CRITICAL findings: ${archive} ==="
+  echo "=== [Fail-closed gate] Scanning fixable HIGH/CRITICAL findings: ${layout_dir} ==="
   "$TRIVY_BIN" image \
-    --input "$archive" \
+    --input "$layout_dir" \
     --format table \
     --vuln-type os,library \
     --severity CRITICAL,HIGH \

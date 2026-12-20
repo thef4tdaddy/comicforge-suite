@@ -45,25 +45,30 @@ runs:
         mkdir -p /tmp/comicforge-oci
         tar -xf /tmp/comicforge-oci.tar -C /tmp/comicforge-oci
         python .github/scripts/oci_digest.py /tmp/comicforge-oci "$GITHUB_OUTPUT"
-    - name: Export exact per-platform OCI archives and load into Docker
+    - name: Export and verify per-platform OCI layout directories and load into Docker
       shell: bash
+      env:
+        AMD64_CONFIG: ${{ steps.oci.outputs.amd64_config_digest }}
+        ARM64_CONFIG: ${{ steps.oci.outputs.arm64_config_digest }}
       run: |
         for arch in amd64 arm64; do
-          rm -f "/tmp/comicforge-${arch}.tar"
+          rm -rf "/tmp/comicforge-oci-${arch}"
           skopeo copy \
             --override-arch "$arch" \
             --override-os linux \
             oci:/tmp/comicforge-oci \
-            "oci-archive:/tmp/comicforge-${arch}.tar"
+            "oci:/tmp/comicforge-oci-${arch}"
           skopeo copy \
             --override-arch "$arch" \
             --override-os linux \
             oci:/tmp/comicforge-oci \
             "docker-daemon:comicforge:smoke-${arch}"
         done
-    - name: Scan both exact platform OCI archives with pinned Trivy
+        python .github/scripts/oci_digest.py --single-platform /tmp/comicforge-oci-amd64 "$AMD64_CONFIG"
+        python .github/scripts/oci_digest.py --single-platform /tmp/comicforge-oci-arm64 "$ARM64_CONFIG"
+    - name: Scan both exact platform OCI layout directories with pinned Trivy
       shell: bash
-      run: .github/scripts/scan_oci_images.sh /tmp/comicforge-amd64.tar /tmp/comicforge-arm64.tar
+      run: .github/scripts/scan_oci_images.sh /tmp/comicforge-oci-amd64 /tmp/comicforge-oci-arm64
     - name: Verify runtime composition and run isolated smoke tests (linux/amd64 and linux/arm64)
       shell: bash
       env:

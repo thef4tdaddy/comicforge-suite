@@ -15,9 +15,40 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
+
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+NOT_FOUND_MARKERS = (
+    "manifest unknown",
+    "name unknown",
+    "not found",
+    "404 not found",
+)
+
+
+def parse_inspect_result(
+    tag: str, returncode: int, stdout: str, stderr: str
+) -> str | None:
+    """Return verified digest if present, None ONLY on confirmed absence, else fail closed."""
+    if returncode == 0:
+        digest = stdout.strip()
+        if not DIGEST_RE.fullmatch(digest):
+            raise RuntimeError(
+                f"Registry inspect for {tag} returned invalid digest: {digest!r}"
+            )
+        return digest
+    lowered = stderr.lower()
+    if any(marker in lowered for marker in NOT_FOUND_MARKERS):
+        return None
+    detail = (
+        stderr.strip().splitlines()[-1] if stderr.strip() else f"exit code {returncode}"
+    )
+    raise RuntimeError(
+        f"Registry inspect failed for {tag} (refusing to assume absent): {detail}"
+    )
 
 
 def _default_inspect_digest(tag: str) -> str | None:
@@ -35,10 +66,7 @@ def _default_inspect_digest(tag: str) -> str | None:
         text=True,
         check=False,
     )
-    if proc.returncode != 0:
-        return None
-    digest = proc.stdout.strip()
-    return digest or None
+    return parse_inspect_result(tag, proc.returncode, proc.stdout, proc.stderr)
 
 
 def _default_copy_oci(oci_dir: Path, tag: str, authfile: Path) -> None:

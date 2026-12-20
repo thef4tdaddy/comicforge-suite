@@ -120,9 +120,11 @@ All three container workflows (`container-validation.yml`, `container-preview.ym
    and layer blob.
 3. **Dual-architecture pinned Trivy vulnerability scan:** `.github/scripts/scan_oci_images.sh`
    downloads Trivy `v0.77.0`, verifies its SHA-256 checksum, confirms `trivy --version` executes,
-   and scans **both** exact per-platform OCI archives (`linux/amd64` and `linux/arm64`). Unfixed
-   `HIGH`/`CRITICAL` findings are printed separately for visibility, while fixable `HIGH`/`CRITICAL`
-   OS or library vulnerabilities fail the build closed (`--ignore-unfixed --exit-code 1`).
+   and scans **both** exact per-platform OCI layout directories (`/tmp/comicforge-oci-amd64` and
+   `/tmp/comicforge-oci-arm64`), each verified against the original platform config/layer digests
+   via `.github/scripts/oci_digest.py --single-platform`. Unfixed `HIGH`/`CRITICAL` findings are
+   printed separately for visibility, while fixable `HIGH`/`CRITICAL` OS or library
+   vulnerabilities fail the build closed (`--ignore-unfixed --exit-code 1`).
 4. **Dual-architecture isolated smoke tests & hygiene checks:** `skopeo` loads both `linux/amd64`
    and `linux/arm64` (tested under QEMU) into Docker, verifies each loaded image's `.Id` matches
    the exact OCI config digest, and runs `.github/scripts/verify_container_image.sh` to check:

@@ -275,8 +275,10 @@ def test_shared_validate_action_scans_and_smokes_both_architectures_without_push
     assert "push: false" in action
     assert "outputs: type=oci,dest=/tmp/comicforge-oci.tar" in action
     assert "oci_digest.py" in action
+    assert "--single-platform /tmp/comicforge-oci-amd64" in action
+    assert "--single-platform /tmp/comicforge-oci-arm64" in action
     assert (
-        "scan_oci_images.sh /tmp/comicforge-amd64.tar /tmp/comicforge-arm64.tar"
+        "scan_oci_images.sh /tmp/comicforge-oci-amd64 /tmp/comicforge-oci-arm64"
         in action
     )
     assert "verify_container_image.sh comicforge:smoke-amd64 linux/amd64" in action
@@ -325,8 +327,8 @@ def test_backend_and_frontend_workflows_use_distinct_concurrency_and_verify_comm
 
     assert "workflow_call:" in backend
     assert "workflow_call:" in frontend
-    assert "group: backend-ci-" in backend
-    assert "group: frontend-ci-" in frontend
+    assert "group: ${{ github.workflow }}-backend-ci-" in backend
+    assert "group: ${{ github.workflow }}-frontend-ci-" in frontend
     assert "git rev-parse HEAD" in backend
     assert "git rev-parse HEAD" in frontend
 
@@ -410,3 +412,101 @@ def test_scan_and_smoke_scripts_pin_trivy_and_check_503_readiness() -> None:
         'test "$UNHEALTHY_CODE" = "503"',
     ):
         assert expected in smoke_script
+
+
+def test_verify_single_platform_layout_checks_config_digest_and_blobs(
+    tmp_path: Path,
+) -> None:
+    layout = tmp_path / "oci-amd64"
+    blobs = layout / "blobs" / "sha256"
+    blobs.mkdir(parents=True)
+    (layout / "oci-layout").write_text(
+        json.dumps({"imageLayoutVersion": "1.0.0"}), encoding="utf-8"
+    )
+    layer_desc = _write_blob(blobs, b"amd64-layer")
+    config_desc = _write_blob(
+        blobs, json.dumps({"os": "linux", "architecture": "amd64"}).encode()
+    )
+    manifest_bytes = json.dumps(
+        {"schemaVersion": 2, "config": config_desc, "layers": [layer_desc]}
+    ).encode()
+    manifest_desc = _write_blob(blobs, manifest_bytes)
+    (layout / "index.json").write_text(
+        json.dumps({"schemaVersion": 2, "manifests": [manifest_desc]}),
+        encoding="utf-8",
+    )
+
+    m_digest, c_digest = oci_digest.verify_single_platform_layout(
+        layout, expected_config_digest=config_desc["digest"]
+    )
+    assert m_digest == manifest_desc["digest"]
+    assert c_digest == config_desc["digest"]
+
+    with pytest.raises(ValueError, match="config digest mismatch"):
+        oci_digest.verify_single_platform_layout(
+            layout, expected_config_digest="sha256:" + "9" * 64
+        )
+
+
+@pytest.mark.parametrize(
+    ("stderr",),
+    [
+        ("ERROR: ghcr.io/o/r:1.0.0: not found",),
+        ("manifest unknown: manifest unknown",),
+        ("HTTP 404 Not Found",),
+    ],
+)
+def test_parse_inspect_result_returns_none_only_on_confirmed_absence(
+    stderr: str,
+) -> None:
+    assert (
+        publish_oci_tags.parse_inspect_result("ghcr.io/o/r:1.0.0", 1, "", stderr)
+        is None
+    )
+
+
+def test_parse_inspect_result_validates_digest_and_fails_closed_on_errors(
+    tmp_path: Path,
+) -> None:
+    valid = "sha256:" + "a" * 64
+    assert (
+        publish_oci_tags.parse_inspect_result("ghcr.io/o/r:1.0.0", 0, valid + "\n", "")
+        == valid
+    )
+
+    # Empty or malformed stdout on exit 0 must fail closed.
+    with pytest.raises(RuntimeError, match="invalid digest"):
+        publish_oci_tags.parse_inspect_result("ghcr.io/o/r:1.0.0", 0, "", "")
+
+    # Auth, network, rate-limit, or unexpected errors must fail closed (never return None).
+    for err_stderr in (
+        "ERROR: unauthorized: authentication required",
+        "ERROR: dial tcp: i/o timeout",
+        "ERROR: 429 Too Many Requests",
+        "ERROR: internal server error",
+        "",
+    ):
+        with pytest.raises(RuntimeError, match="refusing to assume absent"):
+            publish_oci_tags.parse_inspect_result(
+                "ghcr.io/o/r:1.0.0", 1, "", err_stderr
+            )
+
+    # Confirm publish_tags aborts without touching mutable tags when inspect fails.
+    pushed: list[str] = []
+
+    def failing_inspect(tag: str) -> str | None:
+        return publish_oci_tags.parse_inspect_result(
+            tag, 1, "", "ERROR: unauthorized: authentication required"
+        )
+
+    with pytest.raises(RuntimeError, match="refusing to assume absent"):
+        publish_oci_tags.publish_tags(
+            oci_dir=tmp_path,
+            expected_digest=valid,
+            immutable_tags=["ghcr.io/o/r:1.0.0"],
+            mutable_tags=["ghcr.io/o/r:latest"],
+            authfile=tmp_path / "config.json",
+            inspect_digest=failing_inspect,
+            copy_oci=lambda _o, t, _a: pushed.append(t),
+        )
+    assert pushed == []

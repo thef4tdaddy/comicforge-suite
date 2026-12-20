@@ -111,9 +111,75 @@ def inspect_oci_layout(
     return index_digest, platform_manifests
 
 
+def verify_single_platform_layout(
+    layout_dir: Path,
+    *,
+    expected_config_digest: str,
+) -> tuple[str, str]:
+    """Verify a single-platform OCI layout directory and confirm its config digest matches."""
+    oci_layout_path = layout_dir / "oci-layout"
+    if not oci_layout_path.is_file():
+        raise ValueError(f"Missing oci-layout file in {layout_dir}")
+    oci_layout = json.loads(oci_layout_path.read_text(encoding="utf-8"))
+    if oci_layout.get("imageLayoutVersion") != "1.0.0":
+        raise ValueError(
+            f"Unsupported OCI layout version: {oci_layout.get('imageLayoutVersion')}"
+        )
+
+    index_path = layout_dir / "index.json"
+    if not index_path.is_file():
+        raise ValueError(f"Missing index.json in {layout_dir}")
+    root_index = json.loads(index_path.read_text(encoding="utf-8"))
+    manifests = root_index.get("manifests")
+    if not isinstance(manifests, list) or len(manifests) != 1:
+        raise ValueError(f"Expected exactly 1 manifest in {layout_dir}/index.json")
+
+    entry = manifests[0]
+    manifest_bytes = _verify_blob(layout_dir, entry, "platform manifest")
+    manifest_doc = json.loads(manifest_bytes.decode("utf-8"))
+
+    config_desc = manifest_doc.get("config")
+    if not isinstance(config_desc, dict):
+        raise TypeError(f"Missing config descriptor in {layout_dir}")
+    _verify_blob(layout_dir, config_desc, "platform config")
+    if config_desc["digest"] != expected_config_digest:
+        raise ValueError(
+            f"Platform config digest mismatch in {layout_dir}: "
+            f"got {config_desc['digest']}, expected {expected_config_digest}"
+        )
+
+    layers = manifest_doc.get("layers")
+    if not isinstance(layers, list) or not layers:
+        raise ValueError(f"Missing layers in {layout_dir}")
+    for idx, layer_desc in enumerate(layers):
+        if not isinstance(layer_desc, dict):
+            raise TypeError(f"Invalid layer descriptor #{idx} in {layout_dir}")
+        _verify_blob(layout_dir, layer_desc, f"platform layer[{idx}]")
+
+    return entry["digest"], config_desc["digest"]
+
+
 def main() -> None:
+    if len(sys.argv) == 4 and sys.argv[1] == "--single-platform":
+        layout_dir = Path(sys.argv[2])
+        expected_config = sys.argv[3]
+        try:
+            manifest_digest, config_digest = verify_single_platform_layout(
+                layout_dir, expected_config_digest=expected_config
+            )
+        except (OSError, TypeError, ValueError, json.JSONDecodeError) as error:
+            raise SystemExit(str(error)) from error
+        print(
+            f"Verified single-platform OCI layout {layout_dir}: "
+            f"manifest={manifest_digest} config={config_digest}"
+        )
+        return
+
     if len(sys.argv) not in (2, 3):
-        raise SystemExit("usage: oci_digest.py LAYOUT_DIR [GITHUB_OUTPUT]")
+        raise SystemExit(
+            "usage: oci_digest.py LAYOUT_DIR [GITHUB_OUTPUT] | "
+            "oci_digest.py --single-platform LAYOUT_DIR EXPECTED_CONFIG_DIGEST"
+        )
 
     layout_dir = Path(sys.argv[1])
     output_path = Path(sys.argv[2]) if len(sys.argv) == 3 else None
