@@ -1,0 +1,31 @@
+name: Repository tooling CI
+
+on:
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - '.github/scripts/repository_automation.py'
+      - '.github/label-rules.json'
+      - '.github/workflows/area-labeler.yml'
+      - '.github/workflows/repository-tooling-ci.yml'
+      - 'tests/test_repository_automation.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Select Git object format
+        shell: bash
+        run: |
+          if [[ ${#GITHUB_SHA} == 64 ]]; then
+            echo 'GIT_DEFAULT_HASH=sha256' >> "$GITHUB_ENV"
+          fi
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Test repository automation
+        run: python3 -m unittest discover -s tests -p test_repository_automation.py

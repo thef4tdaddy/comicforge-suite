@@ -1,6 +1,12 @@
 name: Build and validate runtime container
 description: Build multi-arch OCI layout once, verify all blobs/digests, scan both platforms with pinned Trivy, and run isolated smoke checks.
 
+inputs:
+  build-args:
+    description: Optional newline-separated Docker build-args for the multi-arch build
+    required: false
+    default: ""
+
 outputs:
   digest:
     description: Verified multi-arch OCI image index digest
@@ -35,6 +41,7 @@ runs:
       with:
         context: .
         platforms: linux/amd64,linux/arm64
+        build-args: ${{ inputs.build-args }}
         push: false
         outputs: type=oci,dest=/tmp/comicforge-oci.tar
     - name: Verify multi-architecture OCI layout, manifests, configs, and layers

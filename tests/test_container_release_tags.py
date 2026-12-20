@@ -510,3 +510,14 @@ def test_parse_inspect_result_validates_digest_and_fails_closed_on_errors(
             copy_oci=lambda _o, t, _a: pushed.append(t),
         )
     assert pushed == []
+
+
+def test_container_logging_defaults_follow_published_channel() -> None:
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    preview = (WORKFLOWS / "container-preview.yml").read_text(encoding="utf-8")
+    release = (WORKFLOWS / "container-release.yml").read_text(encoding="utf-8")
+
+    assert "ARG COMICFORGE_DEFAULT_LOG_LEVEL=INFO" in dockerfile
+    assert "ENV COMICFORGE_LOG_LEVEL=${COMICFORGE_DEFAULT_LOG_LEVEL}" in dockerfile
+    assert "COMICFORGE_DEFAULT_LOG_LEVEL=DEBUG" in preview
+    assert "COMICFORGE_DEFAULT_LOG_LEVEL=INFO" in release

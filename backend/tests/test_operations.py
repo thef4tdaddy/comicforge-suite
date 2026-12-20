@@ -131,6 +131,21 @@ def test_ops_auth_redaction_report_counts_and_actions(tmp_path):
     retried = api.post(f"/api/ops/deliveries/{rec.id}/retry", headers=headers)
     assert retried.status_code == 200 and retried.json()["state"] == "eligible"
 
+    # Bulk dismissal is authenticated, idempotent, and excludes active rows.
+    held = ops.deliveries.record_intent("kavita_scan", "comics", "Series B", job_id="j2")
+    with ops.jobs._connect() as db:
+        db.execute("UPDATE external_deliveries SET state='review' WHERE id=?", (held.id,))
+    dismiss = "/api/ops/deliveries/dismiss"
+    assert api.post(dismiss, json=[held.id]).status_code == 401
+    assert api.post(dismiss, headers=headers, json=[held.id, rec.id]).json() == {"dismissed": 1}
+    assert api.post(dismiss, headers=headers, json=[held.id]).json() == {"dismissed": 0}
+    assert api.post(f"/api/ops/deliveries/{held.id}/retry", headers=headers).status_code == 409
+    assert ops.deliveries.connection_status()["kavita"]["review"] == 0
+    reopened = ExternalDeliveryService(ops.jobs, ops.settings)
+    records = {item.id: item for item in reopened.list_deliveries()}
+    assert records[held.id].dismissed_at is not None
+    assert records[rec.id].state == "eligible" and records[rec.id].dismissed_at is None
+
     # Unauthenticated /api/health stays minimal and free of private details.
     health = api.get("/api/health")
     assert health.status_code == 200 and set(health.json()) == {"status"}
@@ -289,3 +304,37 @@ def test_ops_metadata_rollback_and_review_retry_safety(tmp_path):
     assert retry_resp.status_code == 200
     assert retry_resp.json()["reconcile_queued"] is True
     assert ops.jobs.get(recoverable.id).status == "cancelled"
+
+
+def test_public_job_exposes_title_issue_and_timestamps(tmp_path):
+    root = tmp_path / "comics"
+    book = root / "Saga (2012)" / "Saga 001 (2012).cbz"
+    make_cbz(book)
+    state = tmp_path / "state"
+    app = create_app(state_directory=state)
+    ops = app.state.get_ops()
+    ops.jobs.register_library("comics", root)
+    ops.jobs.scan_library("comics", settle=0)
+
+    preview_job = ops.jobs.enqueue(
+        "comics",
+        "Saga (2012)/Saga 001 (2012).cbz",
+        "forgetag.reconcile_preview",
+        {"volume": {"title": "Saga"}, "issue": {"issue_number": "1"}},
+    )
+    fallback_job = ops.jobs.enqueue(
+        "comics",
+        "Saga (2012)/Saga 001 (2012).cbz",
+        "forgetag.rollback",
+        {},
+    )
+
+    by_id = {item["id"]: item for item in ops.list_jobs()}
+    assert by_id[preview_job.id]["title"] == "Saga"
+    assert by_id[preview_job.id]["issue_number"] == "1"
+    assert isinstance(by_id[preview_job.id]["created_at"], float)
+    assert isinstance(by_id[preview_job.id]["updated_at"], float)
+
+    assert by_id[fallback_job.id]["title"] is None
+    assert by_id[fallback_job.id]["issue_number"] is None
+    assert isinstance(by_id[fallback_job.id]["created_at"], float)

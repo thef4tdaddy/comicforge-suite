@@ -21,7 +21,13 @@ LABEL org.opencontainers.image.title="ComicForge" \
       org.opencontainers.image.source="https://github.com/thef4tdaddy/comicforge-suite" \
       org.opencontainers.image.licenses="PolyForm-Noncommercial-1.0.0"
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
+ARG COMICFORGE_DEFAULT_LOG_LEVEL=INFO
+ARG COMICFORGE_BUILD_REVISION
+ARG COMICFORGE_BUILD_CHANNEL=local
+ENV COMICFORGE_LOG_LEVEL=${COMICFORGE_DEFAULT_LOG_LEVEL} \
+    PYTHONDONTWRITEBYTECODE=1 \
+    COMICFORGE_BUILD_REVISION=${COMICFORGE_BUILD_REVISION} \
+    COMICFORGE_BUILD_CHANNEL=${COMICFORGE_BUILD_CHANNEL} \
     PYTHONUNBUFFERED=1 \
     COMICFORGE_STATE_DIR=/config/core
 

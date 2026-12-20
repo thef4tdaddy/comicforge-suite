@@ -61,6 +61,11 @@ jobs:
       - name: Build, verify, scan, and smoke-test both architectures
         id: validate
         uses: ./.github/actions/validate-container
+        with:
+          build-args: |
+            COMICFORGE_DEFAULT_LOG_LEVEL=INFO
+            COMICFORGE_BUILD_REVISION=${{ github.sha }}
+            COMICFORGE_BUILD_CHANNEL=release
       - name: Log in to GHCR
         uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
         with:

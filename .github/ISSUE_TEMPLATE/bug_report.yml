@@ -67,3 +67,18 @@ body:
       description: Remove credentials, API keys, private file paths, and personal information. Describe comic archive structure rather than uploading copyrighted content.
     validations:
       required: false
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Observable outcomes and regression coverage required for completion.
+    validations:
+      required: false
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope, dependencies and safety constraints
+      description: Related issues, excluded work, compatibility or data safety requirements.
+    validations:
+      required: false

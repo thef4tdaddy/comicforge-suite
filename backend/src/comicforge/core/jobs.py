@@ -6,6 +6,7 @@ must use the shared archive transaction for writes.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -17,8 +18,9 @@ import unicodedata
 import uuid
 import zipfile
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
+from itertools import batched
 from pathlib import Path
 from typing import Any, Literal
 
@@ -27,6 +29,7 @@ from comicforge.core import archive, scheduling
 SCHEMA_VERSION = 3
 MAX_JSON = 64 * 1024
 ARCHIVES = {".cbz", ".cbr"}
+_INVENTORY_BATCH_SIZE = 128
 JobMode = Literal["preview", "write"]
 JobStatus = Literal["queued", "running", "completed", "failed", "review", "cancelled"]
 OutcomeStatus = Literal["completed", "review"]
@@ -117,6 +120,8 @@ class Job:
     cancel_requested: bool
     result: dict[str, Any] | None
     error: str | None
+    created: float | None = None
+    updated: float | None = None
 
 
 @dataclass(frozen=True)
@@ -144,6 +149,10 @@ class JobStore:
         self.path = self.directory / "core.sqlite3"
         self.archive_state = self.directory / "archive-state"
         self.clock = clock
+        self._settings_credential_reader: Callable[[sqlite3.Connection, str], str | None] | None = (
+            None
+        )
+        self._settings_external_secrets_configured = False
         if self.path.is_symlink():
             raise ValueError("Unsafe database path")
         with self._connect() as db:
@@ -218,110 +227,220 @@ class JobStore:
             raise ValueError("Library root unavailable or changed")
         return root
 
+    @staticmethod
+    def _inventory_scan_paths(directory: Path) -> Iterator[Path]:
+        """Walk one entry at a time, propagating directory traversal failures."""
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    yield from JobStore._inventory_scan_paths(Path(entry.path))
+                elif (
+                    not entry.name.startswith(".comicforge-")
+                    and Path(entry.name).suffix.lower() in ARCHIVES
+                    and not (entry.is_symlink() and entry.is_dir())
+                ):
+                    yield Path(entry.path)
+
+    @staticmethod
+    def _inventory_observation(
+        root: Path,
+        relative: str,
+        previous: sqlite3.Row | None,
+        *,
+        settle: float,
+        inspect: bool,
+        now: float,
+    ) -> tuple:
+        current = None
+        first_seen = None
+        digest = None
+        reason = None
+        status = "review"
+        try:
+            path, _ = _relative(root, relative)
+            current = scheduling.fingerprint(path)
+            old = None
+            if (
+                previous is not None
+                and previous["fingerprint"]
+                and previous["first_seen"] is not None
+                and previous["status"] != "missing"
+            ):
+                old = scheduling.Observation(_fp(previous["fingerprint"]), previous["first_seen"])
+            decision = scheduling.observe(current, old, "inventory", now=now, settle=settle)
+            first_seen = decision.observation.first_seen
+            status = decision.status
+            if decision.status == "ready" and inspect and path.suffix.lower() == ".cbz":
+                snapshot = archive.inspect_archive(path, root)
+                if scheduling.fingerprint(path) != current:
+                    raise ValueError("Source changed during scan")
+                digest = snapshot.source.digest
+                status = "verified"
+            elif (
+                decision.status == "ready"
+                and previous is not None
+                and previous["fingerprint"] == _json(asdict(current))
+                and previous["status"] in ("verified", "review")
+            ):
+                status, digest, reason = (
+                    previous["status"],
+                    previous["digest"],
+                    previous["reason"],
+                )
+        except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, struct.error) as exc:
+            status, reason = "review", type(exc).__name__
+
+        return (
+            relative,
+            _json(asdict(current)) if current else None,
+            first_seen,
+            status,
+            digest,
+            reason,
+        )
+
     def scan_library(
-        self, library_id: str, *, settle: float = 300, inspect: bool = False
+        self,
+        library_id: str,
+        *,
+        settle: float = 300,
+        inspect: bool = False,
+        return_items: bool = True,
+        stopping: Callable[[], bool] | None = None,
     ) -> list[InventoryItem]:
-        """Read-only files, persistent observations; no implicit jobs or mutations."""
+        """Stage read-only observations, then publish a complete scan atomically.
+
+        The scheduler uses return_items=False. Returning all inventory items is
+        retained for callers that explicitly need the compatibility list.
+        """
         if not math.isfinite(settle) or settle < 0:
             raise ValueError("Invalid settling interval")
-        root = self.library_root(library_id)
-        with self._connect() as db:
-            revision = db.execute(
-                "SELECT scan_revision FROM libraries WHERE id=?", (library_id,)
-            ).fetchone()[0]
-            prior = {
-                row["relative_path"]: row
-                for row in db.execute("SELECT * FROM inventory WHERE library_id=?", (library_id,))
-            }
+
+        def check_cancelled() -> None:
+            if stopping is not None and stopping():
+                raise RuntimeError("Inventory scan cancelled")
+
         now = self.clock()
-        records: list[tuple] = []
-        seen: set[str] = set()
-
-        def failed_walk(exc: OSError) -> None:
-            raise exc
-
-        for directory, dirs, files in os.walk(root, followlinks=False, onerror=failed_walk):
-            dirs[:] = sorted(d for d in dirs if not (Path(directory) / d).is_symlink())
-            for name in sorted(files):
-                # Interrupted same-filesystem staging artifacts are never new library books.
-                if name.startswith(".comicforge-") or Path(name).suffix.lower() not in ARCHIVES:
-                    continue
-                path = Path(directory) / name
-                relative = path.relative_to(root).as_posix()
-                seen.add(relative)
-                current = None
-                first_seen = None
-                digest = None
-                reason = None
-                status = "review"
-                try:
-                    path, _ = _relative(root, relative)
-                    current = scheduling.fingerprint(path)
-                    previous = prior.get(relative)
-                    old = None
-                    if (
-                        previous is not None
-                        and previous["fingerprint"]
-                        and previous["first_seen"] is not None
-                        and previous["status"] != "missing"
-                    ):
-                        old = scheduling.Observation(
-                            _fp(previous["fingerprint"]), previous["first_seen"]
-                        )
-                    decision = scheduling.observe(current, old, "inventory", now=now, settle=settle)
-                    first_seen = decision.observation.first_seen
-                    status = decision.status
-                    if decision.status == "ready" and inspect and path.suffix.lower() == ".cbz":
-                        snapshot = archive.inspect_archive(path, root)
-                        if scheduling.fingerprint(path) != current:
-                            raise ValueError("Source changed during scan")
-                        digest = snapshot.source.digest
-                        status = "verified"
-                    elif (
-                        decision.status == "ready"
-                        and previous is not None
-                        and previous["fingerprint"] == _json(asdict(current))
-                        and previous["status"] in ("verified", "review")
-                    ):
-                        status, digest, reason = (
-                            previous["status"],
-                            previous["digest"],
-                            previous["reason"],
-                        )
-                except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, struct.error) as exc:
-                    status, reason = "review", type(exc).__name__
-                records.append(
-                    (
-                        library_id,
-                        relative,
-                        _json(asdict(current)) if current else None,
-                        first_seen,
-                        status,
-                        digest,
-                        reason,
-                    )
-                )
         with self._connect() as db:
+            db.execute("PRAGMA temp_store=FILE")
+            db.execute("BEGIN")
+            registered = db.execute(
+                "SELECT root, scan_revision FROM libraries WHERE id=?", (library_id,)
+            ).fetchone()
+            if registered is None:
+                raise KeyError("Unknown library")
+            root = Path(registered["root"])
+            revision = registered["scan_revision"]
+            has_settings = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'"
+            ).fetchone()
+            saved_revision = (
+                db.execute("SELECT revision FROM settings WHERE singleton=1").fetchone()
+                if has_settings
+                else None
+            )
+            db.commit()
+
+            # A connection-local, disk-backed table avoids keeping the full walk,
+            # prior inventory, or missing-path set in Python. Closing the
+            # connection discards it on success, failure, or cancellation.
+            db.execute("""CREATE TEMP TABLE inventory_scan_stage (
+                relative_path TEXT PRIMARY KEY, fingerprint TEXT, first_seen REAL,
+                status TEXT NOT NULL, digest TEXT, reason TEXT
+            ) WITHOUT ROWID""")
+            check_cancelled()
+            with closing(self._inventory_scan_paths(root)) as paths:
+                for batch in batched(paths, _INVENTORY_BATCH_SIZE):
+                    check_cancelled()
+                    relatives = [path.relative_to(root).as_posix() for path in batch]
+                    placeholders = ",".join("?" for _ in relatives)
+                    previous = {
+                        row["relative_path"]: row
+                        for row in db.execute(
+                            "SELECT * FROM inventory WHERE library_id=? "
+                            f"AND relative_path IN ({placeholders})",
+                            (library_id, *relatives),
+                        )
+                    }
+                    records = []
+                    for relative in relatives:
+                        check_cancelled()
+                        records.append(
+                            self._inventory_observation(
+                                root,
+                                relative,
+                                previous.get(relative),
+                                settle=settle,
+                                inspect=inspect,
+                                now=now,
+                            )
+                        )
+                    db.executemany("INSERT INTO inventory_scan_stage VALUES (?,?,?,?,?,?)", records)
+                    db.commit()
+
+            check_cancelled()
             db.execute("BEGIN IMMEDIATE")
+            check_cancelled()
+            if (
+                has_settings
+                and saved_revision
+                != db.execute("SELECT revision FROM settings WHERE singleton=1").fetchone()
+            ):
+                raise RuntimeError("Settings changed during inventory scan; retry")
             changed = db.execute(
                 "UPDATE libraries SET scan_revision=scan_revision+1 WHERE id=? AND scan_revision=?",
                 (library_id, revision),
             ).rowcount
             if changed != 1:
                 raise RuntimeError("Inventory changed during scan; retry")
-            db.executemany(
-                """INSERT INTO inventory VALUES (?,?,?,?,?,?,?)
+            db.execute(
+                """INSERT INTO inventory
+                SELECT ?, relative_path, fingerprint, first_seen, status, digest, reason
+                FROM inventory_scan_stage WHERE 1
                 ON CONFLICT(library_id,relative_path) DO UPDATE SET
                 fingerprint=excluded.fingerprint, first_seen=excluded.first_seen,
                 status=excluded.status,digest=excluded.digest,reason=excluded.reason""",
-                records,
+                (library_id,),
             )
-            db.executemany(
+            db.execute(
                 """UPDATE inventory SET status='missing', digest=NULL, reason=NULL
-                WHERE library_id=? AND relative_path=?""",
-                [(library_id, relative) for relative in prior.keys() - seen],
+                WHERE library_id=? AND status<>'missing' AND NOT EXISTS (
+                    SELECT 1 FROM inventory_scan_stage stage
+                    WHERE stage.relative_path=inventory.relative_path
+                )""",
+                (library_id,),
             )
-        return self.inventory(library_id)
+            check_cancelled()
+        return self.inventory(library_id) if return_items else []
+
+    def inventory_batch(
+        self, library_id: str, relative_paths: list[str] | set[str] | tuple[str, ...]
+    ) -> dict[str, InventoryItem]:
+        """Load only a bounded batch of inventory rows for one library from SQLite."""
+        paths = list(dict.fromkeys(relative_paths))
+        if not paths:
+            return {}
+        result: dict[str, InventoryItem] = {}
+        with self._connect() as db:
+            for start in range(0, len(paths), 200):
+                chunk = paths[start : start + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = db.execute(
+                    f"SELECT * FROM inventory WHERE library_id=? "
+                    f"AND relative_path IN ({placeholders})",
+                    [library_id, *chunk],
+                ).fetchall()
+                for row in rows:
+                    item = InventoryItem(
+                        row["library_id"],
+                        row["relative_path"],
+                        row["status"],
+                        _fp(row["fingerprint"]) if row["fingerprint"] else None,
+                        row["digest"],
+                        row["reason"],
+                    )
+                    result[item.relative_path] = item
+        return result
 
     def inventory(self, library_id: str) -> list[InventoryItem]:
         with self._connect() as db:
@@ -433,6 +552,10 @@ class JobStore:
                         "library_id": library_id,
                         "library_root": str(root),
                         "confirmed_identities": identities,
+                        "integration_fingerprints": self._integration_fingerprints(
+                            db, current["settings"]
+                        ),
+                        "requires_credential_reader": self._settings_external_secrets_configured,
                     }
                     serialized_payload = _json(job_payload)
             if idempotency_key is not None:
@@ -510,6 +633,34 @@ class JobStore:
             "settings": config.model_dump(mode="json"),
         }
 
+    def _integration_fingerprints(
+        self, db: sqlite3.Connection, settings: Mapping[str, Any]
+    ) -> dict[str, str]:
+        fingerprints = {}
+        for name in ("kapowarr", "kavita"):
+            secret_key = f"{name}_api_key"
+            if self._settings_credential_reader is not None:
+                cred = self._settings_credential_reader(db, secret_key)
+            else:
+                row = db.execute(
+                    "SELECT value FROM setting_secrets WHERE name=?", (secret_key,)
+                ).fetchone()
+                cred = row["value"] if row else None
+            cred_hash = hashlib.sha256(cred.encode("utf-8")).hexdigest() if cred else ""
+            section = settings.get(name) or {}
+            payload = json.dumps(
+                {
+                    "integration": name,
+                    "url": section.get("url") or "",
+                    "confirmed_identity": section.get("confirmed_identity"),
+                    "cred_hash": cred_hash,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            fingerprints[name] = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return fingerprints
+
     def settings_pin_is_current(self, job: Job) -> bool:
         if job.mode != "write" or "__settings_pin" not in job.payload:
             return True
@@ -517,21 +668,43 @@ class JobStore:
         if not isinstance(pin, dict):
             return False
         with self._connect() as db:
+            db.execute("BEGIN")
             current = self._settings_snapshot(db)
             root = db.execute("SELECT root FROM libraries WHERE id=?", (job.library_id,)).fetchone()
-        identities = (
-            {
-                name: current["settings"][name]["confirmed_identity"]
-                for name in ("kapowarr", "kavita")
-                if current["settings"][name]["confirmed_identity"] is not None
-            }
-            if current
-            else {}
-        )
+            if not current or not root:
+                return False
+            # Revalidate integration identity status and credential fingerprints at publish time.
+            has_iv = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='integration_verifications'"
+            ).fetchone()
+            if has_iv is not None:
+                mismatched = db.execute(
+                    """SELECT integration FROM integration_verifications
+                    WHERE integration IN ('kapowarr', 'kavita')
+                    AND identity_status = 'mismatch' LIMIT 1"""
+                ).fetchone()
+                if mismatched is not None:
+                    return False
+            pinned_fps = pin.get("integration_fingerprints")
+            if not isinstance(pinned_fps, dict) or set(pinned_fps) != {"kapowarr", "kavita"}:
+                return False
+            if self._settings_credential_reader is None and (
+                pin.get("requires_credential_reader") or pin.get("external_integration_credentials")
+            ):
+                return False
+            try:
+                if pinned_fps != self._integration_fingerprints(db, current["settings"]):
+                    return False
+            except (OSError, ValueError, sqlite3.Error):
+                return False
+        identities = {
+            name: current["settings"][name]["confirmed_identity"]
+            for name in ("kapowarr", "kavita")
+            if current["settings"][name]["confirmed_identity"] is not None
+        }
         return bool(
-            current
-            and root
-            and current["revision"] == pin.get("revision")
+            current["revision"] == pin.get("revision")
             and current["settings"] == pin.get("settings")
             and identities == pin.get("confirmed_identities")
             and root["root"] == pin.get("library_root")
@@ -555,6 +728,8 @@ class JobStore:
             bool(row["cancel_requested"]),
             json.loads(row["result"]) if row["result"] else None,
             row["error"],
+            row["created"],
+            row["updated"],
         )
 
     def get(self, job_id: str) -> Job:
