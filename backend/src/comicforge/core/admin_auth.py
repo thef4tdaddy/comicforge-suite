@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import getpass
-import hashlib
 import secrets
 from pathlib import Path
 
@@ -19,10 +18,6 @@ SESSION_SECONDS = 12 * 3600
 REMEMBER_SECONDS = 30 * 86400
 _WINDOW_SECONDS = 300
 _MAX_ATTEMPTS = 10
-
-
-def _digest(secret: str) -> str:
-    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
 
 
 class RateLimited(Exception):
@@ -74,7 +69,7 @@ class AdminAuth:
         self._reserve_attempt()
         if not token_matches(self.jobs.directory, bootstrap):
             raise PermissionError
-        if secrets.compare_digest(_digest(password), _digest(bootstrap)):
+        if secrets.compare_digest(password.encode("utf-8"), bootstrap.encode("utf-8")):
             raise ValueError("Choose a new password")
         encoded = _HASHER.hash(password)
         with self.jobs._connect() as db:
