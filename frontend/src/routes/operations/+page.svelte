@@ -1,23 +1,24 @@
 <script lang="ts">
+  import AdminSignIn from '../../lib/AdminSignIn.svelte';
+  import { accountRequest } from '../../lib/session';
+
   import { resolve } from '$app/paths';
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy } from 'svelte';
   import {
     clearAdminToken,
     dashboardPollIntervalMs,
-    getAdminToken,
     getAuthGeneration,
-    setAdminToken,
   } from '../../lib/auth';
   import {
     formatTimestamp,
-    opsRequest,
+    sessionOpsRequest as opsRequest,
     type DashboardData,
     type OpsDelivery,
     type OpsJob,
     type RetentionReport,
   } from '../../lib/ops';
 
-  let token = $state(getAdminToken());
+  let signedIn = $state(false);
   let dashboard = $state<DashboardData | null>(null);
   let jobs = $state<OpsJob[]>([]);
   let deliveries = $state<OpsDelivery[]>([]);
@@ -41,7 +42,7 @@
 
   function schedulePoll() {
     stopPolling();
-    if (destroyed || !token || !dashboard) return;
+    if (destroyed || !signedIn || !dashboard) return;
     const delay = dashboardPollIntervalMs(dashboard.lifecycle.last_status);
     pollTimer = setTimeout(() => {
       void fetchOperations(true);
@@ -72,8 +73,7 @@
   }
 
   async function fetchOperations(silent = false) {
-    const reqToken = token.trim();
-    if (!reqToken) return;
+    if (!signedIn) return;
     const reqGen = getAuthGeneration();
     if (!silent) {
       busy = true;
@@ -90,19 +90,12 @@
       const query = parts.length ? `?${parts.join('&')}` : '';
 
       const [dash, jobRes, delRes, retRes] = await Promise.all([
-        opsRequest<DashboardData>(reqToken, '/dashboard'),
-        opsRequest<{ jobs: OpsJob[] }>(reqToken, '/jobs' + query),
-        opsRequest<{ deliveries: OpsDelivery[] }>(reqToken, '/deliveries'),
-        opsRequest<RetentionReport>(reqToken, '/retention'),
+        opsRequest<DashboardData>('/dashboard'),
+        opsRequest<{ jobs: OpsJob[] }>('/jobs' + query),
+        opsRequest<{ deliveries: OpsDelivery[] }>('/deliveries'),
+        opsRequest<RetentionReport>('/retention'),
       ]);
-      if (
-        destroyed ||
-        reqGen !== getAuthGeneration() ||
-        token.trim() !== reqToken
-      ) {
-        return;
-      }
-      if (!setAdminToken(reqToken, reqGen)) {
+      if (destroyed || reqGen !== getAuthGeneration() || !signedIn) {
         return;
       }
       dashboard = dash;
@@ -111,17 +104,12 @@
       retention = retRes;
       schedulePoll();
     } catch {
-      if (
-        destroyed ||
-        reqGen !== getAuthGeneration() ||
-        token.trim() !== reqToken
-      ) {
+      if (destroyed || reqGen !== getAuthGeneration() || !signedIn) {
         return;
       }
       if (!silent) {
         dashboard = null;
-        notice =
-          'Could not unlock operations. Check the local admin token and backend.';
+        notice = 'Could not load operations. Check your session and backend.';
       } else {
         schedulePoll();
       }
@@ -136,12 +124,6 @@
     await fetchOperations(false);
   }
 
-  onMount(() => {
-    if (token) {
-      void refreshAll();
-    }
-  });
-
   onDestroy(() => {
     destroyed = true;
     stopPolling();
@@ -153,7 +135,7 @@
       const res = await opsRequest<{
         accepted: boolean;
         already_pending: boolean;
-      }>(token, '/reconcile', 'POST');
+      }>('/reconcile', 'POST');
       notice = res.already_pending
         ? 'Reconciliation wake was already pending.'
         : 'Reconciliation wake queued.';
@@ -168,7 +150,7 @@
   async function cancelJob(id: string) {
     busy = true;
     try {
-      await opsRequest(token, `/jobs/${id}/cancel`, 'POST');
+      await opsRequest(`/jobs/${id}/cancel`, 'POST');
       notice = 'Job cancellation requested.';
       await refreshAll();
     } catch {
@@ -181,7 +163,7 @@
   async function acknowledgeJob(id: string) {
     busy = true;
     try {
-      await opsRequest(token, `/jobs/${id}/acknowledge`, 'POST');
+      await opsRequest(`/jobs/${id}/acknowledge`, 'POST');
       notice = 'Review item acknowledged (marked failed, not replayed).';
       await refreshAll();
     } catch {
@@ -194,7 +176,7 @@
   async function retryJob(id: string) {
     busy = true;
     try {
-      await opsRequest(token, `/jobs/${id}/retry`, 'POST');
+      await opsRequest(`/jobs/${id}/retry`, 'POST');
       notice = 'Stale job cleared and fresh reconciliation queued.';
       await refreshAll();
     } catch {
@@ -208,7 +190,7 @@
   async function confirmRollback(id: string) {
     busy = true;
     try {
-      await opsRequest(token, `/jobs/${id}/rollback?confirm=true`, 'POST');
+      await opsRequest(`/jobs/${id}/rollback?confirm=true`, 'POST');
       pendingRollbackId = null;
       notice =
         'Metadata-only rollback queued (restores ComicInfo.xml bytes only, not original archive bytes).';
@@ -225,7 +207,6 @@
     busy = true;
     try {
       await opsRequest(
-        token,
         `/deliveries/${id}/retry${rebind ? '?rebind=true' : ''}`,
         'POST',
       );
@@ -241,7 +222,7 @@
   async function exportReport() {
     busy = true;
     try {
-      const data = await opsRequest<Record<string, unknown>>(token, '/report');
+      const data = await opsRequest<Record<string, unknown>>('/report');
       reportJson = JSON.stringify(data, null, 2);
       notice = 'Operational report exported (sanitized, no credentials).';
     } catch {
@@ -251,10 +232,16 @@
     }
   }
 
-  function lock() {
+  async function lock() {
+    try {
+      await accountRequest('/logout', 'POST');
+    } catch {
+      notice = 'Could not sign out. Try again.';
+      return;
+    }
     stopPolling();
     clearAdminToken();
-    token = '';
+    signedIn = false;
     dashboard = null;
     jobs = [];
     deliveries = [];
@@ -276,7 +263,7 @@
     {#if dashboard}
       <div class="actions">
         <button disabled={busy} onclick={refreshAll}>Refresh</button>
-        <button onclick={lock}>Lock</button>
+        <button onclick={lock}>Sign out</button>
       </div>
     {/if}
   </header>
@@ -285,18 +272,12 @@
 
   {#if !dashboard}
     <section>
-      <h2>Unlock operations</h2>
-      <p>
-        Enter the local administrator token from the state directory. It is kept
-        in memory only.
-      </p>
-      <label>
-        Admin token
-        <input type="password" bind:value={token} autocomplete="off" />
-      </label>
-      <button class="primary" disabled={busy || !token} onclick={refreshAll}>
-        Unlock
-      </button>
+      <AdminSignIn
+        onSignedIn={() => {
+          signedIn = true;
+          void refreshAll();
+        }}
+      />
     </section>
   {:else}
     <section aria-labelledby="dash-title">

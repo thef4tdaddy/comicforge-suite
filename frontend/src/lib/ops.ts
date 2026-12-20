@@ -129,7 +129,8 @@ export async function opsRequest<T>(
   const response = await fetchImpl('/api/ops' + path, {
     method,
     headers: {
-      Authorization: 'Bearer ' + token,
+      ...(token ? { Authorization: 'Bearer ' + token } : {}),
+      'X-ComicForge-Request': '1',
       Accept: 'application/json',
     },
     cache: 'no-store',
@@ -143,4 +144,11 @@ export async function opsRequest<T>(
 export function formatTimestamp(epochSeconds: number | null): string {
   if (!epochSeconds) return 'Never';
   return new Date(epochSeconds * 1000).toLocaleString();
+}
+
+export function sessionOpsRequest<T>(
+  path: string,
+  method: 'GET' | 'POST' = 'GET',
+): Promise<T> {
+  return opsRequest<T>('', path, method);
 }

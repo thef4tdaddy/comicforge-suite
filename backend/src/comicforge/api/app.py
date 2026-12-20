@@ -10,8 +10,10 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
+from comicforge.api.auth import admin_auth_router
 from comicforge.api.operations import operations_router
 from comicforge.api.settings import settings_router
+from comicforge.core.admin_auth import AdminAuth
 from comicforge.core.config import Settings
 from comicforge.core.jobs import JobStore
 from comicforge.core.lifecycle import DynamicImportWebhook, RuntimeLifecycle
@@ -87,6 +89,10 @@ def create_app(
             notifier_factory=notifier_factory,
         )
 
+    @lru_cache(maxsize=1)
+    def get_admin_auth() -> AdminAuth:
+        return AdminAuth(get_lifecycle().jobs)
+
     def _wake_on_settings_change() -> None:
         if lifecycle_holder:
             lifecycle_holder[0].wake("settings_changed")
@@ -94,6 +100,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if start_lifecycle:
+            get_admin_auth()
             get_lifecycle().start()
         try:
             yield
@@ -104,6 +111,8 @@ def create_app(
     application = FastAPI(title="ComicForge", lifespan=lifespan)
     application.state.get_lifecycle = get_lifecycle
     application.state.get_ops = get_ops
+    application.state.get_admin_auth = get_admin_auth
+    application.include_router(admin_auth_router())
     application.include_router(
         settings_router(state, external, on_settings_changed=_wake_on_settings_change)
     )
