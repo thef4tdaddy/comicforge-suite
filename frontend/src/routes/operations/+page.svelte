@@ -21,6 +21,42 @@
   let dashboard = $state<DashboardData | null>(null);
   let jobs = $state<OpsJob[]>([]);
   let deliveries = $state<OpsDelivery[]>([]);
+  let selectedDeliveries = $state<string[]>([]);
+  const dismissible = $derived(
+    deliveries.filter(
+      (delivery) =>
+        delivery.dismissed_at == null &&
+        (delivery.state === 'failed' || delivery.state === 'review'),
+    ),
+  );
+  const selectedDismissible = $derived(
+    dismissible
+      .filter((delivery) => selectedDeliveries.includes(delivery.id))
+      .map((delivery) => delivery.id),
+  );
+
+  async function dismissSelected() {
+    if (!selectedDismissible.length || busy) return;
+    busy = true;
+    try {
+      const result = await opsRequest<{ dismissed: number }>(
+        token,
+        '/deliveries/dismiss',
+        'POST',
+        fetch,
+        selectedDismissible,
+      );
+      selectedDeliveries = [];
+      await fetchOperations(true);
+      notice = result.dismissed
+        ? `Dismissed ${result.dismissed} delivery requests.`
+        : 'No selected delivery requests are still eligible for dismissal.';
+    } catch {
+      notice = 'Could not dismiss selected deliveries.';
+    } finally {
+      busy = false;
+    }
+  }
   let retention = $state<RetentionReport | null>(null);
   let reportJson = $state('');
   let filterLibrary = $state('');
@@ -195,8 +231,8 @@
     busy = true;
     try {
       await opsRequest(token, `/jobs/${id}/retry`, 'POST');
+      await fetchOperations(true);
       notice = 'Stale job cleared and fresh reconciliation queued.';
-      await refreshAll();
     } catch {
       notice =
         'Job cannot be blindly replayed (uncertain publication or ineligible).';
@@ -210,9 +246,9 @@
     try {
       await opsRequest(token, `/jobs/${id}/rollback?confirm=true`, 'POST');
       pendingRollbackId = null;
+      await fetchOperations(true);
       notice =
         'Metadata-only rollback queued (restores ComicInfo.xml bytes only, not original archive bytes).';
-      await refreshAll();
     } catch {
       notice =
         'Metadata rollback rejected (requires write mode and unchanged settled CBZ).';
@@ -258,6 +294,7 @@
     dashboard = null;
     jobs = [];
     deliveries = [];
+    selectedDeliveries = [];
     retention = null;
     reportJson = '';
     notice = '';
@@ -569,6 +606,43 @@
                     {/if}
                     {#if job.rollback_eligible}
                       {#if pendingRollbackId === job.id}
+                        <div class="rollback-details">
+                          <strong>Review metadata rollback</strong>
+                          <p>
+                            Restores ComicInfo.xml only. It cannot restore the
+                            original archive bytes or removed CBR files.
+                          </p>
+                          <dl>
+                            <dt>Source</dt>
+                            <dd>{job.library_id}/{job.relative_path}</dd>
+                            <dt>Write settings revision</dt>
+                            <dd>{job.settings_revision ?? 'Unavailable'}</dd>
+                            <dt>Changed fields</dt>
+                            <dd>
+                              {Array.isArray(job.result?.changed_fields)
+                                ? job.result.changed_fields.join(', ')
+                                : 'Unavailable for this write'}
+                            </dd>
+                            <dt>Expected archive SHA-256</dt>
+                            <dd>
+                              <code>
+                                {String(job.result?.sha256 ?? 'Unavailable')}
+                              </code>
+                            </dd>
+                            <dt>Metadata backup</dt>
+                            <dd>
+                              {String(job.result?.backup ?? 'Unavailable')}
+                            </dd>
+                            <dt>Backup SHA-256</dt>
+                            <dd>
+                              <code>
+                                {String(
+                                  job.result?.backup_sha256 ?? 'Unavailable',
+                                )}
+                              </code>
+                            </dd>
+                          </dl>
+                        </div>
                         <button
                           class="primary"
                           disabled={busy}
@@ -606,6 +680,27 @@
         An <code>accepted</code> status means the remote API accepted the request;
         import completion is not confirmed by HTTP acceptance.
       </p>
+      {#if dismissible.length > 0}
+        <div class="actions">
+          <button
+            disabled={busy}
+            onclick={() =>
+              (selectedDeliveries = dismissible.map((delivery) => delivery.id))}
+          >
+            Select all failed and review requests
+          </button>
+          <button
+            disabled={busy || !selectedDismissible.length}
+            onclick={dismissSelected}
+          >
+            Dismiss selected ({selectedDismissible.length})
+          </button>
+        </div>
+        <p>
+          Dismissed requests stay in history and are excluded from active
+          delivery warnings.
+        </p>
+      {/if}
       {#if deliveries.length === 0}
         <p>No external refresh or scan deliveries recorded.</p>
       {:else}
@@ -626,11 +721,31 @@
                 <tr>
                   <td>{del.adapter}</td>
                   <td><code>{del.library_id}:{del.target_key}</code></td>
-                  <td><strong>{del.state}</strong></td>
+                  <td>
+                    <strong>
+                      {del.dismissed_at == null ? del.state : 'dismissed'}
+                    </strong>
+                    {#if del.dismissed_at != null}<br /><small>
+                        {formatTimestamp(del.dismissed_at)}
+                      </small>{/if}
+                  </td>
                   <td>{del.attempts}/{del.max_attempts}</td>
                   <td>{del.last_error ?? '—'}</td>
                   <td class="actions">
-                    {#if del.state === 'failed' || del.state === 'review'}
+                    {#if del.dismissed_at == null && (del.state === 'failed' || del.state === 'review')}
+                      <label class="delivery-select">
+                        <input
+                          type="checkbox"
+                          disabled={busy}
+                          bind:group={selectedDeliveries}
+                          value={del.id}
+                        />
+                        <span>
+                          Select<span class="delivery-target">
+                            {del.target_key}
+                          </span>
+                        </span>
+                      </label>
                       <button
                         disabled={busy}
                         onclick={() => retryDelivery(del.id, false)}
@@ -847,6 +962,23 @@
     display: flex;
     gap: 0.5rem;
     flex-wrap: wrap;
+  }
+  .rollback-details {
+    flex-basis: 100%;
+    overflow-wrap: anywhere;
+    min-width: 12rem;
+  }
+  .delivery-select {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+  }
+  .delivery-target {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
   }
   .table-wrap {
     overflow-x: auto;

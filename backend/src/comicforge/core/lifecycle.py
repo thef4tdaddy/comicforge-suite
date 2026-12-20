@@ -364,7 +364,7 @@ class RuntimeLifecycle:
                 row = db.execute("SELECT * FROM runtime_lifecycle WHERE singleton=1").fetchone()
                 failed_deliveries = db.execute(
                     """SELECT COUNT(*) FROM external_deliveries
-                    WHERE state IN ('failed','review')"""
+                    WHERE dismissed_at IS NULL AND state IN ('failed','review')"""
                 ).fetchone()[0]
                 ret_row = db.execute(
                     "SELECT status FROM retention_last_run WHERE singleton=1"
