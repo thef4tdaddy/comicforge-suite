@@ -573,3 +573,92 @@ def test_in_batch_archive_activity_exposed_in_ops_dashboard_without_paths_or_hea
         assert "SecretSeries" not in serialized
         assert "SecretFile" not in serialized
         assert ".cbz" not in serialized
+
+
+def test_job_processing_limit_does_not_overwrite_archive_volume_totals(tmp_path):
+    """After scanning 347 volumes (7 batches) and entering job_processing with limit 100,
+    both job_processing and the completed Dashboard summary retain 347 / 347 volumes · 7 batches."""
+    from fastapi.testclient import TestClient
+
+    from comicforge.api.app import create_app
+    from comicforge.core.settings import admin_token
+    from comicforge.modules.tag.reconciliation import ReconciliationReport
+
+    root = tmp_path / "comics"
+    root.mkdir()
+    state = tmp_path / "state"
+    app = create_app(state_directory=state)
+    api = TestClient(app)
+    ops = app.state.get_ops()
+    headers = {"Authorization": f"Bearer {admin_token(state)}"}
+    _configure(ops.settings, root)
+
+    lifecycle = ops.lifecycle
+    lifecycle._max_jobs_per_cycle = 100
+    job_processing_snapshots: list[dict] = []
+
+    class _FakeJob:
+        status = "completed"
+        result = {"action": "unchanged"}
+
+    class _FakeReconciler:
+        def __init__(self) -> None:
+            self._remaining_jobs = 3
+
+        def reconcile(
+            self,
+            *,
+            stopping=None,
+            on_progress=None,
+            on_phase_progress=None,
+            on_archive_activity=None,
+        ):
+            for batch_idx in range(1, 8):
+                processed = min(347, batch_idx * 50)
+                if on_progress is not None:
+                    on_progress(processed, 347)
+                if on_phase_progress is not None:
+                    on_phase_progress("archive_planning", processed, 347, batch_idx)
+            return ReconciliationReport(
+                status="completed",
+                outcomes=(),
+                volume_ids=tuple(range(1, 348)),
+                batches_processed=7,
+            )
+
+        def run_one(self):
+            if self._remaining_jobs <= 0:
+                return None
+            self._remaining_jobs -= 1
+            job_processing_snapshots.append(
+                dict(
+                    api.get("/api/ops/dashboard", headers=headers).json()["lifecycle"][
+                        "cycle_progress"
+                    ]
+                )
+            )
+            return _FakeJob()
+
+    lifecycle._client_factory = lambda url, key: object()
+    lifecycle._reconciler_factory = lambda jobs, settings, client: _FakeReconciler()
+
+    res = lifecycle.run_cycle()
+    assert res.status == "completed"
+    assert res.jobs_run == 3
+
+    # During job_processing, archive-volume totals stay 347 / 347 · 7 batches (not 0 / 100).
+    assert len(job_processing_snapshots) == 3
+    for snap in job_processing_snapshots:
+        assert snap["phase"] == "job_processing"
+        assert snap["volumes_processed"] == 347
+        assert snap["volumes_total"] == 347
+        assert snap["batches_processed"] == 7
+
+    # Completed Dashboard summary preserves 347 / 347 volumes · 7 batches.
+    final_progress = api.get("/api/ops/dashboard", headers=headers).json()["lifecycle"][
+        "cycle_progress"
+    ]
+    assert final_progress["phase"] == "completed"
+    assert final_progress["volumes_processed"] == 347
+    assert final_progress["volumes_total"] == 347
+    assert final_progress["batches_processed"] == 7

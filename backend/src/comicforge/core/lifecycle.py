@@ -520,6 +520,7 @@ class RuntimeLifecycle:
 
             reconcile_batches = 0
             reconcile_volumes = 0
+            reconcile_total = 0
             try:
                 cycle = self.settings.cycle_snapshot()
                 config = cycle.settings
@@ -595,10 +596,11 @@ class RuntimeLifecycle:
                         self._set_progress(last_archive_activity_at=self._clock())
 
                 def _on_reconcile_progress(processed: int, total: int) -> None:
-                    nonlocal reconcile_batches, reconcile_volumes
+                    nonlocal reconcile_batches, reconcile_volumes, reconcile_total
                     if processed > 0:
                         reconcile_batches += 1
                     reconcile_volumes = processed
+                    reconcile_total = max(reconcile_total, total)
                     self._set_progress(
                         phase="snapshot_fetch",
                         volumes_processed=processed,
@@ -622,9 +624,10 @@ class RuntimeLifecycle:
                 def _on_phase_progress(
                     phase: str, processed: int, total: int, batches: int
                 ) -> None:
-                    nonlocal last_phase
+                    nonlocal last_phase, reconcile_total
                     phase_changed = phase != last_phase
                     last_phase = phase
+                    reconcile_total = max(reconcile_total, total)
                     self._set_progress(
                         phase=phase,
                         volumes_processed=processed,
@@ -653,6 +656,7 @@ class RuntimeLifecycle:
                 volumes_processed = (
                     len(report.volume_ids) if report.volume_ids else reconcile_volumes
                 )
+                volumes_total = max(reconcile_total, volumes_processed)
                 batches_processed = report.batches_processed or reconcile_batches
 
                 mode: scheduling.Mode = (
@@ -663,8 +667,8 @@ class RuntimeLifecycle:
                 if report.status == "completed":
                     self._set_progress(
                         phase="job_processing",
-                        volumes_processed=0,
-                        volumes_total=self._max_jobs_per_cycle,
+                        volumes_processed=volumes_processed,
+                        volumes_total=volumes_total,
                         batches_processed=batches_processed,
                     )
                     _bounded_heartbeat(force=True)
@@ -675,8 +679,8 @@ class RuntimeLifecycle:
                         jobs_run += 1
                         self._set_progress(
                             phase="job_processing",
-                            volumes_processed=jobs_run,
-                            volumes_total=self._max_jobs_per_cycle,
+                            volumes_processed=volumes_processed,
+                            volumes_total=volumes_total,
                             batches_processed=batches_processed,
                         )
                         _bounded_heartbeat(force=(jobs_run % 25 == 0))
@@ -967,6 +971,7 @@ class RuntimeLifecycle:
                         retention_status=retention_status,
                         retention_error=retention_error,
                         volumes_processed=volumes_processed,
+                        volumes_total=volumes_total,
                         batches_processed=batches_processed,
                     )
                 if report.status == "disabled":
@@ -976,6 +981,7 @@ class RuntimeLifecycle:
                         delay_reason="disabled",
                         report=report,
                         volumes_processed=volumes_processed,
+                        volumes_total=volumes_total,
                         batches_processed=batches_processed,
                     )
 
@@ -1001,6 +1007,7 @@ class RuntimeLifecycle:
                     retention_status=retention_status,
                     retention_error=retention_error,
                     volumes_processed=volumes_processed,
+                    volumes_total=volumes_total,
                     batches_processed=batches_processed,
                 )
             except Exception as exc:
@@ -1016,6 +1023,7 @@ class RuntimeLifecycle:
                     delay_reason="retry",
                     error=safe_error,
                     volumes_processed=reconcile_volumes,
+                    volumes_total=reconcile_total,
                     batches_processed=reconcile_batches,
                 )
 
@@ -1113,6 +1121,7 @@ class RuntimeLifecycle:
         retention_status: str | None = None,
         retention_error: str | None = None,
         volumes_processed: int = 0,
+        volumes_total: int | None = None,
         batches_processed: int = 0,
     ) -> CycleResult:
         completed = self._clock()
@@ -1120,6 +1129,7 @@ class RuntimeLifecycle:
         self._set_progress(
             phase=status,
             volumes_processed=volumes_processed,
+            volumes_total=volumes_total,
             batches_processed=batches_processed,
         )
         with self.jobs._connect() as db:
