@@ -595,6 +595,14 @@
       notice = 'Invalid settings export.';
     }
   }
+  function discardChanges() {
+    if (!data || !savedSettings) return;
+    data.settings = JSON.parse(savedSettings) as Config;
+    pending = {};
+    volumeIds = {};
+    confirmedActions = '';
+    notice = 'Staged changes discarded.';
+  }
 </script>
 
 <svelte:head><title>Settings · ComicForge</title></svelte:head>
@@ -1134,39 +1142,45 @@
       </div>
     </section>
   {/if}
-  {#if destructiveActions.length > 0}
-    <div class="identity-box warn">
-      <strong>Confirm destructive changes before saving:</strong>
-      <ul>
-        {#each destructiveActions as action (action)}
-          <li>{action}</li>
-        {/each}
-      </ul>
-      <label class="check">
-        <input
-          type="checkbox"
-          checked={confirmedActions === destructiveActions.join('|')}
-          onchange={(event) => {
-            confirmedActions = event.currentTarget.checked
-              ? destructiveActions.join('|')
-              : '';
-          }}
-        />
-        I confirm these destructive actions
-      </label>
+  <div class="settings-save-bar">
+    {#if destructiveActions.length > 0}
+      <div class="identity-box warn">
+        <strong>Confirm destructive changes before saving:</strong>
+        <ul>
+          {#each destructiveActions as action (action)}
+            <li>{action}</li>
+          {/each}
+        </ul>
+        <label class="check">
+          <input
+            type="checkbox"
+            checked={confirmedActions === destructiveActions.join('|')}
+            onchange={(event) => {
+              confirmedActions = event.currentTarget.checked
+                ? destructiveActions.join('|')
+                : '';
+            }}
+          />
+          I confirm these destructive actions
+        </label>
+      </div>
+    {/if}
+    <div class="save-bar-row">
+      <span class="save-bar-status">
+        {hasChanges
+          ? 'Unsaved changes staged'
+          : `Saved revision ${data.revision}`}
+      </span>
+      <div class="actions">
+        <button class="primary" disabled={busy || !hasChanges} onclick={save}>
+          Save settings
+        </button>
+        <button disabled={busy || !hasChanges} onclick={discardChanges}>
+          Discard changes
+        </button>
+        <button disabled={busy} onclick={load}> Reload saved settings </button>
+      </div>
     </div>
-  {/if}
-  <div class="actions">
-    <span>
-      {hasChanges
-        ? 'Unsaved changes staged'
-        : `Saved revision ${data.revision}`}
-    </span>
-    <button class="primary" disabled={busy} onclick={save}>
-      Save settings
-    </button><button disabled={busy} onclick={load}>
-      Reload saved settings
-    </button>
   </div>
 {/if}
 <p role="status">{notice}</p>
@@ -1268,6 +1282,45 @@
     display: flex;
     gap: 0.6rem;
     flex-wrap: wrap;
+  }
+  .settings-save-bar {
+    position: sticky;
+    bottom: 0;
+    z-index: 20;
+    margin-top: 1.25rem;
+    padding: 0.85rem 1rem;
+    border: 1px solid #4d5170;
+    border-radius: 0.75rem;
+    background: rgb(20 23 43 / 96%);
+    backdrop-filter: blur(8px);
+    box-shadow: 0 -0.5rem 1.5rem rgb(0 0 0 / 32%);
+  }
+  .save-bar-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+  .save-bar-status {
+    color: #d3d4df;
+    font-size: 0.9rem;
+    font-weight: 600;
+  }
+  @media (max-width: 40rem) {
+    .settings-save-bar {
+      padding: 0.75rem;
+    }
+    .save-bar-row {
+      flex-direction: column;
+      align-items: stretch;
+    }
+    .save-bar-row .actions {
+      width: 100%;
+    }
+    .save-bar-row .actions button {
+      flex: 1 1 auto;
+    }
   }
   .check {
     display: flex;

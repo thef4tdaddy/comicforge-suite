@@ -145,3 +145,38 @@ export function formatTimestamp(epochSeconds: number | null): string {
   if (!epochSeconds) return 'Never';
   return new Date(epochSeconds * 1000).toLocaleString();
 }
+
+const CYCLE_PHASE_LABELS: Record<string, string> = {
+  starting: 'Starting cycle',
+  snapshot_fetch: 'Fetching Kapowarr snapshot',
+  inventory_scan: 'Scanning library inventory',
+  mapping_index: 'Indexing library mappings',
+  archive_planning: 'Planning archive changes',
+  job_processing: 'Processing jobs',
+  retention_snapshot: 'Scanning retention state',
+  reconciling: 'Reconciling library',
+  completed: 'Completed',
+  failed: 'Failed',
+  disabled: 'Disabled',
+  idle: 'Idle',
+};
+
+export function formatCyclePhase(phase: string | null | undefined): string {
+  if (!phase) return 'Idle';
+  return CYCLE_PHASE_LABELS[phase] ?? phase.replace(/_/g, ' ');
+}
+
+export function formatNextRun(
+  lifecycle: Pick<
+    LifecycleStatus,
+    'last_status' | 'next_run_seconds' | 'delay_reason'
+  >,
+): string {
+  if (lifecycle.last_status === 'running') {
+    return 'Cycle in progress';
+  }
+  if (lifecycle.next_run_seconds != null) {
+    return `in ${Math.max(0, Math.round(lifecycle.next_run_seconds))}s`;
+  }
+  return lifecycle.delay_reason ?? 'Manual / idle';
+}

@@ -20,7 +20,13 @@
     type BackendReadiness,
     type BackendStatus,
   } from '../lib/backend';
-  import { formatTimestamp, opsRequest, type DashboardData } from '../lib/ops';
+  import {
+    formatCyclePhase,
+    formatNextRun,
+    formatTimestamp,
+    opsRequest,
+    type DashboardData,
+  } from '../lib/ops';
 
   type ConnectionState =
     'checking' | 'connected' | 'degraded' | 'not_ready' | 'unavailable';
@@ -355,16 +361,7 @@
           </div>
           <div>
             <dt>Next run</dt>
-            <dd>
-              {#if dashboard.lifecycle.next_run_seconds != null}
-                in {Math.max(
-                  0,
-                  Math.round(dashboard.lifecycle.next_run_seconds),
-                )}s
-              {:else}
-                {dashboard.lifecycle.delay_reason ?? 'Manual / idle'}
-              {/if}
-            </dd>
+            <dd>{formatNextRun(dashboard.lifecycle)}</dd>
           </div>
           <div>
             <dt>Last success</dt>
@@ -387,7 +384,7 @@
 
         {#if dashboard.lifecycle.cycle_progress && dashboard.lifecycle.cycle_progress.phase !== 'idle'}
           <p class="progress-box">
-            Progress ({dashboard.lifecycle.cycle_progress.phase}):
+            {formatCyclePhase(dashboard.lifecycle.cycle_progress.phase)}:
             <strong>
               {dashboard.lifecycle.cycle_progress.volumes_processed}
               {#if dashboard.lifecycle.cycle_progress.volumes_total > 0}
