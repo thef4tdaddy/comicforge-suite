@@ -34,6 +34,17 @@ export function setAdminToken(
   return true;
 }
 
+export function isAdminRequestCurrent(
+  requestToken: string,
+  generation: number,
+  currentToken: string,
+  destroyed: boolean,
+): boolean {
+  return (
+    !destroyed && requestToken === currentToken && generation === authGeneration
+  );
+}
+
 export function clearAdminToken(): void {
   authGeneration += 1;
   inMemoryAdminToken = '';

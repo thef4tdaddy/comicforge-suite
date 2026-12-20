@@ -251,6 +251,8 @@ class SettingsStore:
             )
             if db.execute("SELECT schema_version FROM settings").fetchone()[0] != 1:
                 raise ValueError("Unknown settings schema")
+        jobs._settings_credential_reader = self._credential_in_db
+        jobs._settings_external_secrets_configured = external_secrets is not None
 
     def _external(self, name: str) -> Path | None:
         if name not in SECRET_NAMES:
@@ -583,10 +585,11 @@ class SettingsStore:
                         f"Integration identity mismatch for {name} blocks write operations"
                     )
         integration_fps: dict[str, str] = {}
+        external_credentials: list[str] = []
         for name in ("kapowarr", "kavita"):
             secret_name = self._integration_secret_name(name)
             if self._external(secret_name) is not None:
-                continue
+                external_credentials.append(name)
             secret_val = cycle.credentials.get(secret_name)
             integration_fps[name] = self.integration_fingerprint(
                 name,
@@ -600,6 +603,8 @@ class SettingsStore:
             "library_root": library["root"],
             "confirmed_identities": dict(cycle.confirmed_identities),
             "integration_fingerprints": integration_fps,
+            "external_integration_credentials": external_credentials,
+            "requires_credential_reader": self.external_secrets is not None,
         }
         return self.jobs.enqueue(
             library_id,

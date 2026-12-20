@@ -1,11 +1,13 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import {
     DEFAULT_DOCKER_WEBHOOK_BASE,
     buildWebhookEndpoint,
     clearAdminToken,
     getAdminToken,
+    getAuthGeneration,
+    isAdminRequestCurrent,
     setAdminToken,
   } from '../../lib/auth';
   import {
@@ -144,6 +146,23 @@
     ),
   );
 
+  let destroyed = false;
+
+  function captureSession() {
+    const requestToken = token;
+    const generation = getAuthGeneration();
+    return {
+      token: requestToken,
+      generation,
+      current: () =>
+        isAdminRequestCurrent(requestToken, generation, token, destroyed),
+    };
+  }
+
+  onDestroy(() => {
+    destroyed = true;
+  });
+
   async function request(
     path = '',
     method = 'GET',
@@ -161,42 +180,50 @@
   }
 
   async function loadWebhookStatus() {
+    const session = captureSession();
     try {
       const res = await request('/webhook');
       if (res.ok) {
-        webhookStatus = (await res.json()) as WebhookStatus;
+        const status = (await res.json()) as WebhookStatus;
+        if (session.current()) webhookStatus = status;
       }
     } catch {
-      webhookStatus = null;
+      if (session.current()) webhookStatus = null;
     }
   }
 
   async function generateWebhookToken() {
+    const session = captureSession();
     busy = true;
     webhookNotice = '';
     try {
       const res = await request('/webhook/generate', 'POST');
+      if (!session.current()) return;
       if (!res.ok) throw new Error();
       const body = (await res.json()) as {
         generated: boolean;
         token: string;
       };
+      if (!session.current()) return;
       revealedWebhookToken = body.token;
       if (data) {
         data.credentials.webhook_token = 'configured';
       }
       await loadWebhookStatus();
+      if (!session.current()) return;
       webhookNotice = body.generated
         ? 'Generated new inbound webhook token. Unsaved settings were preserved.'
         : 'Existing webhook token preserved.';
     } catch {
+      if (!session.current()) return;
       webhookNotice = 'Could not generate webhook token.';
     } finally {
-      busy = false;
+      if (session.current()) busy = false;
     }
   }
 
   async function toggleRevealWebhook() {
+    const session = captureSession();
     if (revealedWebhookToken) {
       revealedWebhookToken = null;
       return;
@@ -205,24 +232,31 @@
     webhookNotice = '';
     try {
       const res = await request('/webhook/reveal', 'POST');
+      if (!session.current()) return;
       if (!res.ok) throw new Error();
       const body = (await res.json()) as { token: string };
+      if (!session.current()) return;
       revealedWebhookToken = body.token;
     } catch {
+      if (!session.current()) return;
       webhookNotice = 'Could not reveal webhook token.';
     } finally {
-      busy = false;
+      if (session.current()) busy = false;
     }
   }
 
   async function copyWebhook(fullEndpoint: boolean) {
+    const session = captureSession();
     let tok = revealedWebhookToken;
     if (!tok) {
       try {
         const res = await request('/webhook/reveal', 'POST');
+        if (!session.current()) return;
         if (!res.ok) throw new Error();
         tok = ((await res.json()) as { token: string }).token;
+        if (!session.current()) return;
       } catch {
+        if (!session.current()) return;
         webhookNotice = 'Could not load webhook token for copy.';
         return;
       }
@@ -230,31 +264,38 @@
     const text = fullEndpoint ? buildWebhookEndpoint(webhookBaseUrl, tok) : tok;
     try {
       await navigator.clipboard.writeText(text);
+      if (!session.current()) return;
       webhookNotice = fullEndpoint
         ? 'Copied full webhook endpoint URL.'
         : 'Copied webhook token.';
     } catch {
+      if (!session.current()) return;
       webhookNotice =
         'Clipboard unavailable; reveal the token to copy manually.';
     }
   }
 
   async function rotateWebhookToken() {
+    const session = captureSession();
     busy = true;
     webhookNotice = '';
     try {
       const res = await request('/webhook/rotate', 'POST');
+      if (!session.current()) return;
       if (!res.ok) throw new Error();
       const body = (await res.json()) as { token: string };
+      if (!session.current()) return;
       revealedWebhookToken = body.token;
       confirmRotateWebhook = false;
       await loadWebhookStatus();
+      if (!session.current()) return;
       webhookNotice =
         'Webhook token rotated. Update Kapowarr with the new endpoint URL.';
     } catch {
+      if (!session.current()) return;
       webhookNotice = 'Could not rotate webhook token.';
     } finally {
-      busy = false;
+      if (session.current()) busy = false;
     }
   }
 
@@ -283,14 +324,17 @@
 
   async function load() {
     if (!token.trim()) return;
+    const session = captureSession();
     busy = true;
     notice = '';
     discordNotice = '';
     try {
       const response = await request();
       if (!response.ok) throw new Error('Could not unlock settings.');
-      setAdminToken(token);
-      data = (await response.json()) as Snapshot;
+      const snapshot = (await response.json()) as Snapshot;
+      if (!session.current()) return;
+      if (!setAdminToken(session.token, session.generation)) return;
+      data = snapshot;
       savedSettings = JSON.stringify(data.settings);
       pending = {};
       volumeIds = {};
@@ -299,11 +343,12 @@
       revealedWebhookToken = null;
       await loadWebhookStatus();
     } catch {
+      if (!session.current()) return;
       data = null;
       notice =
         'Could not unlock settings. Check the local admin token and backend.';
     } finally {
-      busy = false;
+      if (session.current()) busy = false;
     }
   }
 
@@ -327,6 +372,7 @@
   }
 
   async function save() {
+    const session = captureSession();
     if (!data) return;
     if (!hasChanges) {
       notice = 'No changes to save.';
@@ -354,6 +400,7 @@
         settings: data.settings,
         secrets: pending,
       });
+      if (!session.current()) return;
       if (!response.ok) {
         notice =
           response.status === 409
@@ -361,7 +408,9 @@
             : 'Settings not saved. Check numeric limits, endpoints and mounted library paths.';
         return;
       }
-      data = (await response.json()) as Snapshot;
+      const snapshot = (await response.json()) as Snapshot;
+      if (!session.current()) return;
+      data = snapshot;
       savedSettings = JSON.stringify(data.settings);
       pending = {};
       volumeIds = {};
@@ -369,27 +418,32 @@
       confirmDestructive = false;
       notice = 'Settings saved.';
     } catch {
+      if (!session.current()) return;
       notice = 'Could not save settings. No success was confirmed.';
     } finally {
-      busy = false;
+      if (session.current()) busy = false;
     }
   }
 
   async function connection(service: IntegrationService) {
+    const session = captureSession();
     busy = true;
     notice = '';
     try {
       const response = await request('/test/' + service, 'POST');
+      if (!session.current()) return;
       const result: ConnectionTestResult = response.ok
         ? ((await response.json()) as ConnectionTestResult)
         : { status: 'unavailable' };
+      if (!session.current()) return;
       connectionResults[service] = result;
       notice = formatIdentityStatus(service, result).summary;
     } catch {
+      if (!session.current()) return;
       connectionResults[service] = { status: 'unavailable' };
       notice = 'Connection test unavailable.';
     } finally {
-      busy = false;
+      if (session.current()) busy = false;
     }
   }
 
@@ -405,32 +459,41 @@
   }
 
   async function testDiscord() {
+    const session = captureSession();
     busy = true;
     discordNotice = '';
     try {
       const response = await request('/test/discord', 'POST');
+      if (!session.current()) return;
       let body: DiscordTestResult | null = null;
       if (response.ok) {
         body = (await response.json()) as DiscordTestResult;
       }
+      if (!session.current()) return;
       discordNotice = formatDiscordTestResult(response.status, body);
       notice = discordNotice;
     } catch {
+      if (!session.current()) return;
       discordNotice =
         'Discord test notification unavailable. Check backend connectivity.';
       notice = discordNotice;
     } finally {
-      busy = false;
+      if (session.current()) busy = false;
     }
   }
 
   async function exportConfig() {
+    const session = captureSession();
     try {
       const response = await request('/export');
+      if (!session.current()) return;
       if (!response.ok) throw new Error();
-      portable = JSON.stringify(await response.json(), null, 2);
+      const exported = await response.json();
+      if (!session.current()) return;
+      portable = JSON.stringify(exported, null, 2);
       notice = 'Export generated without credentials.';
     } catch {
+      if (!session.current()) return;
       notice = 'Export unavailable.';
     }
   }
@@ -530,6 +593,13 @@
     savedSettings = '';
     token = '';
     revealedWebhookToken = null;
+    webhookStatus = null;
+    webhookNotice = '';
+    modalCredential = null;
+    modalValue = '';
+    confirmRotateWebhook = false;
+    confirmDestructive = false;
+    busy = false;
     pending = {};
     volumeIds = {};
     connectionResults = {};
@@ -559,6 +629,7 @@
         Admin token <input
           type="password"
           bind:value={token}
+          disabled={busy}
           autocomplete="off"
         />
       </label>

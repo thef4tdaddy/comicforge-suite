@@ -1188,6 +1188,36 @@ class RetentionService:
         now = self._clock()
         cap = ret["max_deletions_per_cycle"]
 
+        cycle_invalidated = False
+
+        def stale_cycle_reason() -> str | None:
+            """Revalidate the pinned cycle immediately before each external mutation."""
+            try:
+                live = self.settings.cycle_snapshot()
+                live_verifs = self.settings.integration_verifications()
+                if any(
+                    live_verifs.get(name, {}).get("identity_status") == "mismatch"
+                    for name in ("kapowarr", "kavita")
+                ):
+                    return "integration_identity_mismatch"
+                if live.revision != cycle.revision:
+                    return "settings_changed_before_delete"
+                for name, expected in (("kapowarr", pinned_kap_fp), ("kavita", pinned_kav_fp)):
+                    secret = live.credentials.get(f"{name}_api_key")
+                    credential = secret.get_secret_value() if secret is not None else ""
+                    if (
+                        self.settings.integration_fingerprint(name, live.settings, credential)
+                        != expected
+                    ):
+                        return "settings_changed_before_delete"
+            except (OSError, ValueError):
+                return "settings_changed_before_delete"
+            return None
+
+        def hold_stale_candidate(key: str, reason: str) -> None:
+            self._mark_candidate_review(key, reason, now)
+            review.append({"candidate_key": key, "reason": reason})
+
         for candidate in preview.eligible_preview:
             if len(deleted) >= cap:
                 break
@@ -1208,25 +1238,10 @@ class RetentionService:
             # Coordinate shared per-file writer lock before checking/mutating.
             lock_dir = archive._state_dir(self.jobs.archive_state, lib_root.resolve())
             with archive._writer_lock(file_path, lock_dir):
-                # Revalidate integration identity/config/credential pin at actual deletion boundary.
-                live_snap = self.settings.snapshot()
-                live_verifs = self.settings.integration_verifications()
-                if any(
-                    live_verifs.get(name, {}).get("identity_status") == "mismatch"
-                    for name in ("kapowarr", "kavita")
-                ):
-                    self._mark_candidate_review(key, "integration_identity_mismatch", now)
-                    review.append({"candidate_key": key, "reason": "integration_identity_mismatch"})
-                    break
-                if (
-                    live_snap["revision"] != cycle.revision
-                    or self.settings.integration_fingerprint("kapowarr") != pinned_kap_fp
-                    or self.settings.integration_fingerprint("kavita") != pinned_kav_fp
-                ):
-                    self._mark_candidate_review(key, "settings_changed_before_delete", now)
-                    review.append(
-                        {"candidate_key": key, "reason": "settings_changed_before_delete"}
-                    )
+                reason = stale_cycle_reason()
+                if reason:
+                    hold_stale_candidate(key, reason)
+                    cycle_invalidated = True
                     break
 
                 # Pre-unmonitor rechecks: Keep, completion, SHA-256, pending jobs, history.
@@ -1266,6 +1281,11 @@ class RetentionService:
                     )
 
                 # Step 1: Unmonitor issue via Kapowarr.
+                reason = stale_cycle_reason()
+                if reason:
+                    hold_stale_candidate(key, reason)
+                    cycle_invalidated = True
+                    break
                 try:
                     kapowarr.unmonitor_issue(mapping.kapowarr_issue_id, authorized=True)
                 except (KapowarrAPIError, OSError, RuntimeError, ValueError):
@@ -1340,6 +1360,11 @@ class RetentionService:
                     continue
 
                 # Step 4: Delete via Kapowarr API.
+                reason = stale_cycle_reason()
+                if reason:
+                    hold_stale_candidate(key, f"{reason}_after_unmonitor")
+                    cycle_invalidated = True
+                    break
                 try:
                     kapowarr.delete_file(mapping.kapowarr_file_id, authorized=True)
                 except (KapowarrAPIError, OSError, RuntimeError, ValueError):
@@ -1428,7 +1453,7 @@ class RetentionService:
             )
 
         # Exact-match reimport restoration (CV volume + CV issue + SHA-256 + account scope).
-        for mapping in mappings:
+        for mapping in () if cycle_invalidated else mappings:
             key = _candidate_key(mapping.library_id, mapping.relative_path)
             if key in duplicate_keys:
                 continue
@@ -1475,6 +1500,16 @@ class RetentionService:
                     file_digest,
                 ):
                     continue
+                reason = stale_cycle_reason()
+                if reason:
+                    review.append(
+                        {
+                            "library_id": mapping.library_id,
+                            "relative_path": mapping.relative_path,
+                            "reason": f"{reason}_before_restore",
+                        }
+                    )
+                    break
                 try:
                     kavita.restore(
                         mapping.kavita_series_id, mapping.kavita_chapter_id, authorized=True

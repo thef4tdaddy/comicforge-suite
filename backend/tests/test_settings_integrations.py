@@ -804,3 +804,56 @@ def test_retention_deletion_loop_aborts_if_mismatch_recorded_mid_cycle(tmp_path)
     assert unmonitor_calls == []
     assert cbz.exists()
     assert any(r.get("reason") == "integration_identity_mismatch" for r in write_report.review)
+
+
+def test_external_credential_rotation_blocks_queued_write(tmp_path):
+    import zipfile
+
+    import pytest
+
+    from comicforge.core.jobs import JobStore
+    from comicforge.core.settings import Library, RuntimeSettings, SettingsStore, SettingsUpdate
+
+    state = tmp_path / "state"
+    lib = tmp_path / "comics"
+    lib.mkdir()
+    cbz = lib / "issue.cbz"
+    with zipfile.ZipFile(cbz, "w") as zf:
+        zf.writestr("001.jpg", b"original")
+    original = cbz.read_bytes()
+    external = tmp_path / "secrets"
+    external.mkdir()
+    key = external / "kapowarr_api_key"
+    key.write_text("external-key-1")
+
+    jobs = JobStore(state)
+    store = SettingsStore(jobs, external)
+    snap = store.snapshot()
+    cfg = RuntimeSettings.model_validate(snap["settings"])
+    cfg.libraries = [Library(id="main", root=str(lib))]
+    cfg.processing_mode = "write"
+    store.update(SettingsUpdate(revision=snap["revision"], settings=cfg))
+    jobs.scan_library("main", settle=0, inspect=False)
+    jobs.scan_library("main", settle=0, inspect=False)
+    job = store.enqueue("main", "issue.cbz", "test.write", {}, mode="write", authorized=True)
+    assert jobs.settings_pin_is_current(job)
+    assert not JobStore(state).settings_pin_is_current(job)
+    assert "external-key-1" not in str(job.payload)
+
+    # Direct Core/flow enqueue must also pin the live external credentials.
+    direct = jobs.enqueue("main", "issue.cbz", "test.write", {}, mode="write", authorized=True)
+    assert jobs.settings_pin_is_current(direct)
+    assert not JobStore(state).settings_pin_is_current(direct)
+
+    key.write_text("external-key-2")
+    assert not jobs.settings_pin_is_current(job)
+    assert not jobs.settings_pin_is_current(direct)
+
+    def handler(ctx):
+        ctx.before_publish()
+        pytest.fail("Stale external credentials must not authorize writes")
+
+    with jobs.worker() as worker:
+        ran = worker.run_one({"test.write": handler})
+    assert ran is not None and ran.status == "review"
+    assert cbz.read_bytes() == original

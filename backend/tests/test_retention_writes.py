@@ -288,3 +288,73 @@ def test_deletion_safety_gates_absence_unmonitor_symlink_and_duplicates(tmp_path
     link.symlink_to(outside)
     link_map = _mapping(rel="Series A/linked.cbz")
     assert svc_ghost.preview_cycle([link_map]).countdowns == ()
+
+
+@pytest.mark.parametrize("boundary", ["unmonitor", "delete", "restore"])
+def test_retention_rechecks_credentials_at_each_mutation(tmp_path, monkeypatch, boundary):
+    root = tmp_path / "library"
+    root.mkdir()
+    book = root / "Series A" / "issue1.cbz"
+    make_cbz(book)
+    original = book.read_bytes()
+    now = [1_700_000_000.0]
+    jobs = JobStore(tmp_path / "state", clock=lambda: now[0])
+    settings = SettingsStore(jobs)
+    configure(settings, root)
+    kap = MockKapowarr(book)
+    kav = MockKavita(chapters={101: {"id": 101, "pages": 20, "pagesRead": 20}})
+    service = RetentionService(
+        jobs,
+        settings,
+        kavita_factory=lambda u, k: kav,
+        kapowarr_factory=lambda u, k: kap,
+        clock=lambda: now[0],
+    )
+    monkeypatch.setattr(DiscordNotifier, "send", lambda *args, **kwargs: True)
+    mapping = _mapping()
+    service.preview_cycle([mapping])
+    now[0] += 31 * 86400
+    if boundary == "restore":
+        assert service.write_cycle([mapping], authorized=True).deleted
+        book.write_bytes(original)
+        kav.chapters[101]["pagesRead"] = 0
+
+    # Inject the change only after the internal preview has completed.
+    preview = service.preview_cycle
+    armed = False
+
+    def preview_then_arm(*args, **kwargs):
+        nonlocal armed
+        result = preview(*args, **kwargs)
+        armed = True
+        return result
+
+    monkeypatch.setattr(service, "preview_cycle", preview_then_arm)
+    keep = kav.keep
+    chapter = kav.chapter
+
+    def changed_keep(list_id):
+        if armed and (
+            (boundary == "unmonitor" and kap.monitored)
+            or (boundary == "delete" and not kap.monitored)
+        ):
+            settings.set_secret("kapowarr_api_key", "rotated-key")
+        return keep(list_id)
+
+    def changed_chapter(chapter_id):
+        if armed and boundary == "restore":
+            settings.set_secret("kavita_api_key", "rotated-key")
+        return chapter(chapter_id)
+
+    monkeypatch.setattr(kav, "keep", changed_keep)
+    monkeypatch.setattr(kav, "chapter", changed_chapter)
+    report = service.write_cycle([mapping], authorized=True)
+    assert report.status == "completed"
+    assert not report.deleted and not report.restored
+    assert book.read_bytes() == original
+    assert not kav.restored
+    if boundary == "unmonitor":
+        assert not kap.unmonitored and not kap.deleted
+    elif boundary == "delete":
+        assert kap.unmonitored == [2] and not kap.deleted
+    assert any("settings_changed_before_delete" in row["reason"] for row in report.review)

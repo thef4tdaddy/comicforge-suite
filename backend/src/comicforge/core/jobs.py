@@ -6,6 +6,7 @@ must use the shared archive transaction for writes.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -144,6 +145,10 @@ class JobStore:
         self.path = self.directory / "core.sqlite3"
         self.archive_state = self.directory / "archive-state"
         self.clock = clock
+        self._settings_credential_reader: Callable[[sqlite3.Connection, str], str | None] | None = (
+            None
+        )
+        self._settings_external_secrets_configured = False
         if self.path.is_symlink():
             raise ValueError("Unsafe database path")
         with self._connect() as db:
@@ -467,6 +472,10 @@ class JobStore:
                         "library_id": library_id,
                         "library_root": str(root),
                         "confirmed_identities": identities,
+                        "integration_fingerprints": self._integration_fingerprints(
+                            db, current["settings"]
+                        ),
+                        "requires_credential_reader": self._settings_external_secrets_configured,
                     }
                     serialized_payload = _json(job_payload)
             if idempotency_key is not None:
@@ -544,6 +553,34 @@ class JobStore:
             "settings": config.model_dump(mode="json"),
         }
 
+    def _integration_fingerprints(
+        self, db: sqlite3.Connection, settings: Mapping[str, Any]
+    ) -> dict[str, str]:
+        fingerprints = {}
+        for name in ("kapowarr", "kavita"):
+            secret_key = f"{name}_api_key"
+            if self._settings_credential_reader is not None:
+                cred = self._settings_credential_reader(db, secret_key)
+            else:
+                row = db.execute(
+                    "SELECT value FROM setting_secrets WHERE name=?", (secret_key,)
+                ).fetchone()
+                cred = row["value"] if row else None
+            cred_hash = hashlib.sha256(cred.encode("utf-8")).hexdigest() if cred else ""
+            section = settings.get(name) or {}
+            payload = json.dumps(
+                {
+                    "integration": name,
+                    "url": section.get("url") or "",
+                    "confirmed_identity": section.get("confirmed_identity"),
+                    "cred_hash": cred_hash,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            fingerprints[name] = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return fingerprints
+
     def settings_pin_is_current(self, job: Job) -> bool:
         if job.mode != "write" or "__settings_pin" not in job.payload:
             return True
@@ -551,6 +588,7 @@ class JobStore:
         if not isinstance(pin, dict):
             return False
         with self._connect() as db:
+            db.execute("BEGIN")
             current = self._settings_snapshot(db)
             root = db.execute("SELECT root FROM libraries WHERE id=?", (job.library_id,)).fetchone()
             if not current or not root:
@@ -569,41 +607,17 @@ class JobStore:
                 if mismatched is not None:
                     return False
             pinned_fps = pin.get("integration_fingerprints")
-            if isinstance(pinned_fps, dict):
-                import hashlib
-
-                has_secrets = db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='setting_secrets'"
-                ).fetchone()
-                secrets_map: dict[str, str] = {}
-                if has_secrets is not None:
-                    for srow in db.execute(
-                        "SELECT name, value FROM setting_secrets "
-                        "WHERE name IN ('kapowarr_api_key', 'kavita_api_key')"
-                    ).fetchall():
-                        secrets_map[srow["name"]] = srow["value"]
-                for name, secret_key in (
-                    ("kapowarr", "kapowarr_api_key"),
-                    ("kavita", "kavita_api_key"),
-                ):
-                    if name not in pinned_fps:
-                        continue
-                    cred = secrets_map.get(secret_key, "")
-                    cred_hash = hashlib.sha256(cred.encode("utf-8")).hexdigest() if cred else ""
-                    section = current["settings"].get(name) or {}
-                    fp_payload = json.dumps(
-                        {
-                            "integration": name,
-                            "url": section.get("url") or "",
-                            "confirmed_identity": section.get("confirmed_identity"),
-                            "cred_hash": cred_hash,
-                        },
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    )
-                    current_fp = hashlib.sha256(fp_payload.encode("utf-8")).hexdigest()
-                    if pinned_fps[name] != current_fp:
-                        return False
+            if not isinstance(pinned_fps, dict) or set(pinned_fps) != {"kapowarr", "kavita"}:
+                return False
+            if self._settings_credential_reader is None and (
+                pin.get("requires_credential_reader") or pin.get("external_integration_credentials")
+            ):
+                return False
+            try:
+                if pinned_fps != self._integration_fingerprints(db, current["settings"]):
+                    return False
+            except (OSError, ValueError, sqlite3.Error):
+                return False
         identities = {
             name: current["settings"][name]["confirmed_identity"]
             for name in ("kapowarr", "kavita")

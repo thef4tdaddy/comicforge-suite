@@ -6,6 +6,7 @@ import {
   dashboardPollIntervalMs,
   getAdminToken,
   getAuthGeneration,
+  isAdminRequestCurrent,
   setAdminToken,
 } from './auth';
 
@@ -19,6 +20,24 @@ describe('in-memory admin token store', () => {
 
     clearAdminToken();
     expect(getAdminToken()).toBe('');
+  });
+
+  it('discards settings responses after navigation, token change or lock', () => {
+    clearAdminToken();
+    const generation = getAuthGeneration();
+    expect(isAdminRequestCurrent('token', generation, 'token', false)).toBe(
+      true,
+    );
+    expect(isAdminRequestCurrent('token', generation, 'token', true)).toBe(
+      false,
+    );
+    expect(isAdminRequestCurrent('token', generation, 'other', false)).toBe(
+      false,
+    );
+    clearAdminToken();
+    expect(isAdminRequestCurrent('token', generation, 'token', false)).toBe(
+      false,
+    );
   });
 
   it('rejects stale async re-unlock after lock increments generation', () => {
