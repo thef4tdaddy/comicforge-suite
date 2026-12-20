@@ -42,7 +42,39 @@ def test_version_endpoint_uses_package_metadata() -> None:
         response = client.get("/api/version")
 
     assert response.status_code == 200
-    assert response.json() == {"name": "ComicForge", "version": version("comicforge-suite")}
+    assert response.json() == {
+        "name": "ComicForge",
+        "version": version("comicforge-suite"),
+        "channel": "local",
+    }
+
+
+def test_version_endpoint_reports_valid_build_metadata_and_sanitizes_invalid(
+    monkeypatch,
+) -> None:
+    sha = "a" * 40
+    monkeypatch.setenv("COMICFORGE_BUILD_CHANNEL", "preview")
+    monkeypatch.setenv("COMICFORGE_BUILD_REVISION", sha)
+    with TestClient(create_app(Settings())) as client:
+        response = client.get("/api/version")
+    assert response.status_code == 200
+    assert response.json() == {
+        "name": "ComicForge",
+        "version": version("comicforge-suite"),
+        "channel": "preview",
+        "revision": sha,
+    }
+
+    monkeypatch.setenv("COMICFORGE_BUILD_CHANNEL", "nightly")
+    monkeypatch.setenv("COMICFORGE_BUILD_REVISION", "not-a-sha")
+    with TestClient(create_app(Settings())) as client:
+        fallback = client.get("/api/version")
+    assert fallback.status_code == 200
+    assert fallback.json() == {
+        "name": "ComicForge",
+        "version": version("comicforge-suite"),
+        "channel": "local",
+    }
 
 
 def test_json_logging_omits_unapproved_record_fields() -> None:

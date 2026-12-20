@@ -67,3 +67,17 @@ def test_container_permits_setup_after_verified_migration_with_disabled_schedule
     }
     assert client.get("/api/version").status_code == 200
     assert client.get("/settings").status_code == 200
+
+
+def test_version_exposes_published_build_identity(tmp_path, monkeypatch):
+    from comicforge.api.app import create_app
+
+    revision = "a" * 64
+    monkeypatch.setenv("COMICFORGE_BUILD_CHANNEL", "preview")
+    monkeypatch.setenv("COMICFORGE_BUILD_REVISION", revision)
+    response = TestClient(create_app(state_directory=tmp_path)).get("/api/version")
+    assert response.status_code == 200
+    build = response.json()
+    assert build["name"] == "ComicForge" and build["version"]
+    assert build["channel"] == "preview"
+    assert build["revision"] == revision

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import hashlib
 import secrets
 from pathlib import Path
 
@@ -18,6 +19,10 @@ SESSION_SECONDS = 12 * 3600
 REMEMBER_SECONDS = 30 * 86400
 _WINDOW_SECONDS = 300
 _MAX_ATTEMPTS = 10
+
+
+def _digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 class RateLimited(Exception):

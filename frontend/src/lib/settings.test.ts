@@ -120,32 +120,56 @@ describe('formatDiscordTestResult', () => {
 });
 
 describe('newlyDestructiveActions', () => {
-  it('returns empty when changing unrelated settings while write mode is already saved', () => {
-    const saved = {
-      processing_mode: 'write' as const,
-      remove_cbr_source: false,
-      retention: { mode: 'off' as const },
-    };
-    const current = { ...saved };
-    expect(newlyDestructiveActions(saved, current)).toEqual([]);
+  const preview = {
+    processing_mode: 'preview' as const,
+    convert_cbr: false,
+    remove_cbr_source: false,
+    retention: { mode: 'off' as const },
+  };
+  const write = { ...preview, processing_mode: 'write' as const };
+  const destructive = {
+    ...write,
+    convert_cbr: true,
+    remove_cbr_source: true,
+    retention: { mode: 'write' as const },
+  };
+  const actions = [
+    'Enable CBR source file removal after verified conversion',
+    'Enable retention write mode (verified file deletion)',
+  ];
+
+  it('allows ordinary saves, automatic writes, and conversion without removal', () => {
+    expect(newlyDestructiveActions(preview, preview)).toEqual([]);
+    expect(newlyDestructiveActions(preview, write)).toEqual([]);
+    expect(
+      newlyDestructiveActions(write, { ...write, convert_cbr: true }),
+    ).toEqual([]);
   });
 
-  it('lists only newly enabled destructive actions', () => {
-    const saved = {
-      processing_mode: 'preview' as const,
-      remove_cbr_source: false,
-      retention: { mode: 'preview' as const },
-    };
-    const current = {
-      processing_mode: 'write' as const,
-      remove_cbr_source: true,
-      retention: { mode: 'write' as const },
-    };
-    expect(newlyDestructiveActions(saved, current)).toEqual([
-      'Enable automatic write processing mode',
-      'Enable CBR source file removal after verified conversion',
-      'Enable retention write mode (verified file deletion)',
-    ]);
+  it('confirms destructive actions when they become effective', () => {
+    expect(newlyDestructiveActions(write, destructive)).toEqual(actions);
+    expect(
+      newlyDestructiveActions(
+        { ...destructive, processing_mode: 'preview' },
+        destructive,
+      ),
+    ).toEqual(actions);
+    expect(
+      newlyDestructiveActions(
+        { ...destructive, convert_cbr: false },
+        destructive,
+      ),
+    ).toEqual(actions.slice(0, 1));
+  });
+
+  it('does not reconfirm actions already enabled or disabled by preview mode', () => {
+    expect(newlyDestructiveActions(destructive, destructive)).toEqual([]);
+    expect(
+      newlyDestructiveActions(preview, {
+        ...destructive,
+        processing_mode: 'preview',
+      }),
+    ).toEqual([]);
   });
 });
 

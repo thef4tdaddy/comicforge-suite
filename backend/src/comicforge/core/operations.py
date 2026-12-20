@@ -50,6 +50,23 @@ def sanitize_error(value: str | None) -> str | None:
     return "operation_failed"
 
 
+def _job_display_fields(job: Job) -> tuple[str | None, str | None]:
+    payload = job.payload if isinstance(job.payload, dict) else {}
+    volume = payload.get("volume") if isinstance(payload.get("volume"), dict) else {}
+    issue = payload.get("issue") if isinstance(payload.get("issue"), dict) else {}
+    raw_title = payload.get("title") or volume.get("title")
+    raw_issue = payload.get("issue_number")
+    if raw_issue is None:
+        raw_issue = issue.get("issue_number")
+    title = raw_title.strip() if isinstance(raw_title, str) and raw_title.strip() else None
+    issue_number: str | None = None
+    if isinstance(raw_issue, str) and raw_issue.strip():
+        issue_number = raw_issue.strip()
+    elif isinstance(raw_issue, (int, float)) and not isinstance(raw_issue, bool):
+        issue_number = str(raw_issue)
+    return title, issue_number
+
+
 def _public_job(job: Job, *, uncertain_job_ids: set[str] | None = None) -> dict[str, Any]:
     result = job.result or {}
     rollback_eligible = (
@@ -65,14 +82,19 @@ def _public_job(job: Job, *, uncertain_job_ids: set[str] | None = None) -> dict[
         uncertain_job_ids is not None and job.id in uncertain_job_ids
     )
     retry_eligible = job.status in ("review", "failed") and not uncertain
+    title, issue_number = _job_display_fields(job)
     return {
         "id": job.id,
         "library_id": job.library_id,
         "relative_path": job.relative_path,
+        "title": title,
+        "issue_number": issue_number,
         "kind": job.kind,
         "mode": job.mode,
         "settings_revision": job.settings_revision,
         "status": job.status,
+        "created_at": job.created,
+        "updated_at": job.updated,
         "attempts": job.attempts,
         "max_attempts": job.max_attempts,
         "cancel_requested": job.cancel_requested,

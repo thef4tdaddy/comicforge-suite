@@ -120,12 +120,16 @@ class RuntimeLifecycle:
         self._owner_id: str | None = None
         self._wake_reason: str | None = None
         self._started_once = False
+        self._logged_settings_revision: int | None = None
+        self._reported_stalled_cycle: float | None = None
         self._started_at: float | None = None
         self._cycle_progress: dict[str, Any] = {
             "phase": "idle",
             "volumes_processed": 0,
             "volumes_total": 0,
             "batches_processed": 0,
+            "archives_inspected": 0,
+            "last_archive_activity_at": None,
         }
 
         with self.jobs._connect() as db:
@@ -196,11 +200,11 @@ class RuntimeLifecycle:
             self._thread = threading.Thread(
                 target=self._loop, name="comicforge-lifecycle", daemon=True
             )
-            self._thread.start()
             logger.info(
-                "Lifecycle scheduler started: recovered_interrupted_jobs=%d",
+                "ComicForge scheduler starting (recovered interrupted jobs: %d)",
                 recovered,
             )
+            self._thread.start()
             return True
 
     def stop(self, *, timeout: float = 5.0) -> None:
@@ -287,6 +291,9 @@ class RuntimeLifecycle:
         volumes_processed: int | None = None,
         volumes_total: int | None = None,
         batches_processed: int | None = None,
+        archives_inspected: int | None = None,
+        last_archive_activity_at: float | None = None,
+        reset_archive_activity: bool = False,
     ) -> dict[str, Any]:
         with self._progress_lock:
             if phase is not None:
@@ -297,6 +304,14 @@ class RuntimeLifecycle:
                 self._cycle_progress["volumes_total"] = volumes_total
             if batches_processed is not None:
                 self._cycle_progress["batches_processed"] = batches_processed
+            if reset_archive_activity:
+                self._cycle_progress["archives_inspected"] = 0
+                self._cycle_progress["last_archive_activity_at"] = None
+            else:
+                if archives_inspected is not None:
+                    self._cycle_progress["archives_inspected"] = archives_inspected
+                if last_archive_activity_at is not None:
+                    self._cycle_progress["last_archive_activity_at"] = last_archive_activity_at
             return dict(self._cycle_progress)
 
     def _invoke_reconcile(
@@ -305,6 +320,8 @@ class RuntimeLifecycle:
         *,
         stopping: Callable[[], bool],
         on_progress: Callable[[int, int], None],
+        on_phase_progress: Callable[[str, int, int, int], None] | None = None,
+        on_archive_activity: Callable[[bool], None] | None = None,
     ) -> ReconciliationReport:
         params = inspect.signature(reconciler.reconcile).parameters
         has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
@@ -313,6 +330,10 @@ class RuntimeLifecycle:
             kwargs["stopping"] = stopping
         if has_varkw or "on_progress" in params:
             kwargs["on_progress"] = on_progress
+        if on_phase_progress is not None and (has_varkw or "on_phase_progress" in params):
+            kwargs["on_phase_progress"] = on_phase_progress
+        if on_archive_activity is not None and (has_varkw or "on_archive_activity" in params):
+            kwargs["on_archive_activity"] = on_archive_activity
         return reconciler.reconcile(**kwargs)
 
     def status(self) -> dict[str, Any]:
@@ -361,7 +382,7 @@ class RuntimeLifecycle:
                 row = db.execute("SELECT * FROM runtime_lifecycle WHERE singleton=1").fetchone()
                 failed_deliveries = db.execute(
                     """SELECT COUNT(*) FROM external_deliveries
-                    WHERE state IN ('failed','review')"""
+                    WHERE dismissed_at IS NULL AND state IN ('failed','review')"""
                 ).fetchone()[0]
                 ret_row = db.execute(
                     "SELECT status FROM retention_last_run WHERE singleton=1"
@@ -439,6 +460,13 @@ class RuntimeLifecycle:
             and (last_heartbeat is None or (now - last_heartbeat) > self._stale_seconds)
         )
         if stale:
+            if self._reported_stalled_cycle != (last_cycle_started or 0.0):
+                self._reported_stalled_cycle = last_cycle_started or 0.0
+                logger.warning(
+                    "Scheduler stalled: cycle=%s phase=%s; no recent progress heartbeat",
+                    last_status,
+                    self._cycle_progress.get("phase", "unknown"),
+                )
             return (
                 503,
                 {
@@ -450,6 +478,7 @@ class RuntimeLifecycle:
                 },
             )
 
+        self._reported_stalled_cycle = None
         scheduler_state = (
             "disabled"
             if last_status == "disabled"
@@ -478,6 +507,7 @@ class RuntimeLifecycle:
                 volumes_processed=0,
                 volumes_total=0,
                 batches_processed=0,
+                reset_archive_activity=True,
             )
             logger.info("Lifecycle cycle started", extra={"event": "cycle_start"})
             with self.jobs._connect() as db:
@@ -493,6 +523,20 @@ class RuntimeLifecycle:
             try:
                 cycle = self.settings.cycle_snapshot()
                 config = cycle.settings
+                if self._logged_settings_revision != cycle.revision:
+                    logger.info(
+                        "Runtime configuration: mode=%s libraries=%d polling=%ss "
+                        "ForgeTag=%s retention=%s Kapowarr=%s Kavita=%s Discord=%s",
+                        config["processing_mode"],
+                        len(config["libraries"]),
+                        config["poll_seconds"],
+                        "enabled" if config["modules"]["forgetag"] else "off",
+                        config["retention"]["mode"],
+                        "enabled" if config["kapowarr"]["enabled"] else "off",
+                        "enabled" if config["kavita"]["enabled"] else "off",
+                        "enabled" if config["discord_enabled"] else "off",
+                    )
+                    self._logged_settings_revision = cycle.revision
                 poll = float(config["poll_seconds"])
                 settle = float(config["settle_seconds"])
                 reconcile = (
@@ -503,6 +547,10 @@ class RuntimeLifecycle:
                 kapowarr = config["kapowarr"]
                 forgetag_enabled = bool(config["modules"]["forgetag"])
                 if not forgetag_enabled or not kapowarr["enabled"] or not kapowarr["url"]:
+                    logger.warning(
+                        "Processing paused: enable ForgeTag and configure an enabled Kapowarr "
+                        "connection in Settings"
+                    )
                     return self._finish_cycle(
                         status="disabled",
                         delay_seconds=None,
@@ -512,11 +560,39 @@ class RuntimeLifecycle:
                 api_key_secret = cycle.credentials.get("kapowarr_api_key")
                 api_key = api_key_secret.get_secret_value() if api_key_secret else None
                 if not api_key:
+                    logger.warning("Processing paused: add the Kapowarr API key in Settings")
                     return self._finish_cycle(
                         status="disabled",
                         delay_seconds=None,
                         delay_reason="disabled",
                     )
+
+                last_hb_mono = self._monotonic()
+                last_archive_signal_mono = float("-inf")
+                archives_inspected = 0
+                last_phase = "starting"
+
+                def _bounded_heartbeat(*, force: bool = False) -> None:
+                    nonlocal last_hb_mono
+                    now_mono = self._monotonic()
+                    if force or (now_mono - last_hb_mono) >= 2.0:
+                        self.heartbeat()
+                        last_hb_mono = now_mono
+
+                def _on_archive_activity(completed: bool) -> None:
+                    """Record real observed archive inspection work (never driven by heartbeats)."""
+                    nonlocal archives_inspected, last_archive_signal_mono
+                    now_mono = self._monotonic()
+                    if completed:
+                        archives_inspected += 1
+                        last_archive_signal_mono = now_mono
+                        self._set_progress(
+                            archives_inspected=archives_inspected,
+                            last_archive_activity_at=self._clock(),
+                        )
+                    elif (now_mono - last_archive_signal_mono) >= 1.0:
+                        last_archive_signal_mono = now_mono
+                        self._set_progress(last_archive_activity_at=self._clock())
 
                 def _on_reconcile_progress(processed: int, total: int) -> None:
                     nonlocal reconcile_batches, reconcile_volumes
@@ -524,12 +600,12 @@ class RuntimeLifecycle:
                         reconcile_batches += 1
                     reconcile_volumes = processed
                     self._set_progress(
-                        phase="reconciling",
+                        phase="snapshot_fetch",
                         volumes_processed=processed,
                         volumes_total=total,
                         batches_processed=reconcile_batches,
                     )
-                    self.heartbeat()
+                    _bounded_heartbeat(force=True)
                     logger.info(
                         "Reconciliation snapshot progress: %d/%d volumes (%d batches)",
                         processed,
@@ -543,12 +619,36 @@ class RuntimeLifecycle:
                         },
                     )
 
+                def _on_phase_progress(
+                    phase: str, processed: int, total: int, batches: int
+                ) -> None:
+                    nonlocal last_phase
+                    phase_changed = phase != last_phase
+                    last_phase = phase
+                    self._set_progress(
+                        phase=phase,
+                        volumes_processed=processed,
+                        volumes_total=total,
+                        batches_processed=batches,
+                    )
+                    _bounded_heartbeat(force=phase_changed)
+                    if phase_changed:
+                        logger.info(
+                            "Reconciliation phase: %s (%d/%d, batches=%d)",
+                            phase,
+                            processed,
+                            total,
+                            batches,
+                        )
+
                 client = self._client_factory(kapowarr["url"], api_key)
                 reconciler = self._reconciler_factory(self.jobs, self.settings, client)
                 report = self._invoke_reconcile(
                     reconciler,
                     stopping=self._stop_event.is_set,
                     on_progress=_on_reconcile_progress,
+                    on_phase_progress=_on_phase_progress,
+                    on_archive_activity=_on_archive_activity,
                 )
                 volumes_processed = (
                     len(report.volume_ids) if report.volume_ids else reconcile_volumes
@@ -561,13 +661,25 @@ class RuntimeLifecycle:
                 jobs_run = 0
                 completed_previews = []
                 if report.status == "completed":
+                    self._set_progress(
+                        phase="job_processing",
+                        volumes_processed=0,
+                        volumes_total=self._max_jobs_per_cycle,
+                        batches_processed=batches_processed,
+                    )
+                    _bounded_heartbeat(force=True)
                     while jobs_run < self._max_jobs_per_cycle and not self._stop_event.is_set():
                         job = reconciler.run_one()
                         if job is None:
                             break
                         jobs_run += 1
-                        if jobs_run % 25 == 0:
-                            self.heartbeat()
+                        self._set_progress(
+                            phase="job_processing",
+                            volumes_processed=jobs_run,
+                            volumes_total=self._max_jobs_per_cycle,
+                            batches_processed=batches_processed,
+                        )
+                        _bounded_heartbeat(force=(jobs_run % 25 == 0))
                         if job.status == "completed":
                             completed_previews.append(job)
 
@@ -655,12 +767,14 @@ class RuntimeLifecycle:
                         delivery_report.accepted
                         or delivery_report.retried
                         or delivery_report.failed
+                        or delivery_report.review
                     ):
                         logger.info(
-                            "External delivery batch: accepted=%d retried=%d failed=%d",
+                            "External deliveries: accepted=%d retrying=%d failed=%d review=%d",
                             len(delivery_report.accepted),
                             len(delivery_report.retried),
                             len(delivery_report.failed),
+                            len(delivery_report.review),
                         )
 
                 # Opt-in retention (off by default; preview cannot delete; write uses #81 guards).

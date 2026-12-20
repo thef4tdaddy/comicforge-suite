@@ -1,9 +1,10 @@
 import logging
 import os
+import re
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from functools import lru_cache
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
@@ -49,7 +50,22 @@ def create_app(
 ) -> FastAPI:
     application_settings = settings or Settings.from_environment()
     configure_logging(application_settings)
-    logging.getLogger("comicforge").info("Application initialized")
+    try:
+        release_version = version("comicforge-suite")
+    except PackageNotFoundError:
+        release_version = "dev"
+    channel = os.environ.get("COMICFORGE_BUILD_CHANNEL", "local")
+    if channel not in {"preview", "release", "local"}:
+        channel = "local"
+    revision = os.environ.get("COMICFORGE_BUILD_REVISION", "")
+    if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", revision):
+        revision = ""
+    logging.getLogger("comicforge").info(
+        "ComicForge %s starting (channel=%s, revision=%s)",
+        release_version,
+        channel,
+        revision[:12] or "unavailable",
+    )
     state = state_directory or Path(
         os.environ.get("COMICFORGE_STATE_DIR", str(Path.home() / ".local/state/comicforge"))
     )
@@ -157,7 +173,10 @@ def create_app(
 
     @application.get("/api/version")
     def application_version() -> dict[str, str]:
-        return {"name": "ComicForge", "version": version("comicforge-suite")}
+        build = {"name": "ComicForge", "version": release_version, "channel": channel}
+        if revision:
+            build["revision"] = revision
+        return build
 
     return application
 

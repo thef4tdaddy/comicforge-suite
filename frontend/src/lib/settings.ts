@@ -134,6 +134,7 @@ export function formatDiscordTestResult(
 
 export type DestructiveSlice = {
   processing_mode: 'preview' | 'write';
+  convert_cbr: boolean;
   remove_cbr_source: boolean;
   retention: { mode: 'off' | 'preview' | 'write' };
 };
@@ -144,16 +145,19 @@ export function newlyDestructiveActions(
 ): string[] {
   if (!current) return [];
   const actions: string[] = [];
+  if (current.processing_mode !== 'write') return [];
+  const wasWriting = saved?.processing_mode === 'write';
   if (
-    current.processing_mode === 'write' &&
-    saved?.processing_mode !== 'write'
+    current.convert_cbr &&
+    current.remove_cbr_source &&
+    !(wasWriting && saved.convert_cbr && saved.remove_cbr_source)
   ) {
-    actions.push('Enable automatic write processing mode');
-  }
-  if (current.remove_cbr_source && !saved?.remove_cbr_source) {
     actions.push('Enable CBR source file removal after verified conversion');
   }
-  if (current.retention.mode === 'write' && saved?.retention.mode !== 'write') {
+  if (
+    current.retention.mode === 'write' &&
+    !(wasWriting && saved.retention.mode === 'write')
+  ) {
     actions.push('Enable retention write mode (verified file deletion)');
   }
   return actions;
