@@ -403,3 +403,156 @@ def test_settings_test_kavita_identity_states_and_account_scope_safety(tmp_path,
     # Confirming the new identity moves existing queued write jobs to review.
     save_kavita("bob (id:2)")
     assert jobs.get(job.id).status == "review"
+
+
+def test_verification_invalidated_on_url_credential_or_identity_change_and_stale_test_discarded(
+    tmp_path, monkeypatch
+):
+    from comicforge.core.jobs import JobStore
+    from comicforge.core.settings import SettingsStore
+
+    state = tmp_path / "state"
+    app = create_app(state_directory=state)
+    client = TestClient(app)
+    headers = _unlock(client, state)
+
+    def put_kapowarr(url: str, confirmed: str | None, secret: str | None = None) -> int:
+        snap = client.get("/api/settings", headers=headers).json()
+        snap["settings"]["kapowarr"]["url"] = url
+        snap["settings"]["kapowarr"]["confirmed_identity"] = confirmed
+        payload: dict = {"revision": snap["revision"], "settings": snap["settings"]}
+        if secret is not None:
+            payload["secrets"] = {"kapowarr_api_key": secret}
+        res = client.put("/api/settings", headers=headers, json=payload)
+        assert res.status_code == 200
+        return res.json()["revision"]
+
+    monkeypatch.setattr(KapowarrClient, "list_volumes", lambda self: [{"id": 1}])
+    monkeypatch.setattr(
+        KapowarrClient,
+        "detect_identity",
+        lambda self: {"detected_identity": "kap-1", "version": "1.0", "database_version": "5"},
+    )
+
+    store = SettingsStore(JobStore(state))
+    put_kapowarr("http://kap-a.local:5656", "kap-1", "key-1")
+    res = client.post("/api/settings/test/kapowarr", headers=headers)
+    assert res.status_code == 200
+    assert store.integration_verifications()["kapowarr"]["verified"] is True
+
+    # 1. URL change invalidates verification.
+    put_kapowarr("http://kap-b.local:5656", "kap-1")
+    assert "kapowarr" not in store.integration_verifications()
+
+    # Re-verify, then change credential -> invalidated.
+    assert client.post("/api/settings/test/kapowarr", headers=headers).status_code == 200
+    assert store.integration_verifications()["kapowarr"]["verified"] is True
+    put_kapowarr("http://kap-b.local:5656", "kap-1", "key-2")
+    assert "kapowarr" not in store.integration_verifications()
+
+    # Re-verify, then change confirmed_identity -> invalidated.
+    assert client.post("/api/settings/test/kapowarr", headers=headers).status_code == 200
+    assert store.integration_verifications()["kapowarr"]["verified"] is True
+    put_kapowarr("http://kap-b.local:5656", "kap-2")
+    assert "kapowarr" not in store.integration_verifications()
+
+    # 2. Concurrent settings change while test is in flight -> stale verification discarded.
+    rev_before = put_kapowarr("http://kap-c.local:5656", "kap-1", "key-3")
+    fp_before = store.integration_fingerprint("kapowarr")
+    put_kapowarr("http://kap-d.local:5656", "kap-1")
+    persisted = store.record_integration_verification(
+        "kapowarr",
+        verified=True,
+        detected_identity="kap-1",
+        identity_status="matched",
+        expected_revision=rev_before,
+        expected_fingerprint=fp_before,
+    )
+    assert persisted is False
+    assert "kapowarr" not in store.integration_verifications()
+
+
+def test_identity_mismatch_blocks_destructive_writes_and_kavita_scope_stays_account_bound(
+    tmp_path, monkeypatch
+):
+    import pytest
+
+    from comicforge.core.jobs import JobStore
+    from comicforge.core.settings import Library, RuntimeSettings, SettingsStore, SettingsUpdate
+    from comicforge.modules.audit.retention import RetentionService, _account_scope
+
+    state = tmp_path / "state"
+    lib = tmp_path / "comics"
+    lib.mkdir()
+    (lib / "issue.cbz").write_bytes(b"archive")
+
+    jobs = JobStore(state)
+    store = SettingsStore(jobs)
+    snap = store.snapshot()
+    cfg = RuntimeSettings.model_validate(snap["settings"])
+    cfg.libraries = [Library(id="main", root=str(lib))]
+    cfg.processing_mode = "write"
+    cfg.kapowarr.enabled = True
+    cfg.kapowarr.url = "http://kap.local:5656"
+    cfg.kapowarr.confirmed_identity = "kap-expected"
+    cfg.kavita.enabled = True
+    cfg.kavita.url = "http://kav.local:5000"
+    cfg.kavita.confirmed_identity = "kav-server-1"
+    cfg.retention.mode = "write"
+    cfg.retention.keep_list_id = 1
+    store.update(
+        SettingsUpdate(
+            revision=snap["revision"],
+            settings=cfg,
+            secrets={"kapowarr_api_key": "kap-key", "kavita_api_key": "kav-user-a"},
+        )
+    )
+
+    # Record a mismatch for Kapowarr: verified MUST be forced False.
+    store.record_integration_verification(
+        "kapowarr",
+        verified=True,
+        detected_identity="kap-other",
+        identity_status="mismatch",
+    )
+    assert store.integration_verifications()["kapowarr"]["verified"] is False
+
+    # Write job enqueue must fail closed on mismatch.
+    cycle = store.cycle_snapshot(
+        confirmed_identities={"kapowarr": "kap-expected", "kavita": "kav-server-1"}
+    )
+    with pytest.raises(ValueError, match="identity mismatch"):
+        store.enqueue(
+            "main",
+            "issue.cbz",
+            "forgetag.automatic",
+            {"schema_version": 1},
+            mode="write",
+            authorized=True,
+            cycle=cycle,
+        )
+
+    # Retention write_cycle must fail closed on mismatch.
+    retention = RetentionService(jobs, store)
+    report = retention.write_cycle([], authorized=True)
+    assert report.status == "failed"
+    assert report.error == "integration_identity_mismatch"
+
+    # Kavita server identity alone is NOT proof of account identity:
+    # distinct Kavita user API keys on the same server produce distinct account scopes.
+    scope_user_a = _account_scope("http://kav.local:5000", "kav-user-a", "kav-server-1")
+    scope_user_b = _account_scope("http://kav.local:5000", "kav-user-b", "kav-server-1")
+    assert scope_user_a != scope_user_b
+
+
+def test_atomic_webhook_generate_if_absent_preserves_existing_token(tmp_path):
+    from comicforge.core.jobs import JobStore
+    from comicforge.core.settings import SettingsStore
+
+    store = SettingsStore(JobStore(tmp_path / "state"))
+    tok1, created1 = store.generate_secret_if_absent("webhook_token", lambda: "a" * 32)
+    tok2, created2 = store.generate_secret_if_absent("webhook_token", lambda: "b" * 32)
+    assert created1 is True
+    assert created2 is False
+    assert tok1 == "a" * 32
+    assert tok2 == tok1

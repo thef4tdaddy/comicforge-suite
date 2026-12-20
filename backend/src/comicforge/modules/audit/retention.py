@@ -1087,6 +1087,10 @@ class RetentionService:
             )
         if self._has_incomplete_migration():
             return RetentionWriteReport(status="failed", error="incomplete_legacy_migration")
+        verifications = self.settings.integration_verifications()
+        for name in ("kapowarr", "kavita"):
+            if verifications.get(name, {}).get("identity_status") == "mismatch":
+                return RetentionWriteReport(status="failed", error="integration_identity_mismatch")
         if ret.get("keep_list_id") is None:
             return RetentionWriteReport(status="failed", error="keep_list_not_configured")
 

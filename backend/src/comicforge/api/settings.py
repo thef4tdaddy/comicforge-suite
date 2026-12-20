@@ -141,24 +141,16 @@ def settings_router(
         registry = authorize(request)
         if registry.credential_source("webhook_token") == "external":
             raise HTTPException(409, "Webhook token is managed externally")
-        existing = registry.credential("webhook_token")
-        if existing:
-            return response(
-                {
-                    "generated": False,
-                    "token": existing,
-                    "masked_token": _mask_token(existing),
-                    "endpoint_path": f"/hooks/{existing}",
-                }
-            )
-        token = py_secrets.token_urlsafe(32)
-        registry.set_secret("webhook_token", token)
-        logger.info("Generated new inbound webhook token")
-        if on_settings_changed is not None:
-            on_settings_changed()
+        token, generated = registry.generate_secret_if_absent(
+            "webhook_token", lambda: py_secrets.token_urlsafe(32)
+        )
+        if generated:
+            logger.info("Generated new inbound webhook token")
+            if on_settings_changed is not None:
+                on_settings_changed()
         return response(
             {
-                "generated": True,
+                "generated": generated,
                 "token": token,
                 "masked_token": _mask_token(token),
                 "endpoint_path": f"/hooks/{token}",
@@ -197,20 +189,30 @@ def settings_router(
     @router.post("/test/discord")
     def test_discord(request: Request):
         registry = authorize(request)
+        snap = registry.snapshot()
+        tested_revision = snap["revision"]
         try:
             webhook_url = registry.credential("discord_webhook")
         except (ValueError, OSError):
-            registry.record_integration_verification("discord", verified=False)
+            registry.record_integration_verification(
+                "discord", verified=False, expected_revision=tested_revision
+            )
             return response({"status": "unavailable", "reason": "discord_delivery_failed"})
         if not webhook_url:
             raise HTTPException(422, "Save Discord webhook URL first")
+        tested_fp = registry.integration_fingerprint("discord", snap["settings"], webhook_url)
         try:
             from comicforge.core.notifications.discord import DiscordNotifier
 
             sent = DiscordNotifier(registry.jobs.directory, webhook_url).send(
                 "ComicForge test notification: Discord webhook delivery is working."
             )
-            registry.record_integration_verification("discord", verified=bool(sent))
+            registry.record_integration_verification(
+                "discord",
+                verified=bool(sent),
+                expected_revision=tested_revision,
+                expected_fingerprint=tested_fp,
+            )
             if sent:
                 logger.info("Discord test notification delivered")
                 return response({"status": "sent"})
@@ -219,7 +221,12 @@ def settings_router(
         except Exception as exc:
             if hasattr(exc, "close"):
                 exc.close()
-            registry.record_integration_verification("discord", verified=False)
+            registry.record_integration_verification(
+                "discord",
+                verified=False,
+                expected_revision=tested_revision,
+                expected_fingerprint=tested_fp,
+            )
             logger.warning("Discord test notification failed (%s)", type(exc).__name__)
             return response({"status": "unavailable", "reason": "discord_delivery_failed"})
 
@@ -228,14 +235,18 @@ def settings_router(
         registry = authorize(request)
         if integration not in ("kapowarr", "kavita"):
             raise HTTPException(404, "Integration unavailable")
-        config = registry.snapshot()["settings"][integration]
+        snap = registry.snapshot()
+        tested_revision = snap["revision"]
+        config = snap["settings"][integration]
         confirmed_identity: str | None = config.get("confirmed_identity")
         detected_identity: str | None = None
         accessible_libraries: int | None = None
+        tested_fp: str | None = None
         try:
             key = registry.credential(f"{integration}_api_key")
             if not config["url"] or not key:
                 raise HTTPException(422, "Save endpoint and credential first")
+            tested_fp = registry.integration_fingerprint(integration, snap["settings"], key)
             if integration == "kapowarr":
                 from comicforge.integrations.kapowarr import KapowarrAPIError, KapowarrClient
 
@@ -254,7 +265,12 @@ def settings_router(
                 client = KavitaClient(config["url"], key, timeout=5)
                 result = client.check_connection()
                 if result["status"] != "connected":
-                    registry.record_integration_verification("kavita", verified=False)
+                    registry.record_integration_verification(
+                        "kavita",
+                        verified=False,
+                        expected_revision=tested_revision,
+                        expected_fingerprint=tested_fp,
+                    )
                     return response({"status": "unavailable"})
                 libs = result.get("accessible_libraries")
                 accessible_libraries = libs if type(libs) is int else None
@@ -275,9 +291,11 @@ def settings_router(
                 identity_status = "mismatch"
             registry.record_integration_verification(
                 integration,
-                verified=True,
+                verified=identity_status != "mismatch",
                 detected_identity=detected_identity,
                 identity_status=identity_status,
+                expected_revision=tested_revision,
+                expected_fingerprint=tested_fp,
             )
             logger.info(
                 "Integration connection verified: integration=%s identity_status=%s",
@@ -296,7 +314,12 @@ def settings_router(
         except HTTPException:
             raise
         except (ValueError, OSError, RuntimeError):
-            registry.record_integration_verification(integration, verified=False)
+            registry.record_integration_verification(
+                integration,
+                verified=False,
+                expected_revision=tested_revision,
+                expected_fingerprint=tested_fp,
+            )
             logger.warning("Integration connection check unavailable: integration=%s", integration)
             return response({"status": "unavailable"})
 
