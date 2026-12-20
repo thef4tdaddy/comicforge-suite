@@ -146,6 +146,9 @@ class ForgeTagJobService:
                     return JobOutcome(
                         "completed", {"file": job.relative_path, "action": "unchanged"}
                     )
+                grouping_changed = (source.tags.get("Series") or "").strip() != grouping[
+                    "Series"
+                ].strip()
                 result = context.apply_metadata(plan)
                 if not result.directory_synced:
                     return self._review(job.relative_path, "publication_durability")
@@ -154,6 +157,9 @@ class ForgeTagJobService:
                     {
                         "file": job.relative_path,
                         "action": "written",
+                        "grouping_changed": grouping_changed,
+                        "expected_series": grouping["Series"],
+                        "expected_issue": grouping["Number"],
                         "sha256": result.after_sha256,
                         "before_sha256": result.before_sha256,
                         "backup": result.backup.name,
@@ -168,6 +174,9 @@ class ForgeTagJobService:
             source = inspect_cbr(context.path, context.root)
             if source.tags.get("LocalizedSeries") or source.tags.get("SeriesSort"):
                 return self._review(job.relative_path, "grouping_override")
+            grouping_changed = (source.tags.get("Series") or "").strip() != grouping[
+                "Series"
+            ].strip()
             result = convert_cbr(
                 conversion,
                 context.root,
@@ -184,6 +193,9 @@ class ForgeTagJobService:
                 {
                     "file": job.relative_path,
                     "action": "converted",
+                    "grouping_changed": grouping_changed,
+                    "expected_series": grouping["Series"],
+                    "expected_issue": grouping["Number"],
                     "target": result.target.name,
                     "source_removed": result.source_removed,
                     "sha256": result.target_sha256,

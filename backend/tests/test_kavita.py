@@ -11,6 +11,7 @@ import pytest
 from comicforge.integrations.kavita import (
     KavitaClient,
     KavitaError,
+    KavitaLibraryResolutionError,
     ScanRequest,
     check_kavita,
 )
@@ -246,3 +247,95 @@ def test_kavita_remote_root_traversal_is_rejected():
     client = KavitaClient("https://example.test", "key")
     with pytest.raises(ValueError, match="absolute"):
         client.request_folder_scan("/comics/Series", "/comics", "/library/../outside")
+
+
+def test_resolve_library_id_handles_unique_missing_and_ambiguous_matches() -> None:
+    client = KavitaClient("http://kavita:5000", "private-key")
+    with patch.object(
+        client,
+        "libraries",
+        return_value=[
+            {"id": 1, "name": "Comics", "folders": ["/kavita/comics/"]},
+            {"id": 2, "name": "Manga", "folders": ["/kavita/manga"]},
+        ],
+    ):
+        assert client.resolve_library_id("/kavita/comics") == 1
+
+    with patch.object(
+        client,
+        "libraries",
+        return_value=[{"id": 2, "name": "Manga", "folders": ["/kavita/manga"]}],
+    ):
+        with pytest.raises(KavitaLibraryResolutionError) as missing:
+            client.resolve_library_id("/kavita/comics")
+        assert missing.value.reason == "kavita_library_not_found"
+
+    with patch.object(
+        client,
+        "libraries",
+        return_value=[
+            {"id": 1, "name": "Comics A", "folders": ["/kavita/comics"]},
+            {"id": 3, "name": "Comics B", "folders": ["/kavita/comics/"]},
+        ],
+    ):
+        with pytest.raises(KavitaLibraryResolutionError) as ambiguous:
+            client.resolve_library_id("/kavita/comics")
+        assert ambiguous.value.reason == "kavita_library_ambiguous"
+
+
+def test_request_library_scan_uses_authenticated_post_and_reports_queued() -> None:
+    client = KavitaClient("http://kavita:5000", "private-key")
+    with patch("urllib.request.build_opener") as build:
+        build.return_value.open.return_value = Response(b"", status=200)
+        result = client.request_library_scan(7)
+
+    request = build.return_value.open.call_args.args[0]
+    assert result == ScanRequest(http_status=200, state="queued")
+    assert request.get_method() == "POST"
+    assert request.full_url == "http://kavita:5000/api/Library/scan?libraryId=7&force=false"
+    assert request.get_header("X-api-key") == "private-key"
+
+    with pytest.raises(ValueError, match="positive integer"):
+        client.request_library_scan(0)
+
+
+def test_has_series_issue_verifies_tagged_series_and_normalized_issue() -> None:
+    client = KavitaClient("http://kavita:5000", "private-key")
+    with (
+        patch.object(
+            client,
+            "paged",
+            return_value=[
+                {"id": 528, "name": "Wolverine: Revenge: Red Band", "libraryId": 1},
+                {
+                    "id": 601,
+                    "name": "Wolverine: Revenge: Red Band [CV-159343]",
+                    "libraryId": 1,
+                },
+            ],
+        ),
+        patch.object(
+            client,
+            "_request",
+            return_value=(
+                [
+                    {
+                        "id": 10,
+                        "chapters": [
+                            {"id": 101, "number": "5", "minNumber": 5.0, "maxNumber": 5.0}
+                        ],
+                    }
+                ],
+                {},
+            ),
+        ),
+    ):
+        assert client.has_series_issue(
+            "Wolverine: Revenge: Red Band [CV-159343]", "005", library_id=1
+        )
+        assert not client.has_series_issue(
+            "Wolverine: Revenge: Red Band [CV-159343]", "005", library_id=2
+        )
+        assert not client.has_series_issue(
+            "Wolverine: Revenge: Red Band [CV-159343]", "6", library_id=1
+        )
