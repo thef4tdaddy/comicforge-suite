@@ -305,6 +305,7 @@ class RuntimeLifecycle:
         *,
         stopping: Callable[[], bool],
         on_progress: Callable[[int, int], None],
+        on_phase_progress: Callable[[str, int, int, int], None] | None = None,
     ) -> ReconciliationReport:
         params = inspect.signature(reconciler.reconcile).parameters
         has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
@@ -313,6 +314,8 @@ class RuntimeLifecycle:
             kwargs["stopping"] = stopping
         if has_varkw or "on_progress" in params:
             kwargs["on_progress"] = on_progress
+        if on_phase_progress is not None and (has_varkw or "on_phase_progress" in params):
+            kwargs["on_phase_progress"] = on_phase_progress
         return reconciler.reconcile(**kwargs)
 
     def status(self) -> dict[str, Any]:
@@ -518,18 +521,28 @@ class RuntimeLifecycle:
                         delay_reason="disabled",
                     )
 
+                last_hb_mono = self._monotonic()
+                last_phase = "starting"
+
+                def _bounded_heartbeat(*, force: bool = False) -> None:
+                    nonlocal last_hb_mono
+                    now_mono = self._monotonic()
+                    if force or (now_mono - last_hb_mono) >= 2.0:
+                        self.heartbeat()
+                        last_hb_mono = now_mono
+
                 def _on_reconcile_progress(processed: int, total: int) -> None:
                     nonlocal reconcile_batches, reconcile_volumes
                     if processed > 0:
                         reconcile_batches += 1
                     reconcile_volumes = processed
                     self._set_progress(
-                        phase="reconciling",
+                        phase="snapshot_fetch",
                         volumes_processed=processed,
                         volumes_total=total,
                         batches_processed=reconcile_batches,
                     )
-                    self.heartbeat()
+                    _bounded_heartbeat(force=True)
                     logger.info(
                         "Reconciliation snapshot progress: %d/%d volumes (%d batches)",
                         processed,
@@ -543,12 +556,35 @@ class RuntimeLifecycle:
                         },
                     )
 
+                def _on_phase_progress(
+                    phase: str, processed: int, total: int, batches: int
+                ) -> None:
+                    nonlocal last_phase
+                    phase_changed = phase != last_phase
+                    last_phase = phase
+                    self._set_progress(
+                        phase=phase,
+                        volumes_processed=processed,
+                        volumes_total=total,
+                        batches_processed=batches,
+                    )
+                    _bounded_heartbeat(force=phase_changed)
+                    if phase_changed:
+                        logger.info(
+                            "Reconciliation phase: %s (%d/%d, batches=%d)",
+                            phase,
+                            processed,
+                            total,
+                            batches,
+                        )
+
                 client = self._client_factory(kapowarr["url"], api_key)
                 reconciler = self._reconciler_factory(self.jobs, self.settings, client)
                 report = self._invoke_reconcile(
                     reconciler,
                     stopping=self._stop_event.is_set,
                     on_progress=_on_reconcile_progress,
+                    on_phase_progress=_on_phase_progress,
                 )
                 volumes_processed = (
                     len(report.volume_ids) if report.volume_ids else reconcile_volumes
@@ -561,13 +597,25 @@ class RuntimeLifecycle:
                 jobs_run = 0
                 completed_previews = []
                 if report.status == "completed":
+                    self._set_progress(
+                        phase="job_processing",
+                        volumes_processed=0,
+                        volumes_total=self._max_jobs_per_cycle,
+                        batches_processed=batches_processed,
+                    )
+                    _bounded_heartbeat(force=True)
                     while jobs_run < self._max_jobs_per_cycle and not self._stop_event.is_set():
                         job = reconciler.run_one()
                         if job is None:
                             break
                         jobs_run += 1
-                        if jobs_run % 25 == 0:
-                            self.heartbeat()
+                        self._set_progress(
+                            phase="job_processing",
+                            volumes_processed=jobs_run,
+                            volumes_total=self._max_jobs_per_cycle,
+                            batches_processed=batches_processed,
+                        )
+                        _bounded_heartbeat(force=(jobs_run % 25 == 0))
                         if job.status == "completed":
                             completed_previews.append(job)
 
