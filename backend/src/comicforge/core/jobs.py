@@ -18,8 +18,9 @@ import unicodedata
 import uuid
 import zipfile
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
+from itertools import batched
 from pathlib import Path
 from typing import Any, Literal
 
@@ -28,6 +29,7 @@ from comicforge.core import archive, scheduling
 SCHEMA_VERSION = 3
 MAX_JSON = 64 * 1024
 ARCHIVES = {".cbz", ".cbr"}
+_INVENTORY_BATCH_SIZE = 128
 JobMode = Literal["preview", "write"]
 JobStatus = Literal["queued", "running", "completed", "failed", "review", "cancelled"]
 OutcomeStatus = Literal["completed", "review"]
@@ -223,6 +225,78 @@ class JobStore:
             raise ValueError("Library root unavailable or changed")
         return root
 
+    @staticmethod
+    def _inventory_scan_paths(directory: Path) -> Iterator[Path]:
+        """Walk one entry at a time, propagating directory traversal failures."""
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    yield from JobStore._inventory_scan_paths(Path(entry.path))
+                elif (
+                    not entry.name.startswith(".comicforge-")
+                    and Path(entry.name).suffix.lower() in ARCHIVES
+                    and not (entry.is_symlink() and entry.is_dir())
+                ):
+                    yield Path(entry.path)
+
+    @staticmethod
+    def _inventory_observation(
+        root: Path,
+        relative: str,
+        previous: sqlite3.Row | None,
+        *,
+        settle: float,
+        inspect: bool,
+        now: float,
+    ) -> tuple:
+        current = None
+        first_seen = None
+        digest = None
+        reason = None
+        status = "review"
+        try:
+            path, _ = _relative(root, relative)
+            current = scheduling.fingerprint(path)
+            old = None
+            if (
+                previous is not None
+                and previous["fingerprint"]
+                and previous["first_seen"] is not None
+                and previous["status"] != "missing"
+            ):
+                old = scheduling.Observation(_fp(previous["fingerprint"]), previous["first_seen"])
+            decision = scheduling.observe(current, old, "inventory", now=now, settle=settle)
+            first_seen = decision.observation.first_seen
+            status = decision.status
+            if decision.status == "ready" and inspect and path.suffix.lower() == ".cbz":
+                snapshot = archive.inspect_archive(path, root)
+                if scheduling.fingerprint(path) != current:
+                    raise ValueError("Source changed during scan")
+                digest = snapshot.source.digest
+                status = "verified"
+            elif (
+                decision.status == "ready"
+                and previous is not None
+                and previous["fingerprint"] == _json(asdict(current))
+                and previous["status"] in ("verified", "review")
+            ):
+                status, digest, reason = (
+                    previous["status"],
+                    previous["digest"],
+                    previous["reason"],
+                )
+        except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, struct.error) as exc:
+            status, reason = "review", type(exc).__name__
+
+        return (
+            relative,
+            _json(asdict(current)) if current else None,
+            first_seen,
+            status,
+            digest,
+            reason,
+        )
+
     def scan_library(
         self,
         library_id: str,
@@ -230,107 +304,111 @@ class JobStore:
         settle: float = 300,
         inspect: bool = False,
         return_items: bool = True,
+        stopping: Callable[[], bool] | None = None,
     ) -> list[InventoryItem]:
-        """Read-only files, persistent observations; no implicit jobs or mutations."""
+        """Stage read-only observations, then publish a complete scan atomically.
+
+        The scheduler uses return_items=False. Returning all inventory items is
+        retained for callers that explicitly need the compatibility list.
+        """
         if not math.isfinite(settle) or settle < 0:
             raise ValueError("Invalid settling interval")
-        root = self.library_root(library_id)
-        with self._connect() as db:
-            revision = db.execute(
-                "SELECT scan_revision FROM libraries WHERE id=?", (library_id,)
-            ).fetchone()[0]
-            prior = {
-                row["relative_path"]: row
-                for row in db.execute("SELECT * FROM inventory WHERE library_id=?", (library_id,))
-            }
+
+        def check_cancelled() -> None:
+            if stopping is not None and stopping():
+                raise RuntimeError("Inventory scan cancelled")
+
         now = self.clock()
-        records: list[tuple] = []
-        seen: set[str] = set()
-
-        def failed_walk(exc: OSError) -> None:
-            raise exc
-
-        for directory, dirs, files in os.walk(root, followlinks=False, onerror=failed_walk):
-            dirs[:] = sorted(d for d in dirs if not (Path(directory) / d).is_symlink())
-            for name in sorted(files):
-                # Interrupted same-filesystem staging artifacts are never new library books.
-                if name.startswith(".comicforge-") or Path(name).suffix.lower() not in ARCHIVES:
-                    continue
-                path = Path(directory) / name
-                relative = path.relative_to(root).as_posix()
-                seen.add(relative)
-                current = None
-                first_seen = None
-                digest = None
-                reason = None
-                status = "review"
-                try:
-                    path, _ = _relative(root, relative)
-                    current = scheduling.fingerprint(path)
-                    previous = prior.get(relative)
-                    old = None
-                    if (
-                        previous is not None
-                        and previous["fingerprint"]
-                        and previous["first_seen"] is not None
-                        and previous["status"] != "missing"
-                    ):
-                        old = scheduling.Observation(
-                            _fp(previous["fingerprint"]), previous["first_seen"]
-                        )
-                    decision = scheduling.observe(current, old, "inventory", now=now, settle=settle)
-                    first_seen = decision.observation.first_seen
-                    status = decision.status
-                    if decision.status == "ready" and inspect and path.suffix.lower() == ".cbz":
-                        snapshot = archive.inspect_archive(path, root)
-                        if scheduling.fingerprint(path) != current:
-                            raise ValueError("Source changed during scan")
-                        digest = snapshot.source.digest
-                        status = "verified"
-                    elif (
-                        decision.status == "ready"
-                        and previous is not None
-                        and previous["fingerprint"] == _json(asdict(current))
-                        and previous["status"] in ("verified", "review")
-                    ):
-                        status, digest, reason = (
-                            previous["status"],
-                            previous["digest"],
-                            previous["reason"],
-                        )
-                except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, struct.error) as exc:
-                    status, reason = "review", type(exc).__name__
-                records.append(
-                    (
-                        library_id,
-                        relative,
-                        _json(asdict(current)) if current else None,
-                        first_seen,
-                        status,
-                        digest,
-                        reason,
-                    )
-                )
         with self._connect() as db:
+            db.execute("PRAGMA temp_store=FILE")
+            db.execute("BEGIN")
+            registered = db.execute(
+                "SELECT root, scan_revision FROM libraries WHERE id=?", (library_id,)
+            ).fetchone()
+            if registered is None:
+                raise KeyError("Unknown library")
+            root = Path(registered["root"])
+            revision = registered["scan_revision"]
+            has_settings = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'"
+            ).fetchone()
+            saved_revision = (
+                db.execute("SELECT revision FROM settings WHERE singleton=1").fetchone()
+                if has_settings
+                else None
+            )
+            db.commit()
+
+            # A connection-local, disk-backed table avoids keeping the full walk,
+            # prior inventory, or missing-path set in Python. Closing the
+            # connection discards it on success, failure, or cancellation.
+            db.execute("""CREATE TEMP TABLE inventory_scan_stage (
+                relative_path TEXT PRIMARY KEY, fingerprint TEXT, first_seen REAL,
+                status TEXT NOT NULL, digest TEXT, reason TEXT
+            ) WITHOUT ROWID""")
+            check_cancelled()
+            with closing(self._inventory_scan_paths(root)) as paths:
+                for batch in batched(paths, _INVENTORY_BATCH_SIZE):
+                    check_cancelled()
+                    relatives = [path.relative_to(root).as_posix() for path in batch]
+                    placeholders = ",".join("?" for _ in relatives)
+                    previous = {
+                        row["relative_path"]: row
+                        for row in db.execute(
+                            "SELECT * FROM inventory WHERE library_id=? "
+                            f"AND relative_path IN ({placeholders})",
+                            (library_id, *relatives),
+                        )
+                    }
+                    records = []
+                    for relative in relatives:
+                        check_cancelled()
+                        records.append(
+                            self._inventory_observation(
+                                root,
+                                relative,
+                                previous.get(relative),
+                                settle=settle,
+                                inspect=inspect,
+                                now=now,
+                            )
+                        )
+                    db.executemany("INSERT INTO inventory_scan_stage VALUES (?,?,?,?,?,?)", records)
+                    db.commit()
+
+            check_cancelled()
             db.execute("BEGIN IMMEDIATE")
+            check_cancelled()
+            if (
+                has_settings
+                and saved_revision
+                != db.execute("SELECT revision FROM settings WHERE singleton=1").fetchone()
+            ):
+                raise RuntimeError("Settings changed during inventory scan; retry")
             changed = db.execute(
                 "UPDATE libraries SET scan_revision=scan_revision+1 WHERE id=? AND scan_revision=?",
                 (library_id, revision),
             ).rowcount
             if changed != 1:
                 raise RuntimeError("Inventory changed during scan; retry")
-            db.executemany(
-                """INSERT INTO inventory VALUES (?,?,?,?,?,?,?)
+            db.execute(
+                """INSERT INTO inventory
+                SELECT ?, relative_path, fingerprint, first_seen, status, digest, reason
+                FROM inventory_scan_stage WHERE 1
                 ON CONFLICT(library_id,relative_path) DO UPDATE SET
                 fingerprint=excluded.fingerprint, first_seen=excluded.first_seen,
                 status=excluded.status,digest=excluded.digest,reason=excluded.reason""",
-                records,
+                (library_id,),
             )
-            db.executemany(
+            db.execute(
                 """UPDATE inventory SET status='missing', digest=NULL, reason=NULL
-                WHERE library_id=? AND relative_path=?""",
-                [(library_id, relative) for relative in prior.keys() - seen],
+                WHERE library_id=? AND status<>'missing' AND NOT EXISTS (
+                    SELECT 1 FROM inventory_scan_stage stage
+                    WHERE stage.relative_path=inventory.relative_path
+                )""",
+                (library_id,),
             )
+            check_cancelled()
         return self.inventory(library_id) if return_items else []
 
     def inventory_batch(
