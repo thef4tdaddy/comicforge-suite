@@ -115,7 +115,7 @@
   let notice = $state('');
   let busy = $state(false);
   let portable = $state('');
-  let confirmDestructive = $state(false);
+  let confirmedActions = $state('');
   let webhookStatus = $state<WebhookStatus | null>(null);
   let revealedWebhookToken = $state<string | null>(null);
   let webhookBaseUrl = $state(DEFAULT_DOCKER_WEBHOOK_BASE);
@@ -345,7 +345,7 @@
       pending = {};
       volumeIds = {};
       connectionResults = {};
-      confirmDestructive = false;
+      confirmedActions = '';
       revealedWebhookToken = null;
       await loadWebhookStatus();
     } catch {
@@ -394,7 +394,10 @@
       notice = 'Volume filters must contain positive comma-separated IDs.';
       return;
     }
-    if (destructiveActions.length > 0 && !confirmDestructive) {
+    if (
+      destructiveActions.length > 0 &&
+      confirmedActions !== destructiveActions.join('|')
+    ) {
       notice = 'Confirm the destructive changes listed below before saving.';
       return;
     }
@@ -421,7 +424,7 @@
       pending = {};
       volumeIds = {};
       connectionResults = {};
-      confirmDestructive = false;
+      confirmedActions = '';
       notice = 'Settings saved.';
     } catch {
       if (!session.current()) return;
@@ -704,12 +707,14 @@
       <label>
         Default processing mode
         <select bind:value={data.settings.processing_mode}>
-          <option value="preview">Preview only</option>
-          <option value="write">
-            Write (still requires per-job authorization)
-          </option>
+          <option value="preview">Preview (read-only)</option>
+          <option value="write">Automatic processing (write)</option>
         </select>
       </label>
+      <p>
+        Automatic processing applies eligible changes. Unsafe or ambiguous
+        matches still go to review. Configure retention separately.
+      </p>
       <label>
         Settling seconds <input
           type="number"
@@ -1138,7 +1143,15 @@
         {/each}
       </ul>
       <label class="check">
-        <input type="checkbox" bind:checked={confirmDestructive} />
+        <input
+          type="checkbox"
+          checked={confirmedActions === destructiveActions.join('|')}
+          onchange={(event) => {
+            confirmedActions = event.currentTarget.checked
+              ? destructiveActions.join('|')
+              : '';
+          }}
+        />
         I confirm these destructive actions
       </label>
     </div>
