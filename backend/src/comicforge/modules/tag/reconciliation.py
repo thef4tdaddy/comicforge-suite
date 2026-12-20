@@ -12,12 +12,17 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from comicforge.core import scheduling
+from comicforge.core import archive, scheduling
 from comicforge.core.jobs import Job, JobContext, JobOutcome, JobStore, ReviewJob
 from comicforge.core.settings import SettingsStore
 from comicforge.integrations.kapowarr import KapowarrAPIError, KapowarrClient
 from comicforge.modules.optimize.cbr import plan_conversion
-from comicforge.modules.tag.planner import desired_tags, plan
+from comicforge.modules.tag.planner import (
+    _GROUPING_FIELDS,
+    _OVERRIDE_FIELDS,
+    desired_tags,
+    plan,
+)
 
 JOB_KIND = "forgetag.preview"
 DEFAULT_BATCH_SIZE = 50
@@ -26,6 +31,20 @@ DEFAULT_RETRY_BACKOFF_SECONDS = 0.25
 DEFAULT_MAX_REPORT_OUTCOMES = 500
 DEFAULT_MAX_REPORT_FOLDERS = 500
 _SCHEMA_VERSION = 1
+_VERIFIED_NOOP_POLICY_VERSION = 1
+
+
+def _validation_policy_key(config: Mapping[str, Any]) -> str:
+    """Stable hash of the metadata/archive validation policy for safe no-op caching."""
+    return _digest(
+        {
+            "policy_version": _VERIFIED_NOOP_POLICY_VERSION,
+            "settle_seconds": config.get("settle_seconds"),
+            "grouping_fields": list(_GROUPING_FIELDS),
+            "override_fields": list(_OVERRIDE_FIELDS),
+            "archive_limits": asdict(archive.DEFAULT_LIMITS),
+        }
+    )
 
 
 class _SnapshotError(RuntimeError):
@@ -57,6 +76,7 @@ class ReconciliationReport:
     batches_processed: int = 0
     outcome_counts: Mapping[str, int] = field(default_factory=dict)
     outcomes_truncated: bool = False
+    verified_cache_hits: int = 0
 
 
 @dataclass(frozen=True)
@@ -232,6 +252,8 @@ class KapowarrReconciler:
         *,
         stopping: Callable[[], bool] | None = None,
         on_progress: Callable[[int, int], None] | None = None,
+        on_phase_progress: Callable[[str, int, int, int], None] | None = None,
+        on_archive_activity: Callable[[bool], None] | None = None,
     ) -> ReconciliationReport:
         settings_snapshot = self.settings.snapshot()
         config = settings_snapshot["settings"]
@@ -249,7 +271,10 @@ class KapowarrReconciler:
 
         try:
             volume_ids, batches_processed = self._stage_snapshot(
-                client, stopping=stopping, on_progress=on_progress
+                client,
+                stopping=stopping,
+                on_progress=on_progress,
+                on_phase_progress=on_phase_progress,
             )
         except _SnapshotError as error:
             self._clear_stage()
@@ -282,6 +307,20 @@ class KapowarrReconciler:
                 config,
                 volume_ids,
                 libraries,
+                batches_processed=batches_processed,
+                stopping=stopping,
+                on_phase_progress=on_phase_progress,
+                on_archive_activity=on_archive_activity,
+            )
+        except (archive.InspectionCancelled, _SnapshotError) as error:
+            reason = (
+                error.reason if isinstance(error, _SnapshotError) else "reconciliation_cancelled"
+            )
+            self._record_run("failed", reason)
+            return ReconciliationReport(
+                "failed",
+                (ReconciliationOutcome("failed", reason=reason),),
+                volume_ids=tuple(volume_ids),
                 batches_processed=batches_processed,
             )
         except Exception:
@@ -358,6 +397,7 @@ class KapowarrReconciler:
         *,
         stopping: Callable[[], bool] | None = None,
         on_progress: Callable[[int, int], None] | None = None,
+        on_phase_progress: Callable[[str, int, int, int], None] | None = None,
     ) -> tuple[list[int], int]:
         """Fetch Kapowarr volumes in bounded batches and flush each batch to SQLite staging."""
         identifiers = self._fetch_with_retry(
@@ -385,6 +425,8 @@ class KapowarrReconciler:
         batches_processed = 0
         if on_progress is not None:
             on_progress(0, total_volumes)
+        if on_phase_progress is not None:
+            on_phase_progress("snapshot_fetch", 0, total_volumes, 0)
 
         for batch_start in range(0, total_volumes, self.batch_size):
             if stopping is not None and stopping():
@@ -455,6 +497,10 @@ class KapowarrReconciler:
             batches_processed += 1
             if on_progress is not None:
                 on_progress(processed_volumes, total_volumes)
+            if on_phase_progress is not None:
+                on_phase_progress(
+                    "snapshot_fetch", processed_volumes, total_volumes, batches_processed
+                )
 
         return volume_ids, batches_processed
 
@@ -464,6 +510,7 @@ class KapowarrReconciler:
         *,
         stopping: Callable[[], bool] | None = None,
         on_progress: Callable[[int, int], None] | None = None,
+        on_phase_progress: Callable[[str, int, int, int], None] | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         identifiers = self._fetch_with_retry(
             client.list_volumes,
@@ -490,6 +537,8 @@ class KapowarrReconciler:
         batches_processed = 0
         if on_progress is not None:
             on_progress(0, total_volumes)
+        if on_phase_progress is not None:
+            on_phase_progress("snapshot_fetch", 0, total_volumes, 0)
 
         for batch_start in range(0, total_volumes, self.batch_size):
             if stopping is not None and stopping():
@@ -549,6 +598,10 @@ class KapowarrReconciler:
             batches_processed += 1
             if on_progress is not None:
                 on_progress(processed_volumes, total_volumes)
+            if on_phase_progress is not None:
+                on_phase_progress(
+                    "snapshot_fetch", processed_volumes, total_volumes, batches_processed
+                )
 
         return volumes, batches_processed
 
@@ -633,6 +686,9 @@ class KapowarrReconciler:
         libraries: list[_Library],
         *,
         batches_processed: int = 0,
+        stopping: Callable[[], bool] | None = None,
+        on_phase_progress: Callable[[str, int, int, int], None] | None = None,
+        on_archive_activity: Callable[[bool], None] | None = None,
     ) -> ReconciliationReport:
         self._record_buffer = []
         try:
@@ -643,6 +699,9 @@ class KapowarrReconciler:
                 volume_ids,
                 libraries,
                 batches_processed=batches_processed,
+                stopping=stopping,
+                on_phase_progress=on_phase_progress,
+                on_archive_activity=on_archive_activity,
             )
         finally:
             self._record_buffer = None
@@ -677,13 +736,24 @@ class KapowarrReconciler:
         self,
         volume_batches: Callable[[], Any],
         libraries: list[_Library],
+        *,
+        total_volumes: int = 0,
+        stopping: Callable[[], bool] | None = None,
+        on_phase_progress: Callable[[str, int, int, int], None] | None = None,
     ) -> None:
         """Pass 1: index file_id, issue_id, and path multiplicity in SQLite staging tables."""
         with self.jobs._connect() as db:
             db.execute("DELETE FROM forgetag_stage_ids")
             db.execute("DELETE FROM forgetag_stage_paths")
 
+        indexed_volumes = 0
+        index_batches = 0
+        if on_phase_progress is not None:
+            on_phase_progress("mapping_index", 0, total_volumes, 0)
+
         for batch in volume_batches():
+            if stopping is not None and stopping():
+                raise _SnapshotError("reconciliation_cancelled")
             id_rows: list[tuple[str, int, int]] = []
             path_rows: list[tuple[str, str]] = []
             for volume in batch:
@@ -724,6 +794,37 @@ class KapowarrReconciler:
                             ON CONFLICT(library_id, relative_path) DO UPDATE SET cnt = cnt + 1""",
                             path_rows,
                         )
+            indexed_volumes += len(batch)
+            index_batches += 1
+            if on_phase_progress is not None:
+                on_phase_progress("mapping_index", indexed_volumes, total_volumes, index_batches)
+
+    def _load_verified_noops(self, mapping_keys: list[str]) -> dict[str, dict[str, Any]]:
+        """Load previously verified no-op records for safe read-only skip checks."""
+        keys = list(dict.fromkeys(mapping_keys))
+        if not keys:
+            return {}
+        cached: dict[str, dict[str, Any]] = {}
+        with self.jobs._connect() as db:
+            for start in range(0, len(keys), 200):
+                chunk = keys[start : start + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = db.execute(
+                    f"""SELECT mapping_key, library_id, relative_path, fingerprint,
+                               signature, result
+                    FROM forgetag_reconciliation
+                    WHERE status='no_op' AND mapping_key IN ({placeholders})""",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    cached[row["mapping_key"]] = {
+                        "library_id": row["library_id"],
+                        "relative_path": row["relative_path"],
+                        "fingerprint": row["fingerprint"],
+                        "signature": row["signature"],
+                        "result": row["result"],
+                    }
+        return cached
 
     def _load_batch_stage_counts(
         self, batch: list[dict[str, Any]]
@@ -793,19 +894,38 @@ class KapowarrReconciler:
         libraries: list[_Library],
         *,
         batches_processed: int = 0,
+        stopping: Callable[[], bool] | None = None,
+        on_phase_progress: Callable[[str, int, int, int], None] | None = None,
+        on_archive_activity: Callable[[bool], None] | None = None,
     ) -> ReconciliationReport:
+        total_volumes = len(volume_ids)
+        policy_key = _validation_policy_key(config)
+
         # Refresh Core SQLite inventory without materializing full library lists in Python RAM.
-        for library in libraries:
+        if on_phase_progress is not None:
+            on_phase_progress("inventory_scan", 0, len(libraries), 0)
+        for lib_index, library in enumerate(libraries, start=1):
+            if stopping is not None and stopping():
+                raise _SnapshotError("reconciliation_cancelled")
             self.jobs.scan_library(
                 library.id, settle=config["settle_seconds"], inspect=False, return_items=False
             )
+            if on_phase_progress is not None:
+                on_phase_progress("inventory_scan", lib_index, len(libraries), 0)
 
-        # Pass 1 (streamed to SQLite): compute global ID & path multiplicity in O(batch_size) RAM.
-        self._stage_index_pass(volume_batches, libraries)
+        # Pass 1 (streamed to SQLite): compute global ID & path multiplicity.
+        self._stage_index_pass(
+            volume_batches,
+            libraries,
+            total_volumes=total_volumes,
+            stopping=stopping,
+            on_phase_progress=on_phase_progress,
+        )
 
         outcomes: list[ReconciliationOutcome] = []
         outcome_counts: dict[str, int] = {}
         outcomes_truncated = False
+        verified_cache_hits = 0
         folders: set[str] = set()
 
         def _append_outcome(outcome: ReconciliationOutcome) -> None:
@@ -818,8 +938,15 @@ class KapowarrReconciler:
             else:
                 outcomes_truncated = True
 
-        # Pass 2 (streamed per batch): evaluate, plan, enqueue, and flush in O(batch_size) RAM.
+        # Pass 2 (streamed per batch): evaluate, plan, enqueue, and flush.
+        planned_volumes = 0
+        plan_batches = 0
+        if on_phase_progress is not None:
+            on_phase_progress("archive_planning", 0, total_volumes, 0)
+
         for batch in volume_batches():
+            if stopping is not None and stopping():
+                raise _SnapshotError("reconciliation_cancelled")
             file_stats, issue_id_counts = self._load_batch_stage_counts(batch)
             batch_candidates: list[_Candidate] = []
 
@@ -991,10 +1118,17 @@ class KapowarrReconciler:
 
             if not batch_candidates:
                 self._flush_records()
+                planned_volumes += len(batch)
+                plan_batches += 1
+                if on_phase_progress is not None:
+                    on_phase_progress(
+                        "archive_planning", planned_volumes, total_volumes, plan_batches
+                    )
                 continue
 
-            # Load ONLY this batch's inventory rows and global path counts from SQLite.
+            # Load ONLY this batch's inventory rows, global path counts, and verified no-op cache.
             batch_path_counts = self._load_batch_path_counts(batch_candidates)
+            cached_noops = self._load_verified_noops([c.mapping_key for c in batch_candidates])
             batch_inventory: dict[str, dict[str, Any]] = {}
             paths_by_lib: dict[str, set[str]] = {}
             for candidate in batch_candidates:
@@ -1002,6 +1136,8 @@ class KapowarrReconciler:
             for lib_id, rel_paths in paths_by_lib.items():
                 batch_inventory[lib_id] = self.jobs.inventory_batch(lib_id, rel_paths)
 
+            desired_by_key: dict[str, tuple[dict[str, str] | None, str | None]] = {}
+            cache_hit_keys: set[str] = set()
             plan_inputs: dict[str, list[dict[str, Any]]] = {}
             for candidate in batch_candidates:
                 if candidate.path.suffix.casefold() != ".cbz":
@@ -1013,6 +1149,29 @@ class KapowarrReconciler:
                     or item.fingerprint is None
                 ):
                     continue
+                if batch_path_counts.get((candidate.library.id, candidate.relative_path), 0) > 1:
+                    continue
+                desired, signature = self._desired(candidate)
+                desired_by_key[candidate.mapping_key] = (desired, signature)
+                if desired is None or signature is None:
+                    continue
+                cached = cached_noops.get(candidate.mapping_key)
+                if cached is not None:
+                    try:
+                        cached_result = json.loads(cached["result"]) if cached["result"] else {}
+                    except (TypeError, ValueError):
+                        cached_result = {}
+                    if (
+                        cached["library_id"] == candidate.library.id
+                        and cached["relative_path"] == candidate.relative_path
+                        and cached["fingerprint"] == _encoded(asdict(item.fingerprint))
+                        and cached["signature"] == signature
+                        and isinstance(cached_result, dict)
+                        and cached_result.get("action") == "unchanged"
+                        and cached_result.get("verified_policy") == policy_key
+                    ):
+                        cache_hit_keys.add(candidate.mapping_key)
+                        continue
                 volume_doc = {
                     "id": candidate.volume["id"],
                     "title": candidate.volume["title"],
@@ -1033,7 +1192,20 @@ class KapowarrReconciler:
                     plans[library.id] = {
                         str(item.path): item
                         for item in plan(
-                            plan_inputs[library.id], library.root, now=self.jobs.clock()
+                            plan_inputs[library.id],
+                            library.root,
+                            now=self.jobs.clock(),
+                            stopping=stopping,
+                            on_file_progress=(
+                                (
+                                    lambda _done, _tot, pv=planned_volumes, pb=plan_batches: (
+                                        on_phase_progress("archive_planning", pv, total_volumes, pb)
+                                    )
+                                )
+                                if on_phase_progress is not None
+                                else None
+                            ),
+                            on_archive_activity=on_archive_activity,
                         )
                     }
 
@@ -1062,7 +1234,9 @@ class KapowarrReconciler:
                         self._candidate_outcome(candidate, "review", "ambiguous_file_mapping")
                     )
                     continue
-                desired, signature = self._desired(candidate)
+                desired, signature = desired_by_key.get(
+                    candidate.mapping_key, self._desired(candidate)
+                )
                 if desired is None or signature is None:
                     self._outcome(
                         candidate, "review", "invalid_confirmed_mapping", item.fingerprint
@@ -1073,6 +1247,10 @@ class KapowarrReconciler:
                     continue
 
                 if candidate.path.suffix.casefold() == ".cbz":
+                    if candidate.mapping_key in cache_hit_keys:
+                        verified_cache_hits += 1
+                        _append_outcome(self._candidate_outcome(candidate, "no_op"))
+                        continue
                     proposal = plans.get(candidate.library.id, {}).get(str(candidate.path))
                     if proposal is None or proposal.status == "review":
                         reason = _planner_reason(proposal.reason if proposal else None)
@@ -1080,7 +1258,7 @@ class KapowarrReconciler:
                         _append_outcome(self._candidate_outcome(candidate, "review", reason))
                         continue
                     if proposal.status == "unchanged":
-                        result = {"action": "unchanged"}
+                        result = {"action": "unchanged", "verified_policy": policy_key}
                         self._outcome(
                             candidate, "no_op", None, item.fingerprint, signature, result=result
                         )
@@ -1149,6 +1327,10 @@ class KapowarrReconciler:
                 _append_outcome(self._candidate_outcome(candidate, status, reason, job.id))
 
             self._flush_records()
+            planned_volumes += len(batch)
+            plan_batches += 1
+            if on_phase_progress is not None:
+                on_phase_progress("archive_planning", planned_volumes, total_volumes, plan_batches)
 
         self._record_run("completed", None)
         return ReconciliationReport(
@@ -1159,6 +1341,7 @@ class KapowarrReconciler:
             batches_processed=batches_processed,
             outcome_counts=outcome_counts,
             outcomes_truncated=outcomes_truncated,
+            verified_cache_hits=verified_cache_hits,
         )
 
     def _desired(self, candidate: _Candidate) -> tuple[dict[str, str] | None, str | None]:
