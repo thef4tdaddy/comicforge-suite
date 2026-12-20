@@ -14,6 +14,8 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[2]
 RULES_PATH = ROOT / ".github" / "label-rules.json"
 AREA_LABELS = set(json.loads(RULES_PATH.read_text())["areas"])
+PR_TYPE_LABELS = {"fix": "bug", "feat": "enhancement", "docs": "documentation"}
+ALLOWED_LABELS = AREA_LABELS | set(PR_TYPE_LABELS.values())
 
 
 def load_rules():
@@ -28,6 +30,18 @@ def labels_for_changes(paths, branch, rules):
         if any(branch.startswith(prefix) for prefix in rule["branches"]):
             labels.add(label)
     return labels
+
+
+def pr_type_labels(pull):
+    # Preserve explicit human classification; do not infer type from free text.
+    existing = {label["name"] for label in pull.get("labels", [])}
+    match = re.match(r"^(fix|feat|docs)(?:\([^()\r\n]+\))?!?:\s+", pull.get("title") or "")
+    if not match:
+        return set()
+    label = PR_TYPE_LABELS[match.group(1)]
+    if label in {"bug", "enhancement"} and existing & {"bug", "enhancement"}:
+        return set()
+    return {label}
 
 
 def excluded_branch(name, is_protected, default_branch, open_pr_heads):
@@ -112,7 +126,7 @@ def issue_area(body):
 
 def add_labels(item, labels):
     existing = {label["name"] for label in item.get("labels", [])}
-    missing = sorted((set(labels) & AREA_LABELS) - existing)
+    missing = sorted((set(labels) & ALLOWED_LABELS) - existing)
     if missing:
         api_request(f"{repo_path()}/issues/{item['number']}/labels",
                     method="POST", payload={"labels": missing})
@@ -120,7 +134,7 @@ def add_labels(item, labels):
 
 
 def run_labeler():
-    # Schedule/manual runs use only trusted default branch code. No PR checkout.
+    # All runs use trusted base/default branch code. PR content is data only.
     if os.environ.get("ISSUE_NUMBER"):
         item = api_request(f"{repo_path()}/issues/{int(os.environ['ISSUE_NUMBER'])}")
         if item["state"] == "open" and "pull_request" not in item:
@@ -128,10 +142,16 @@ def run_labeler():
             if label:
                 add_labels(item, {label})
         return
-    for pull in api_pages(f"{repo_path()}/pulls", {"state": "open"}):
+    if os.environ.get("PR_NUMBER"):
+        pull = api_request(f"{repo_path()}/pulls/{int(os.environ['PR_NUMBER'])}")
+        pulls = [pull] if pull["state"] == "open" else []
+    else:
+        pulls = api_pages(f"{repo_path()}/pulls", {"state": "open"})
+    rules = load_rules()
+    for pull in pulls:
         changed_files = api_pages(f"{repo_path()}/pulls/{pull['number']}/files")
         paths = [file["filename"] for file in changed_files]
-        add_labels(pull, labels_for_changes(paths, pull["head"]["ref"], load_rules()))
+        add_labels(pull, labels_for_changes(paths, pull["head"]["ref"], rules) | pr_type_labels(pull))
 
 
 def markdown_list(items, empty_message):

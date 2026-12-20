@@ -54,6 +54,46 @@ class LabelRulesTests(unittest.TestCase):
             payload={"labels": ["documentation"]},
         )
 
+    def test_pr_type_uses_conventional_title_only_and_preserves_human_choice(self):
+        for title, expected in [
+            ("fix(mvp): stabilize", {"bug"}),
+            ("feat(sync)!: export", {"enhancement"}),
+            ("docs: setup", {"documentation"}),
+            ("chore(ci): update", set()),
+            ("please fix: example", set()),
+        ]:
+            self.assertEqual(automation.pr_type_labels({"title": title}), expected)
+        self.assertEqual(
+            automation.pr_type_labels({"title": "fix: update", "labels": [{"name": "enhancement"}]}),
+            set(),
+        )
+
+    @patch.dict(os.environ, {"GITHUB_REPOSITORY": "owner/repo", "PR_NUMBER": "7", "ISSUE_NUMBER": ""})
+    @patch.object(automation, "api_pages")
+    @patch.object(automation, "api_request")
+    def test_pr_event_only_fetches_target_and_adds_type_and_area(self, api_request, api_pages):
+        api_request.return_value = {
+            "number": 7, "state": "open", "head": {"ref": "topic"},
+            "title": "fix(ui): repair", "labels": [],
+        }
+        api_pages.return_value = [{"filename": "frontend/src/app.html"}]
+        automation.run_labeler()
+        api_pages.assert_called_once_with("/repos/owner/repo/pulls/7/files")
+        self.assertEqual(api_request.call_args_list, [
+            call("/repos/owner/repo/pulls/7"),
+            call("/repos/owner/repo/issues/7/labels", method="POST",
+                 payload={"labels": ["area: frontend", "bug"]}),
+        ])
+
+    @patch.dict(os.environ, {"GITHUB_REPOSITORY": "owner/repo", "PR_NUMBER": "7", "ISSUE_NUMBER": ""})
+    @patch.object(automation, "api_pages")
+    @patch.object(automation, "api_request")
+    def test_closed_pr_event_is_ignored(self, api_request, api_pages):
+        api_request.return_value = {"state": "closed"}
+        automation.run_labeler()
+        api_request.assert_called_once_with("/repos/owner/repo/pulls/7")
+        api_pages.assert_not_called()
+
     @patch.dict(os.environ, {"GITHUB_REPOSITORY": "owner/repo"})
     @patch.object(automation, "api_request")
     def test_existing_labels_not_reposted(self, api_request):

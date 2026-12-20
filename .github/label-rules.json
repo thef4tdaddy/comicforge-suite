@@ -83,7 +83,8 @@
     },
     "area: sync": {
       "paths": [
-        "backend/src/comicforge/modules/sync/**"
+        "backend/src/comicforge/modules/sync/**",
+        "backend/src/comicforge/integrations/cbl_export.py"
       ],
       "branches": [
         "feature/forgesync/",
@@ -147,7 +148,8 @@
         "docker/**",
         "compose*.yml",
         "compose*.yaml",
-        "deployment/**"
+        "deployment/**",
+        ".dockerignore"
       ],
       "branches": [
         "feature/deployment/",
@@ -168,7 +170,8 @@
         "README.md",
         "CONTRIBUTING.md",
         "AGENTS.md",
-        "docs/**"
+        "docs/**",
+        "GEMINI.md"
       ],
       "branches": [
         "docs/"
