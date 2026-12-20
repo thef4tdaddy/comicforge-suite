@@ -827,13 +827,20 @@ class RuntimeLifecycle:
 
                 if failed:
                     reason = "retry"
+                    failed_outcome_reason = next(
+                        (
+                            outcome.reason
+                            for outcome in report.outcomes
+                            if outcome.status == "failed" and outcome.reason
+                        ),
+                        None,
+                    )
                     error = (
                         retention_error
                         if retention_failed and retention_error
-                        else next(
-                            (outcome.reason for outcome in report.outcomes if outcome.reason),
-                            "reconciliation_failed",
-                        )
+                        else failed_outcome_reason
+                        or getattr(report, "error", None)
+                        or "reconciliation_failed"
                     )
                     return self._finish_cycle(
                         status="failed",
@@ -879,12 +886,18 @@ class RuntimeLifecycle:
                     volumes_processed=volumes_processed,
                     batches_processed=batches_processed,
                 )
-            except Exception:
+            except Exception as exc:
+                exc_name = type(exc).__name__
+                safe_error = (
+                    f"lifecycle_cycle_failed:{exc_name}"
+                    if exc_name.isascii() and exc_name.replace("_", "").isalnum()
+                    else "lifecycle_cycle_failed"
+                )
                 return self._finish_cycle(
                     status="failed",
                     delay_seconds=60.0,
                     delay_reason="retry",
-                    error="lifecycle_cycle_failed",
+                    error=safe_error,
                     volumes_processed=reconcile_volumes,
                     batches_processed=reconcile_batches,
                 )
@@ -1040,7 +1053,7 @@ class RuntimeLifecycle:
             "retention_error": retention_error,
         }
         if status == "failed":
-            logger.warning(
+            logger.error(
                 "Lifecycle cycle failed: error=%s retention_error=%s volumes=%d batches=%d "
                 "jobs=%d delay=%s delay_reason=%s",
                 error,

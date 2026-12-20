@@ -30,10 +30,73 @@ def test_quiet_probe_access_filter_suppresses_2xx_health_and_version_only() -> N
     assert flt.filter(_make_record('127.0.0.1 - "GET /api/health/live HTTP/1.1" 200')) is False
     assert flt.filter(_make_record('127.0.0.1 - "GET /api/health/ready HTTP/1.1" 200')) is False
     assert flt.filter(_make_record('127.0.0.1 - "GET /api/version HTTP/1.1" 200')) is False
-    # 503 failures and operational routes MUST still be logged.
+    assert flt.filter(_make_record('127.0.0.1 - "GET /_app/version.json HTTP/1.1" 200')) is False
+    assert flt.filter(_make_record('127.0.0.1 - "GET /_app/version.json HTTP/1.1" 304')) is False
+    # 4xx/5xx failures and operational routes MUST still be logged.
+    assert flt.filter(_make_record('127.0.0.1 - "GET /_app/version.json HTTP/1.1" 500')) is True
     assert flt.filter(_make_record('127.0.0.1 - "GET /api/health/ready HTTP/1.1" 503')) is True
     assert flt.filter(_make_record('127.0.0.1 - "GET /api/ops/dashboard HTTP/1.1" 200')) is True
     assert flt.filter(_make_record('127.0.0.1 - "POST /hooks/[redacted] HTTP/1.1" 202')) is True
+
+
+def test_failed_cycle_ignores_unrelated_review_outcome_and_logs_error(
+    tmp_path: Path, caplog, monkeypatch
+) -> None:
+    from comicforge.core.settings import Library
+    from comicforge.modules.tag.reconciliation import ReconciliationOutcome, ReconciliationReport
+
+    state = tmp_path / "state"
+    root = tmp_path / "library"
+    root.mkdir()
+    now = [1_700_000_000.0]
+    jobs = JobStore(state, clock=lambda: now[0])
+    settings = SettingsStore(jobs)
+    snap = settings.snapshot()
+    cfg = RuntimeSettings.model_validate(snap["settings"])
+    cfg.libraries = [Library(id="main", root=str(root))]
+    cfg.modules.forgetag = True
+    cfg.kapowarr.enabled = True
+    cfg.kapowarr.url = "http://kapowarr.local"
+    settings.update(
+        SettingsUpdate(
+            revision=snap["revision"],
+            settings=cfg,
+            secrets={"kapowarr_api_key": "secret-token-value"},
+        )
+    )
+
+    class _FakeReconciler:
+        def reconcile(self, **_kwargs):
+            return ReconciliationReport(
+                "failed",
+                (
+                    ReconciliationOutcome(
+                        "review", 1, 1, 1, reason="collected_edition_shared_file"
+                    ),
+                    ReconciliationOutcome("failed", 2, reason="kapowarr_volume_fetch_failed"),
+                ),
+            )
+
+        def run_one(self):
+            return None
+
+    monkeypatch.setattr(logging.getLogger("comicforge"), "propagate", True)
+    lifecycle = RuntimeLifecycle(
+        jobs,
+        settings,
+        reconciler_factory=lambda *_a, **_kw: _FakeReconciler(),
+        clock=lambda: now[0],
+    )
+    with caplog.at_level(logging.ERROR, logger="comicforge.lifecycle"):
+        result = lifecycle.run_cycle()
+
+    assert result.status == "failed"
+    assert result.error == "kapowarr_volume_fetch_failed"
+    assert any(
+        rec.levelno == logging.ERROR and "kapowarr_volume_fetch_failed" in rec.getMessage()
+        for rec in caplog.records
+    )
+    assert all("secret-token-value" not in rec.getMessage() for rec in caplog.records)
 
 
 def test_webhook_generate_reveal_rotate_preserve_existing_and_dashboard_status(
