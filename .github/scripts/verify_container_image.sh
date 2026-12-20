@@ -30,7 +30,7 @@ cleanup() {
   docker rm --force "$DEFAULT_CONTAINER" >/dev/null 2>&1 || true
   docker rm --force "$CUSTOM_CONTAINER" >/dev/null 2>&1 || true
   docker rm --force "$UNHEALTHY_CONTAINER" >/dev/null 2>&1 || true
-  rm -rf "$WORK_DIR" || true
+  rm -rf "$WORK_DIR" >/dev/null 2>&1 || true
   exit "$status"
 }
 trap cleanup EXIT
@@ -238,15 +238,16 @@ curl --fail --silent \
   | grep --fixed-strings --quiet '"revision"'
 
 echo "=== Verifying readiness returns HTTP 503 when state storage is unavailable (${PLATFORM}) ==="
-mkdir -p "$WORK_DIR/config-ro"
-chmod 0555 "$WORK_DIR/config-ro"
+mkdir -p "$WORK_DIR/config-unhealthy"
+chmod 0777 "$WORK_DIR/config-unhealthy"
 docker run --detach --platform "$PLATFORM" --name "$UNHEALTHY_CONTAINER" \
   --publish "127.0.0.1:${UNHEALTHY_PORT}:8000" \
-  --volume "$WORK_DIR/config-ro:/config:ro" \
+  --volume "$WORK_DIR/config-unhealthy:/config" \
   --volume "$WORK_DIR/library:/library:ro" \
   "$IMAGE" >/dev/null
 
 wait_for_live "$UNHEALTHY_PORT"
+docker exec "$UNHEALTHY_CONTAINER" sh -eu -c 'rm -f /config/core/core.sqlite3* && mkdir /config/core/core.sqlite3'
 UNHEALTHY_CODE="$(curl --silent --output /dev/null --write-out '%{http_code}' \
   "http://127.0.0.1:${UNHEALTHY_PORT}/api/health/ready")"
 test "$UNHEALTHY_CODE" = "503"
