@@ -14,26 +14,48 @@ SPEC.loader.exec_module(automation)
 
 
 class LabelRulesTests(unittest.TestCase):
-    def test_paths_and_branch_prefixes_add_only_allowlisted_areas(self):
-        rules = automation.load_rules()
-        labels = automation.labels_for_changes(
-            ["backend/src/comicforge/modules/tag/reconcile.py", ".github/workflows/area-labeler.yml"],
-            "feature/forgeoptimize/compression",
-            rules,
-        )
+    def test_explicit_scope_beats_incidental_paths(self):
+        self.assertEqual(automation.primary_area(
+            ["backend/src/comicforge/core/archive.py", "Dockerfile", "docs/optimize.md"],
+            "topic", "feat(optimize): compress", automation.load_rules(),
+        ), "area: optimize")
 
-        self.assertEqual(labels, {"area: tag", "area: optimize", "area: ci", "area: backend"})
+    def test_specialized_module_beats_generic_backend_and_support_files(self):
+        self.assertEqual(automation.primary_area(
+            ["backend/src/comicforge/modules/tag/reconcile.py",
+             "backend/tests/test_reconcile.py", "docs/setup.md", "README.md"],
+            "topic", "fix: reconcile", automation.load_rules(),
+        ), "area: tag")
 
-    def test_unmatched_changes_do_not_infer_an_area(self):
-        self.assertEqual(automation.labels_for_changes(["random.txt"], "experiment", automation.load_rules()), set())
+    def test_ambiguous_cross_cutting_changes_abstain(self):
+        self.assertIsNone(automation.primary_area(
+            ["frontend/src/app.html", "backend/src/comicforge/core/config.py",
+             "backend/src/comicforge/modules/audit/retention.py"],
+            "topic", "fix(mvp): stabilize", automation.load_rules(),
+        ))
 
-    def test_actual_frontend_core_and_migration_paths(self):
-        self.assertEqual(
-            automation.labels_for_changes(
-                ["frontend/src/app.html", "backend/src/comicforge/core/config.py",
-                 "migration/forgetag/README.md"], "topic", automation.load_rules()),
-            {"area: frontend", "area: backend", "area: core", "area: tag"},
-        )
+    def test_unmatched_paths_do_not_infer_an_area(self):
+        self.assertIsNone(automation.primary_area(
+            ["random.txt"], "experiment", "refactor: experiment", automation.load_rules(),
+        ))
+
+    def test_dominant_area_and_corroborated_branch(self):
+        self.assertEqual(automation.primary_area(
+            ["backend/src/comicforge/core/config.py", "backend/src/comicforge/core/jobs.py",
+             "frontend/src/app.html"],
+            "topic", "fix: stabilize", automation.load_rules(),
+        ), "area: core")
+        self.assertEqual(automation.primary_area(
+            ["backend/src/comicforge/modules/tag/reconcile.py", "frontend/src/app.html"],
+            "fix/frontend/readiness", "fix: readiness", automation.load_rules(),
+        ), "area: frontend")
+
+    def test_existing_primary_area_is_not_expanded(self):
+        item = {"title": "fix(mvp): stabilize", "head": {"ref": "topic"},
+                "labels": [{"name": "area: core"}, {"name": "bug"}, {"name": "phase: mvp"}]}
+        self.assertEqual(automation.primary_labels(
+            item, ["frontend/src/app.html", "README.md"], automation.load_rules(),
+        ), set())
 
     def test_issue_only_uses_first_allowlisted_form_field(self):
         self.assertEqual(automation.issue_area("### Module or area\n\nForgeTag\n\n### Details"), "area: tag")
@@ -45,7 +67,7 @@ class LabelRulesTests(unittest.TestCase):
     @patch.object(automation, "api_request")
     def test_labeler_posts_matching_labels_additively(self, api_request, api_pages):
         api_pages.side_effect = [
-            [{"number": 7, "head": {"ref": "docs/update"}, "labels": [{"name": "bug"}]}],
+            [{"number": 7, "head": {"ref": "docs/update"}, "labels": []}],
             [{"filename": "README.md"}],
         ]
         automation.run_labeler()
@@ -54,19 +76,37 @@ class LabelRulesTests(unittest.TestCase):
             payload={"labels": ["documentation"]},
         )
 
-    def test_pr_type_uses_conventional_title_only_and_preserves_human_choice(self):
+    def test_keyword_types_and_explicit_phases(self):
         for title, expected in [
-            ("fix(mvp): stabilize", {"bug"}),
+            ("fix(mvp): stabilize", {"bug", "phase: mvp"}),
             ("feat(sync)!: export", {"enhancement"}),
             ("docs: setup", {"documentation"}),
-            ("chore(ci): update", set()),
+            ("chore(ci): update", {"chore"}),
+            ("fix(ci): repair", {"bug"}),
+            ("[MVP] Bug: health status", {"bug", "phase: mvp"}),
+            ("MVP: fix scheduler", {"bug", "phase: mvp"}),
+            ("fix: avoid future bug", {"bug"}),
             ("please fix: example", set()),
+            ("[mvp] [future] fix: conflict", {"bug"}),
         ]:
-            self.assertEqual(automation.pr_type_labels({"title": title}), expected)
-        self.assertEqual(
-            automation.pr_type_labels({"title": "fix: update", "labels": [{"name": "enhancement"}]}),
-            set(),
-        )
+            self.assertEqual(automation.title_labels({"title": title}), expected)
+        self.assertEqual(automation.title_labels({
+            "title": "fix(mvp): update",
+            "labels": [{"name": "enhancement"}, {"name": "phase: future"}],
+        }), set())
+
+    @patch.dict(os.environ, {"GITHUB_REPOSITORY": "owner/repo", "ISSUE_NUMBER": "7", "PR_NUMBER": ""})
+    @patch.object(automation, "api_request")
+    def test_issue_title_and_form_area(self, api_request):
+        api_request.return_value = {
+            "number": 7, "state": "open", "title": "[MVP] Bug: readiness", "labels": [],
+            "body": "### Module or area\n\nFrontend",
+        }
+        automation.run_labeler()
+        self.assertEqual(api_request.call_args_list[-1], call(
+            "/repos/owner/repo/issues/7/labels", method="POST",
+            payload={"labels": ["area: frontend", "bug", "phase: mvp"]},
+        ))
 
     @patch.dict(os.environ, {"GITHUB_REPOSITORY": "owner/repo", "PR_NUMBER": "7", "ISSUE_NUMBER": ""})
     @patch.object(automation, "api_pages")

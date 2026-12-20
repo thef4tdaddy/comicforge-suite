@@ -14,6 +14,11 @@
         "bugfix/forgecore/",
         "bugfix/forge-core/",
         "bugfix/core/"
+      ],
+      "scopes": [
+        "core",
+        "forgecore",
+        "forge-core"
       ]
     },
     "area: tag": {
@@ -31,6 +36,12 @@
         "bugfix/forgetag/",
         "bugfix/forge-tag/",
         "bugfix/tag/"
+      ],
+      "scopes": [
+        "tag",
+        "forgetag",
+        "forge-tag",
+        "metadata"
       ]
     },
     "area: optimize": {
@@ -47,6 +58,11 @@
         "bugfix/forgeoptimize/",
         "bugfix/forge-optimize/",
         "bugfix/optimize/"
+      ],
+      "scopes": [
+        "optimize",
+        "forgeoptimize",
+        "forge-optimize"
       ]
     },
     "area: audit": {
@@ -63,6 +79,12 @@
         "bugfix/forgeaudit/",
         "bugfix/forge-audit/",
         "bugfix/audit/"
+      ],
+      "scopes": [
+        "audit",
+        "forgeaudit",
+        "forge-audit",
+        "retention"
       ]
     },
     "area: lists": {
@@ -79,6 +101,11 @@
         "bugfix/forgelists/",
         "bugfix/forge-lists/",
         "bugfix/lists/"
+      ],
+      "scopes": [
+        "lists",
+        "forgelists",
+        "forge-lists"
       ]
     },
     "area: sync": {
@@ -96,6 +123,12 @@
         "bugfix/forgesync/",
         "bugfix/forge-sync/",
         "bugfix/sync/"
+      ],
+      "scopes": [
+        "sync",
+        "forgesync",
+        "forge-sync",
+        "cbl"
       ]
     },
     "area: backend": {
@@ -105,6 +138,10 @@
       "branches": [
         "feature/backend/",
         "fix/backend/"
+      ],
+      "scopes": [
+        "backend",
+        "api"
       ]
     },
     "area: frontend": {
@@ -115,6 +152,11 @@
       "branches": [
         "feature/frontend/",
         "fix/frontend/"
+      ],
+      "scopes": [
+        "frontend",
+        "ui",
+        "settings-ui"
       ]
     },
     "area: mcp": {
@@ -132,6 +174,11 @@
         "bugfix/forgemcp/",
         "bugfix/forge-mcp/",
         "bugfix/mcp/"
+      ],
+      "scopes": [
+        "mcp",
+        "forgemcp",
+        "forge-mcp"
       ]
     },
     "area: ci": {
@@ -140,6 +187,11 @@
       ],
       "branches": [
         "tooling/"
+      ],
+      "scopes": [
+        "ci",
+        "github",
+        "tooling"
       ]
     },
     "area: deployment": {
@@ -154,6 +206,11 @@
       "branches": [
         "feature/deployment/",
         "fix/deployment/"
+      ],
+      "scopes": [
+        "deployment",
+        "docker",
+        "container"
       ]
     },
     "area: security": {
@@ -163,6 +220,9 @@
       ],
       "branches": [
         "security/"
+      ],
+      "scopes": [
+        "security"
       ]
     },
     "documentation": {
@@ -175,6 +235,10 @@
       ],
       "branches": [
         "docs/"
+      ],
+      "scopes": [
+        "docs",
+        "documentation"
       ]
     }
   }
