@@ -5,6 +5,7 @@ import {
   clearAdminToken,
   dashboardPollIntervalMs,
   getAdminToken,
+  getAuthGeneration,
   setAdminToken,
 } from './auth';
 
@@ -13,10 +14,19 @@ describe('in-memory admin token store', () => {
     clearAdminToken();
     expect(getAdminToken()).toBe('');
 
-    setAdminToken('  local-admin-token-123  ');
+    expect(setAdminToken('  local-admin-token-123  ')).toBe(true);
     expect(getAdminToken()).toBe('local-admin-token-123');
 
     clearAdminToken();
+    expect(getAdminToken()).toBe('');
+  });
+
+  it('rejects stale async re-unlock after lock increments generation', () => {
+    clearAdminToken();
+    const genBeforeLock = getAuthGeneration();
+    clearAdminToken();
+
+    expect(setAdminToken('stale-token', genBeforeLock)).toBe(false);
     expect(getAdminToken()).toBe('');
   });
 });

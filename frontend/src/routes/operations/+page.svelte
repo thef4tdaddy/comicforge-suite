@@ -5,6 +5,7 @@
     clearAdminToken,
     dashboardPollIntervalMs,
     getAdminToken,
+    getAuthGeneration,
     setAdminToken,
   } from '../../lib/auth';
   import {
@@ -71,7 +72,9 @@
   }
 
   async function fetchOperations(silent = false) {
-    if (!token.trim()) return;
+    const reqToken = token.trim();
+    if (!reqToken) return;
+    const reqGen = getAuthGeneration();
     if (!silent) {
       busy = true;
       notice = '';
@@ -87,18 +90,34 @@
       const query = parts.length ? `?${parts.join('&')}` : '';
 
       const [dash, jobRes, delRes, retRes] = await Promise.all([
-        opsRequest<DashboardData>(token, '/dashboard'),
-        opsRequest<{ jobs: OpsJob[] }>(token, '/jobs' + query),
-        opsRequest<{ deliveries: OpsDelivery[] }>(token, '/deliveries'),
-        opsRequest<RetentionReport>(token, '/retention'),
+        opsRequest<DashboardData>(reqToken, '/dashboard'),
+        opsRequest<{ jobs: OpsJob[] }>(reqToken, '/jobs' + query),
+        opsRequest<{ deliveries: OpsDelivery[] }>(reqToken, '/deliveries'),
+        opsRequest<RetentionReport>(reqToken, '/retention'),
       ]);
-      setAdminToken(token);
+      if (
+        destroyed ||
+        reqGen !== getAuthGeneration() ||
+        token.trim() !== reqToken
+      ) {
+        return;
+      }
+      if (!setAdminToken(reqToken, reqGen)) {
+        return;
+      }
       dashboard = dash;
       jobs = jobRes.jobs;
       deliveries = delRes.deliveries;
       retention = retRes;
       schedulePoll();
     } catch {
+      if (
+        destroyed ||
+        reqGen !== getAuthGeneration() ||
+        token.trim() !== reqToken
+      ) {
+        return;
+      }
       if (!silent) {
         dashboard = null;
         notice =
@@ -107,7 +126,7 @@
         schedulePoll();
       }
     } finally {
-      if (!silent) {
+      if (!silent && !destroyed) {
         busy = false;
       }
     }

@@ -148,3 +148,33 @@ describe('newlyDestructiveActions', () => {
     ]);
   });
 });
+
+describe('stale connection test handling', () => {
+  it('marks stale integration tests as non-confirmable and warns to retest', () => {
+    const view = formatIdentityStatus('kapowarr', {
+      status: 'stale',
+      reason: 'settings_changed_during_test',
+    });
+    expect(view.tone).toBe('warn');
+    expect(view.canConfirm).toBe(false);
+    expect(view.summary).toContain('stale');
+
+    const target = { confirmed_identity: null as string | null };
+    expect(
+      confirmDetectedIdentity(target, {
+        status: 'stale',
+        detected_identity: 'old-id',
+      }),
+    ).toBe(false);
+    expect(target.confirmed_identity).toBeNull();
+  });
+
+  it('formats stale Discord test responses clearly', () => {
+    expect(
+      formatDiscordTestResult(200, {
+        status: 'stale',
+        reason: 'settings_changed_during_test',
+      }),
+    ).toContain('Settings changed');
+  });
+});

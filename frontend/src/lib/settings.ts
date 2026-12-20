@@ -3,15 +3,16 @@ export type IntegrationService = 'kapowarr' | 'kavita';
 export type IdentityStatus = 'matched' | 'unconfirmed' | 'mismatch' | 'unknown';
 
 export type ConnectionTestResult = {
-  status: 'connected' | 'unavailable';
+  status: 'connected' | 'unavailable' | 'stale';
   detected_identity?: string | null;
   confirmed_identity?: string | null;
   identity_status?: IdentityStatus;
   accessible_libraries?: number | null;
+  reason?: string;
 };
 
 export type DiscordTestResult = {
-  status: 'sent' | 'unavailable';
+  status: 'sent' | 'unavailable' | 'stale';
   reason?: string;
 };
 
@@ -32,6 +33,17 @@ export function formatIdentityStatus(
   result: ConnectionTestResult,
 ): IdentityStatusView {
   const label = serviceLabel(service);
+
+  if (result.status === 'stale') {
+    return {
+      tone: 'warn',
+      summary: `${label} test result is stale — retest required.`,
+      detail:
+        'Settings changed while the connection test was running. Save or reload settings and run the test again before confirming identity.',
+      canConfirm: false,
+      allowManualFallback: false,
+    };
+  }
 
   if (result.status !== 'connected') {
     return {
@@ -110,6 +122,9 @@ export function formatDiscordTestResult(
   }
   if (httpStatus === 401) {
     return 'Admin authorization required. Unlock settings and try again.';
+  }
+  if (httpStatus >= 200 && httpStatus < 300 && body?.status === 'stale') {
+    return 'Settings changed while testing Discord; save or reload and test again.';
   }
   if (httpStatus >= 200 && httpStatus < 300 && body?.status === 'sent') {
     return 'Discord test notification sent.';

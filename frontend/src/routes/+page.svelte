@@ -6,6 +6,7 @@
     clearAdminToken,
     dashboardPollIntervalMs,
     getAdminToken,
+    getAuthGeneration,
     setAdminToken,
   } from '../lib/auth';
   import {
@@ -72,17 +73,35 @@
   }
 
   async function refreshDashboard(silent = false) {
-    if (!token.trim()) return;
+    const reqToken = token.trim();
+    if (!reqToken) return;
+    const reqGen = getAuthGeneration();
     if (!silent) {
       busy = true;
       notice = '';
     }
     try {
-      const dash = await opsRequest<DashboardData>(token, '/dashboard');
-      setAdminToken(token);
+      const dash = await opsRequest<DashboardData>(reqToken, '/dashboard');
+      if (
+        destroyed ||
+        reqGen !== getAuthGeneration() ||
+        token.trim() !== reqToken
+      ) {
+        return;
+      }
+      if (!setAdminToken(reqToken, reqGen)) {
+        return;
+      }
       dashboard = dash;
       schedulePoll();
     } catch {
+      if (
+        destroyed ||
+        reqGen !== getAuthGeneration() ||
+        token.trim() !== reqToken
+      ) {
+        return;
+      }
       if (!silent) {
         dashboard = null;
         notice =
@@ -91,7 +110,7 @@
         schedulePoll();
       }
     } finally {
-      if (!silent) {
+      if (!silent && !destroyed) {
         busy = false;
       }
     }

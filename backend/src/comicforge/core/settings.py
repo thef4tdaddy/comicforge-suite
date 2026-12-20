@@ -447,10 +447,19 @@ class SettingsStore:
                 if name not in ("kapowarr", "kavita", "discord"):
                     continue
                 stored_fp = r["config_fingerprint"]
-                if stored_fp is not None:
-                    cred = self._credential_in_db(db, self._integration_secret_name(name)) or ""
-                    if stored_fp != self.integration_fingerprint(name, cfg, cred):
-                        continue
+                if stored_fp is None:
+                    # Legacy row from before config_fingerprint existed: keep data intact,
+                    # but never treat it as verified against current credentials.
+                    result[name] = {
+                        "verified": False,
+                        "detected_identity": r["detected_identity"],
+                        "identity_status": r["identity_status"],
+                        "last_tested_at": r["last_tested_at"],
+                    }
+                    continue
+                cred = self._credential_in_db(db, self._integration_secret_name(name)) or ""
+                if stored_fp != self.integration_fingerprint(name, cfg, cred):
+                    continue
                 result[name] = {
                     "verified": bool(r["verified"]) and r["identity_status"] != "mismatch",
                     "detected_identity": r["detected_identity"],
@@ -573,12 +582,24 @@ class SettingsStore:
                     raise ValueError(
                         f"Integration identity mismatch for {name} blocks write operations"
                     )
+        integration_fps: dict[str, str] = {}
+        for name in ("kapowarr", "kavita"):
+            secret_name = self._integration_secret_name(name)
+            if self._external(secret_name) is not None:
+                continue
+            secret_val = cycle.credentials.get(secret_name)
+            integration_fps[name] = self.integration_fingerprint(
+                name,
+                cycle.settings,
+                secret_val.get_secret_value() if secret_val is not None else "",
+            )
         pin = {
             "revision": cycle.revision,
             "settings": cycle.settings,
             "library_id": library_id,
             "library_root": library["root"],
             "confirmed_identities": dict(cycle.confirmed_identities),
+            "integration_fingerprints": integration_fps,
         }
         return self.jobs.enqueue(
             library_id,

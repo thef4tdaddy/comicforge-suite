@@ -553,19 +553,64 @@ class JobStore:
         with self._connect() as db:
             current = self._settings_snapshot(db)
             root = db.execute("SELECT root FROM libraries WHERE id=?", (job.library_id,)).fetchone()
-        identities = (
-            {
-                name: current["settings"][name]["confirmed_identity"]
-                for name in ("kapowarr", "kavita")
-                if current["settings"][name]["confirmed_identity"] is not None
-            }
-            if current
-            else {}
-        )
+            if not current or not root:
+                return False
+            # Revalidate integration identity status and credential fingerprints at publish time.
+            has_iv = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='integration_verifications'"
+            ).fetchone()
+            if has_iv is not None:
+                mismatched = db.execute(
+                    """SELECT integration FROM integration_verifications
+                    WHERE integration IN ('kapowarr', 'kavita')
+                    AND identity_status = 'mismatch' LIMIT 1"""
+                ).fetchone()
+                if mismatched is not None:
+                    return False
+            pinned_fps = pin.get("integration_fingerprints")
+            if isinstance(pinned_fps, dict):
+                import hashlib
+
+                has_secrets = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='setting_secrets'"
+                ).fetchone()
+                secrets_map: dict[str, str] = {}
+                if has_secrets is not None:
+                    for srow in db.execute(
+                        "SELECT name, value FROM setting_secrets "
+                        "WHERE name IN ('kapowarr_api_key', 'kavita_api_key')"
+                    ).fetchall():
+                        secrets_map[srow["name"]] = srow["value"]
+                for name, secret_key in (
+                    ("kapowarr", "kapowarr_api_key"),
+                    ("kavita", "kavita_api_key"),
+                ):
+                    if name not in pinned_fps:
+                        continue
+                    cred = secrets_map.get(secret_key, "")
+                    cred_hash = hashlib.sha256(cred.encode("utf-8")).hexdigest() if cred else ""
+                    section = current["settings"].get(name) or {}
+                    fp_payload = json.dumps(
+                        {
+                            "integration": name,
+                            "url": section.get("url") or "",
+                            "confirmed_identity": section.get("confirmed_identity"),
+                            "cred_hash": cred_hash,
+                        },
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                    current_fp = hashlib.sha256(fp_payload.encode("utf-8")).hexdigest()
+                    if pinned_fps[name] != current_fp:
+                        return False
+        identities = {
+            name: current["settings"][name]["confirmed_identity"]
+            for name in ("kapowarr", "kavita")
+            if current["settings"][name]["confirmed_identity"] is not None
+        }
         return bool(
-            current
-            and root
-            and current["revision"] == pin.get("revision")
+            current["revision"] == pin.get("revision")
             and current["settings"] == pin.get("settings")
             and identities == pin.get("confirmed_identities")
             and root["root"] == pin.get("library_root")

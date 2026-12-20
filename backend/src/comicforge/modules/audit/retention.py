@@ -557,7 +557,8 @@ class RetentionService:
 
         ambiguous_paths: set[tuple[str, str]] = set()
 
-        # 1. Resolve Kapowarr entries (streamed from SQLite staging in O(batch_size) batches).
+        # 1. Resolve Kapowarr entries (streamed from SQLite staging in batches; Kavita join maps
+        #    and confirmed mappings remain in-memory working sets for this cycle).
         kap_raw: list[dict[str, Any]] = []
         kap_path_counts: dict[tuple[str, str], int] = {}
         kap_file_counts: dict[int, int] = {}
@@ -1170,6 +1171,8 @@ class RetentionService:
         if preview.status != "completed":
             return RetentionWriteReport(status="failed", error=preview.error or "preview_failed")
 
+        pinned_kap_fp = self.settings.integration_fingerprint("kapowarr", cfg, kap_key)
+        pinned_kav_fp = self.settings.integration_fingerprint("kavita", cfg, kav_key)
         scope = _account_scope(kav_cfg["url"], kav_key, kav_cfg["confirmed_identity"])
         kavita = self._kavita_factory(kav_cfg["url"], kav_key)
         kapowarr = self._kapowarr_factory(kap_cfg["url"], kap_key)
@@ -1205,6 +1208,27 @@ class RetentionService:
             # Coordinate shared per-file writer lock before checking/mutating.
             lock_dir = archive._state_dir(self.jobs.archive_state, lib_root.resolve())
             with archive._writer_lock(file_path, lock_dir):
+                # Revalidate integration identity/config/credential pin at actual deletion boundary.
+                live_snap = self.settings.snapshot()
+                live_verifs = self.settings.integration_verifications()
+                if any(
+                    live_verifs.get(name, {}).get("identity_status") == "mismatch"
+                    for name in ("kapowarr", "kavita")
+                ):
+                    self._mark_candidate_review(key, "integration_identity_mismatch", now)
+                    review.append({"candidate_key": key, "reason": "integration_identity_mismatch"})
+                    break
+                if (
+                    live_snap["revision"] != cycle.revision
+                    or self.settings.integration_fingerprint("kapowarr") != pinned_kap_fp
+                    or self.settings.integration_fingerprint("kavita") != pinned_kav_fp
+                ):
+                    self._mark_candidate_review(key, "settings_changed_before_delete", now)
+                    review.append(
+                        {"candidate_key": key, "reason": "settings_changed_before_delete"}
+                    )
+                    break
+
                 # Pre-unmonitor rechecks: Keep, completion, SHA-256, pending jobs, history.
                 try:
                     live_keep = kavita.keep(ret["keep_list_id"])

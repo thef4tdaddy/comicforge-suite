@@ -207,12 +207,14 @@ def settings_router(
             sent = DiscordNotifier(registry.jobs.directory, webhook_url).send(
                 "ComicForge test notification: Discord webhook delivery is working."
             )
-            registry.record_integration_verification(
+            persisted = registry.record_integration_verification(
                 "discord",
                 verified=bool(sent),
                 expected_revision=tested_revision,
                 expected_fingerprint=tested_fp,
             )
+            if not persisted:
+                return response({"status": "stale", "reason": "settings_changed_during_test"})
             if sent:
                 logger.info("Discord test notification delivered")
                 return response({"status": "sent"})
@@ -289,7 +291,7 @@ def settings_router(
                 identity_status = "matched"
             else:
                 identity_status = "mismatch"
-            registry.record_integration_verification(
+            persisted = registry.record_integration_verification(
                 integration,
                 verified=identity_status != "mismatch",
                 detected_identity=detected_identity,
@@ -297,6 +299,8 @@ def settings_router(
                 expected_revision=tested_revision,
                 expected_fingerprint=tested_fp,
             )
+            if not persisted:
+                return response({"status": "stale", "reason": "settings_changed_during_test"})
             logger.info(
                 "Integration connection verified: integration=%s identity_status=%s",
                 integration,

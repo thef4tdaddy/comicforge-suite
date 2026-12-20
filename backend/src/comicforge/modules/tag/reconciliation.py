@@ -334,7 +334,7 @@ class KapowarrReconciler:
             db.execute("DELETE FROM forgetag_stage_paths")
 
     def _iter_staged_batches(self):
-        """Stream staged volumes in bounded batches from SQLite (O(batch_size) peak RAM)."""
+        """Stream staged Kapowarr volumes in bounded batches from SQLite."""
         last_seq = 0
         while True:
             with self.jobs._connect() as db:
@@ -678,7 +678,7 @@ class KapowarrReconciler:
         volume_batches: Callable[[], Any],
         libraries: list[_Library],
     ) -> None:
-        """Pass 1 (O(batch_size) RAM): index file_id, issue_id, and path multiplicity in SQLite."""
+        """Pass 1: index file_id, issue_id, and path multiplicity in SQLite staging tables."""
         with self.jobs._connect() as db:
             db.execute("DELETE FROM forgetag_stage_ids")
             db.execute("DELETE FROM forgetag_stage_paths")

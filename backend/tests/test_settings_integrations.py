@@ -556,3 +556,251 @@ def test_atomic_webhook_generate_if_absent_preserves_existing_token(tmp_path):
     assert created2 is False
     assert tok1 == "a" * 32
     assert tok2 == tok1
+
+
+def test_write_boundary_blocks_queued_job_after_mismatch_and_legacy_null_fingerprint_unverified(
+    tmp_path,
+):
+    import sqlite3
+    import zipfile
+
+    from comicforge.core.jobs import JobOutcome, JobStore
+    from comicforge.core.settings import Library, RuntimeSettings, SettingsStore, SettingsUpdate
+
+    state = tmp_path / "state"
+    lib = tmp_path / "comics"
+    lib.mkdir()
+    cbz = lib / "issue.cbz"
+    with zipfile.ZipFile(cbz, "w") as zf:
+        zf.writestr("001.jpg", b"original-bytes")
+    original_bytes = cbz.read_bytes()
+
+    jobs = JobStore(state)
+    store = SettingsStore(jobs)
+    snap = store.snapshot()
+    cfg = RuntimeSettings.model_validate(snap["settings"])
+    cfg.libraries = [Library(id="main", root=str(lib))]
+    cfg.processing_mode = "write"
+    cfg.kapowarr.enabled = True
+    cfg.kapowarr.url = "http://kap.local:5656"
+    cfg.kapowarr.confirmed_identity = "kap-1"
+    store.update(
+        SettingsUpdate(
+            revision=snap["revision"],
+            settings=cfg,
+            secrets={"kapowarr_api_key": "kap-key"},
+        )
+    )
+
+    # 1. Legacy NULL config_fingerprint row must remain intact in SQLite, but be treated unverified.
+    with sqlite3.connect(jobs.path) as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO integration_verifications
+            (integration, verified, detected_identity, identity_status, last_tested_at,
+             config_fingerprint, settings_revision)
+            VALUES ('kapowarr', 1, 'kap-1', 'matched', 1700000000.0, NULL, NULL)"""
+        )
+    verifs = store.integration_verifications()
+    assert verifs["kapowarr"]["verified"] is False
+    with sqlite3.connect(jobs.path) as conn:
+        row = conn.execute(
+            "SELECT detected_identity FROM integration_verifications WHERE integration='kapowarr'"
+        ).fetchone()
+    assert row is not None and row[0] == "kap-1"
+
+    # 2. Queue write job while no mismatch exists, then record mismatch BEFORE publication.
+    jobs.scan_library("main", settle=0, inspect=False)
+    jobs.scan_library("main", settle=0, inspect=False)
+    cycle = store.cycle_snapshot(confirmed_identities={"kapowarr": "kap-1"})
+    job = store.enqueue(
+        "main",
+        "issue.cbz",
+        "test.write",
+        {"schema_version": 1},
+        mode="write",
+        authorized=True,
+        cycle=cycle,
+    )
+    assert jobs.settings_pin_is_current(job) is True
+
+    store.record_integration_verification(
+        "kapowarr",
+        verified=False,
+        detected_identity="kap-other",
+        identity_status="mismatch",
+    )
+    assert jobs.settings_pin_is_current(job) is False
+
+    published = []
+
+    def handler(ctx):
+        ctx.before_publish()
+        published.append(True)
+        return JobOutcome("completed", {"written": True})
+
+    with jobs.worker() as worker:
+        ran = worker.run_one({"test.write": handler})
+    assert ran is not None
+    assert ran.status == "review"
+    assert published == []
+    assert cbz.read_bytes() == original_bytes
+
+
+def test_stale_connection_test_returns_stale_without_confirmable_identity(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    app = create_app(state_directory=state)
+    client = TestClient(app)
+    headers = _unlock(client, state)
+
+    snap = client.get("/api/settings", headers=headers).json()
+    snap["settings"]["kapowarr"]["url"] = "http://kap-1.local:5656"
+    assert (
+        client.put(
+            "/api/settings",
+            headers=headers,
+            json={
+                "revision": snap["revision"],
+                "settings": snap["settings"],
+                "secrets": {"kapowarr_api_key": "key-1"},
+            },
+        ).status_code
+        == 200
+    )
+
+    def mutate_during_test(_self):
+        cur = client.get("/api/settings", headers=headers).json()
+        cur["settings"]["kapowarr"]["url"] = "http://kap-2.local:5656"
+        res = client.put(
+            "/api/settings",
+            headers=headers,
+            json={"revision": cur["revision"], "settings": cur["settings"]},
+        )
+        assert res.status_code == 200
+        return [{"id": 1}]
+
+    monkeypatch.setattr(KapowarrClient, "list_volumes", mutate_during_test)
+    monkeypatch.setattr(
+        KapowarrClient,
+        "detect_identity",
+        lambda self: {"detected_identity": "kap-old-server", "version": "1.0"},
+    )
+
+    res = client.post("/api/settings/test/kapowarr", headers=headers)
+    assert res.status_code == 200
+    body = res.json()
+    assert body == {"status": "stale", "reason": "settings_changed_during_test"}
+    assert "detected_identity" not in body
+
+
+def test_retention_deletion_loop_aborts_if_mismatch_recorded_mid_cycle(tmp_path):
+    import zipfile
+
+    from comicforge.core.jobs import JobStore
+    from comicforge.core.settings import Library, RuntimeSettings, SettingsStore, SettingsUpdate
+    from comicforge.modules.audit.retention import ConfirmedRetentionMapping, RetentionService
+
+    state = tmp_path / "state"
+    lib = tmp_path / "comics"
+    lib.mkdir()
+    cbz = lib / "issue.cbz"
+    with zipfile.ZipFile(cbz, "w") as zf:
+        zf.writestr("001.jpg", b"page-one")
+
+    now = [1_700_000_000.0]
+    jobs = JobStore(state, clock=lambda: now[0])
+    store = SettingsStore(jobs)
+    snap = store.snapshot()
+    cfg = RuntimeSettings.model_validate(snap["settings"])
+    cfg.libraries = [Library(id="main", root=str(lib))]
+    cfg.processing_mode = "write"
+    cfg.kapowarr.enabled = True
+    cfg.kapowarr.url = "http://kap.local:5656"
+    cfg.kapowarr.confirmed_identity = "kap-1"
+    cfg.kavita.enabled = True
+    cfg.kavita.url = "http://kav.local:5000"
+    cfg.kavita.confirmed_identity = "kav-1"
+    cfg.retention.mode = "write"
+    cfg.retention.keep_list_id = 7
+    cfg.retention.minimum_age_days = 1
+    store.update(
+        SettingsUpdate(
+            revision=snap["revision"],
+            settings=cfg,
+            secrets={"kapowarr_api_key": "kap-key", "kavita_api_key": "kav-key"},
+        )
+    )
+
+    unmonitor_calls: list[int] = []
+
+    class _FakeKavita:
+        def __init__(self, trigger_mismatch_on_keep: bool = False):
+            self.trigger = trigger_mismatch_on_keep
+            self.keep_calls = 0
+
+        def keep(self, _list_id):
+            self.keep_calls += 1
+            if self.trigger and self.keep_calls >= 1:
+                store.record_integration_verification(
+                    "kavita",
+                    verified=False,
+                    detected_identity="kav-other",
+                    identity_status="mismatch",
+                )
+            return set()
+
+        def inventory(self):
+            return [
+                {
+                    "series": {"id": 10},
+                    "chapter": {"id": 20, "pages": 10, "pagesRead": 10},
+                }
+            ]
+
+        def chapter(self, _cid):
+            return {"id": 20, "pages": 10, "pagesRead": 10}
+
+        def history(self, _sid):
+            return [{"chapterId": 20, "pagesRead": 10}]
+
+    class _FakeKapowarr:
+        def unmonitor_issue(self, issue_id, *, authorized=False):
+            unmonitor_calls.append(issue_id)
+
+    mapping = ConfirmedRetentionMapping(
+        library_id="main",
+        relative_path="issue.cbz",
+        kapowarr_volume_id=1,
+        kapowarr_issue_id=2,
+        kapowarr_file_id=3,
+        comicvine_volume_id=100,
+        comicvine_issue_id=200,
+        issue_number="1",
+        kavita_series_id=10,
+        kavita_chapter_id=20,
+    )
+
+    # First preview creates the eligible candidate and verified history.
+    kav = _FakeKavita(trigger_mismatch_on_keep=False)
+    retention = RetentionService(
+        jobs,
+        store,
+        kavita_factory=lambda _u, _k: kav,
+        kapowarr_factory=lambda _u, _k: _FakeKapowarr(),
+        clock=lambda: now[0],
+    )
+    prev = retention.preview_cycle([mapping])
+    assert prev.status == "completed"
+    now[0] += 4 * 86400
+    prev2 = retention.preview_cycle([mapping])
+    assert prev2.status == "completed"
+    assert len(prev2.eligible_preview) == 1
+
+    # Now trigger mismatch during preview inside write_cycle BEFORE the deletion loop executes!
+    kav.trigger = True
+    kav.keep_calls = 0
+    write_report = retention.write_cycle([mapping], authorized=True)
+    assert write_report.status == "completed"
+    assert write_report.deleted == ()
+    assert unmonitor_calls == []
+    assert cbz.exists()
+    assert any(r.get("reason") == "integration_identity_mismatch" for r in write_report.review)
