@@ -1,9 +1,14 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
   import { onDestroy, onMount } from 'svelte';
-  import logo from '../../../assets/comicforge.svg';
+  import forgeTagIcon from '../../../assets/branding/icons/forgetag.svg';
+  import forgeAuditIcon from '../../../assets/branding/icons/forgeaudit.svg';
+
+  const moduleBrand: Record<string, { label: string; icon: string }> = {
+    forgetag: { label: 'ForgeTag', icon: forgeTagIcon },
+    forgeaudit: { label: 'ForgeAudit', icon: forgeAuditIcon },
+  };
   import {
-    clearAdminToken,
     dashboardPollIntervalMs,
     getAdminToken,
     getAuthGeneration,
@@ -15,7 +20,15 @@
     type BackendReadiness,
     type BackendStatus,
   } from '../lib/backend';
-  import { formatTimestamp, opsRequest, type DashboardData } from '../lib/ops';
+  import {
+    createNextRunTicker,
+    formatArchivePlanningActivity,
+    formatCyclePhase,
+    formatLatestJob,
+    formatTimestamp,
+    opsRequest,
+    type DashboardData,
+  } from '../lib/ops';
 
   type ConnectionState =
     'checking' | 'connected' | 'degraded' | 'not_ready' | 'unavailable';
@@ -26,10 +39,34 @@
 
   let token = $state(getAdminToken());
   let dashboard = $state<DashboardData | null>(null);
+  const deliveryCounts = $derived(
+    Object.values(dashboard?.adapters ?? {}).reduce(
+      (counts, adapter) => ({
+        pending:
+          counts.pending + adapter.eligible + adapter.pending_verification,
+        review: counts.review + adapter.review,
+        failed: counts.failed + adapter.failed,
+      }),
+      { pending: 0, review: 0, failed: 0 },
+    ),
+  );
+  const archiveActivity = $derived(
+    formatArchivePlanningActivity(dashboard?.lifecycle.cycle_progress),
+  );
+  const latestJobs = $derived(
+    (dashboard?.recent_jobs ?? []).slice(0, 8).map((job) => ({
+      id: job.id,
+      ...formatLatestJob(job),
+    })),
+  );
   let busy = $state(false);
   let notice = $state('');
+  let nextRunLabel = $state('');
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let destroyed = false;
+  const nextRunTicker = createNextRunTicker((label) => {
+    nextRunLabel = label;
+  });
 
   function stopPolling() {
     if (pollTimer !== null) {
@@ -93,6 +130,7 @@
         return;
       }
       dashboard = dash;
+      nextRunTicker.update(dash.lifecycle);
       schedulePoll();
     } catch {
       if (
@@ -104,6 +142,7 @@
       }
       if (!silent) {
         dashboard = null;
+        nextRunTicker.update(null);
         notice =
           'Could not unlock dashboard. Check the local admin token and backend.';
       } else {
@@ -136,14 +175,6 @@
     }
   }
 
-  function lock() {
-    stopPolling();
-    clearAdminToken();
-    token = '';
-    dashboard = null;
-    notice = '';
-  }
-
   onMount(() => {
     void refreshBackend();
     if (token) {
@@ -154,6 +185,7 @@
   onDestroy(() => {
     destroyed = true;
     stopPolling();
+    nextRunTicker.stop();
   });
 </script>
 
@@ -165,495 +197,451 @@
   />
 </svelte:head>
 
-<div class="app-shell">
-  <header class="topbar">
-    <a class="brand" href={resolve('/')} aria-label="ComicForge home">
-      <img src={logo} alt="" />
-      <span>ComicForge</span>
-    </a>
-    <nav class="topbar-nav" aria-label="Primary">
-      <a class="topbar-label active" href={resolve('/')}>Dashboard</a>
-      <a class="topbar-label" href={resolve('/operations')}>Operations</a>
-      <a class="topbar-label" href={resolve('/settings')}>Settings</a>
-      {#if dashboard}
-        <button class="lock-button" onclick={lock}>Lock</button>
-      {/if}
-    </nav>
-  </header>
-
-  <main>
-    <section class="status-banner" aria-labelledby="status-title">
-      <div class="card-heading">
-        <div>
-          <p class="eyebrow">SYSTEM STATUS</p>
-          <h1 id="status-title">
-            {#if connectionState === 'checking'}
-              Checking backend connection…
-            {:else if connectionState === 'connected' && backend}
-              Connected · {backend.name} {backend.version}
-            {:else if connectionState === 'degraded' && backend}
-              Connected (attention needed) · {backend.name} {backend.version}
-            {:else if connectionState === 'not_ready'}
-              Backend not ready
-            {:else}
-              Backend unavailable
-            {/if}
-          </h1>
-        </div>
-        <span
-          class={[
-            'status-indicator',
-            {
-              connected: connectionState === 'connected',
-              degraded: connectionState === 'degraded',
-              unavailable:
-                connectionState === 'unavailable' ||
-                connectionState === 'not_ready',
-            },
-          ]}
-          aria-hidden="true"
-        ></span>
+<div class="dashboard">
+  <section class="status-banner surface" aria-labelledby="status-title">
+    <div class="card-heading">
+      <div>
+        <p class="eyebrow">SYSTEM STATUS</p>
+        <h2 id="status-title">
+          {#if connectionState === 'checking'}
+            Checking backend connection…
+          {:else if connectionState === 'connected' && backend}
+            Connected · {backend.name} {backend.version}
+          {:else if connectionState === 'degraded' && backend}
+            Connected (attention needed) · {backend.name} {backend.version}
+          {:else if connectionState === 'not_ready'}
+            Backend not ready
+          {:else}
+            Backend unavailable
+          {/if}
+        </h2>
       </div>
+      <span
+        class={[
+          'status-indicator',
+          {
+            connected: connectionState === 'connected',
+            degraded: connectionState === 'degraded',
+            unavailable:
+              connectionState === 'unavailable' ||
+              connectionState === 'not_ready',
+          },
+        ]}
+        aria-hidden="true"
+      ></span>
+    </div>
 
-      <div class="status-meta" aria-live="polite">
-        {#if connectionState === 'degraded' && backend}
-          <p class="status-warning">
-            {#if backend.scheduler === 'disabled'}
-              Scheduler is currently disabled. Open Settings to finish setup or
-              review Operations for held items.
-            {:else}
-              Backend is ready, with operational items awaiting review or a
-              recent cycle error. Diagnostics remain accessible below.
+    <div class="status-meta" aria-live="polite">
+      {#if connectionState === 'degraded' && backend}
+        <p class="status-warning">
+          {#if backend.scheduler === 'disabled'}
+            Scheduler is currently disabled. Open Settings to finish setup or
+            review Operations for held items.
+          {:else}
+            {#if dashboard && deliveryCounts.review > 0}
+              {deliveryCounts.review} external deliveries await review.
             {/if}
-          </p>
-        {:else if connectionState === 'not_ready'}
-          <p class="status-warning">
-            {#if failedReadiness}
-              Readiness reported storage: {failedReadiness.storage}, scheduler:
-              {failedReadiness.scheduler}, cycle: {failedReadiness.cycleStatus}.
-              You can still unlock diagnostics below.
-            {:else}
-              The backend responded with a readiness failure. Check diagnostics
-              below or container logs.
+            {#if dashboard && deliveryCounts.failed > 0}
+              {deliveryCounts.failed} external deliveries failed.
             {/if}
-          </p>
-        {:else if connectionState === 'unavailable'}
-          <p class="status-detail">
-            Could not reach the backend. Check that the container is running,
-            then retry.
-          </p>
-        {/if}
-      </div>
-
-      <div class="card-actions">
-        <button
-          class="action-button"
-          disabled={busy}
-          onclick={() => {
-            void refreshBackend();
-            if (dashboard) void refreshDashboard();
-          }}
-        >
-          Refresh status
-        </button>
-        <a class="action-link" href={resolve('/operations')}>Full Operations</a>
-        <a class="action-link" href={resolve('/settings')}>Settings</a>
-      </div>
-    </section>
-
-    {#if !dashboard}
-      <section class="panel" aria-labelledby="unlock-title">
-        <p class="eyebrow">OPERATIONAL DASHBOARD</p>
-        <h2 id="unlock-title">Unlock live operational status</h2>
-        <p class="status-detail">
-          Enter the local administrator token from
-          <code>/config/core/admin-token</code>. It is shared in memory across
-          Dashboard, Operations, and Settings during this tab session and never
-          stored on disk or in browser storage.
+            {#if dashboard?.retention?.last_run?.status === 'review' || dashboard?.retention?.last_run?.status === 'skipped'}
+              The last retention cycle was marked {dashboard.retention.last_run
+                .status}.
+            {/if}
+            {#if !dashboard}
+              Unlock the dashboard to see which items need attention.
+            {:else if !deliveryCounts.review && !deliveryCounts.failed && !['review', 'skipped'].includes(dashboard.retention?.last_run?.status ?? '')}
+              Readiness reported a warning. Refresh status or check Diagnostics.
+            {/if}
+          {/if}
         </p>
-        <form
-          class="unlock-form"
-          onsubmit={(event) => {
-            event.preventDefault();
-            void refreshDashboard();
-          }}
+      {:else if connectionState === 'not_ready'}
+        <p class="status-warning">
+          {#if failedReadiness}
+            Readiness reported storage: {failedReadiness.storage}, scheduler:
+            {failedReadiness.scheduler}, cycle: {failedReadiness.cycleStatus}.
+            You can still unlock diagnostics below.
+          {:else}
+            The backend responded with a readiness failure. Check diagnostics
+            below or container logs.
+          {/if}
+        </p>
+      {:else if connectionState === 'unavailable'}
+        <p class="status-detail">
+          Could not reach the backend. Check that the container is running, then
+          retry.
+        </p>
+      {/if}
+    </div>
+
+    <div class="card-actions">
+      <button
+        class="action-button"
+        disabled={busy}
+        onclick={() => {
+          void refreshBackend();
+          if (dashboard) void refreshDashboard();
+        }}
+      >
+        Refresh status
+      </button>
+      <a class="action-link" href={resolve('/operations')}>Diagnostics</a>
+      <a class="action-link" href={resolve('/settings')}>Settings</a>
+    </div>
+  </section>
+
+  {#if !dashboard}
+    <section class="panel surface" aria-labelledby="unlock-title">
+      <p class="eyebrow">OPERATIONAL DASHBOARD</p>
+      <h2 id="unlock-title">Unlock live operational status</h2>
+      <p class="status-detail">
+        Enter the local administrator token from
+        <code>/config/core/admin-token</code>. It is shared in memory across
+        Dashboard, Diagnostics, and Settings during this tab session and never
+        stored on disk or in browser storage.
+      </p>
+      <form
+        class="unlock-form"
+        onsubmit={(event) => {
+          event.preventDefault();
+          void refreshDashboard();
+        }}
+      >
+        <label class="token-label">
+          <span>Admin token</span>
+          <input
+            type="password"
+            bind:value={token}
+            autocomplete="off"
+            placeholder="Paste local admin token"
+          />
+        </label>
+        <button
+          class="primary-button"
+          type="submit"
+          disabled={busy || !token.trim()}
         >
-          <label class="token-label">
-            <span>Admin token</span>
-            <input
-              type="password"
-              bind:value={token}
-              autocomplete="off"
-              placeholder="Paste local admin token"
-            />
-          </label>
-          <button
-            class="primary-button"
-            type="submit"
-            disabled={busy || !token.trim()}
-          >
-            {busy ? 'Unlocking…' : 'Unlock dashboard'}
-          </button>
-        </form>
-        {#if notice}
-          <p class="notice" role="status">{notice}</p>
-        {/if}
-      </section>
-    {:else}
+          {busy ? 'Unlocking…' : 'Unlock dashboard'}
+        </button>
+      </form>
       {#if notice}
         <p class="notice" role="status">{notice}</p>
       {/if}
+    </section>
+  {:else}
+    {#if notice}
+      <p class="notice" role="status">{notice}</p>
+    {/if}
 
-      {#if dashboard.disabled_reasons && dashboard.disabled_reasons.length > 0}
-        <section class="panel warning-panel" aria-label="Processing disabled">
-          <h2>Automated processing is disabled</h2>
-          <ul>
-            {#each dashboard.disabled_reasons as reason (reason)}
-              <li>{reason}</li>
-            {/each}
-          </ul>
-          <a class="action-link" href={resolve('/settings')}>
-            Configure in Settings
-          </a>
-        </section>
-      {/if}
+    {#if dashboard.disabled_reasons && dashboard.disabled_reasons.length > 0}
+      <section
+        class="panel warning-panel surface"
+        aria-label="Processing disabled"
+      >
+        <h2>Automated processing is disabled</h2>
+        <ul>
+          {#each dashboard.disabled_reasons as reason (reason)}
+            <li>{reason}</li>
+          {/each}
+        </ul>
+        <a class="action-link" href={resolve('/settings')}>
+          Configure in Settings
+        </a>
+      </section>
+    {/if}
 
-      <div class="grid">
-        <section class="panel" aria-labelledby="scheduler-heading">
-          <div class="panel-header">
-            <div>
-              <p class="eyebrow">SCHEDULER &amp; CYCLES</p>
-              <h2 id="scheduler-heading">
-                Cycle: {dashboard.lifecycle.last_status}
-              </h2>
-            </div>
-            <button
-              class="primary-button"
-              disabled={busy}
-              onclick={triggerReconcile}
-            >
-              Run cycle now
-            </button>
+    <div class="grid">
+      <section class="panel surface" aria-labelledby="scheduler-heading">
+        <div class="panel-header">
+          <div>
+            <p class="eyebrow">SCHEDULER &amp; CYCLES</p>
+            <h2 id="scheduler-heading">
+              Cycle: {dashboard.lifecycle.last_status}
+            </h2>
           </div>
+          <button
+            class="primary-button"
+            disabled={busy}
+            onclick={triggerReconcile}
+          >
+            Run cycle now
+          </button>
+        </div>
 
-          <dl class="metrics">
-            <div>
-              <dt>Scheduler</dt>
-              <dd>{dashboard.lifecycle.running ? 'Running' : 'Stopped'}</dd>
-            </div>
-            <div>
-              <dt>Mode</dt>
-              <dd>{dashboard.mode}</dd>
-            </div>
-            <div>
-              <dt>Next run</dt>
-              <dd>
-                {#if dashboard.lifecycle.next_run_seconds != null}
-                  in {Math.max(
-                    0,
-                    Math.round(dashboard.lifecycle.next_run_seconds),
-                  )}s
-                {:else}
-                  {dashboard.lifecycle.delay_reason ?? 'Manual / idle'}
-                {/if}
-              </dd>
-            </div>
-            <div>
-              <dt>Last success</dt>
-              <dd>{formatTimestamp(dashboard.lifecycle.last_success_at)}</dd>
-            </div>
-            <div>
-              <dt>Last failed</dt>
-              <dd>
-                {formatTimestamp(dashboard.lifecycle.last_failed_at ?? null)}
-              </dd>
-            </div>
-            <div>
-              <dt>Auto-refresh</dt>
-              <dd>
-                Every
-                {dashboardPollIntervalMs(dashboard.lifecycle.last_status) /
-                  1000}s
-              </dd>
-            </div>
-          </dl>
+        <dl class="metrics">
+          <div>
+            <dt>Scheduler</dt>
+            <dd>{dashboard.lifecycle.running ? 'Running' : 'Stopped'}</dd>
+          </div>
+          <div>
+            <dt>Mode</dt>
+            <dd>{dashboard.mode}</dd>
+          </div>
+          <div>
+            <dt>Next run</dt>
+            <dd>{nextRunLabel}</dd>
+          </div>
+          <div>
+            <dt>Last success</dt>
+            <dd>{formatTimestamp(dashboard.lifecycle.last_success_at)}</dd>
+          </div>
+          <div>
+            <dt>Last failed</dt>
+            <dd>
+              {formatTimestamp(dashboard.lifecycle.last_failed_at ?? null)}
+            </dd>
+          </div>
+          <div>
+            <dt>Auto-refresh</dt>
+            <dd>
+              Every
+              {dashboardPollIntervalMs(dashboard.lifecycle.last_status) / 1000}s
+            </dd>
+          </div>
+        </dl>
 
-          {#if dashboard.lifecycle.cycle_progress && dashboard.lifecycle.cycle_progress.phase !== 'idle'}
-            <p class="progress-box">
-              Progress ({dashboard.lifecycle.cycle_progress.phase}):
+        {#if dashboard.lifecycle.cycle_progress && dashboard.lifecycle.cycle_progress.phase !== 'idle'}
+          <div class="progress-box">
+            <p class="progress-line">
+              {formatCyclePhase(dashboard.lifecycle.cycle_progress.phase)}:
               <strong>
                 {dashboard.lifecycle.cycle_progress.volumes_processed}
                 {#if dashboard.lifecycle.cycle_progress.volumes_total > 0}
                   / {dashboard.lifecycle.cycle_progress.volumes_total}
                 {/if}
               </strong>
-              volumes ·
-              {dashboard.lifecycle.cycle_progress.batches_processed} batches
+              volumes complete ·
+              {dashboard.lifecycle.cycle_progress.batches_processed}
+              {dashboard.lifecycle.cycle_progress.batches_processed === 1
+                ? 'batch'
+                : 'batches'}
             </p>
-          {/if}
-
-          {#if dashboard.lifecycle.last_failed_error || dashboard.lifecycle.last_error}
-            <p class="error-box" role="alert">
-              Last failure reason:
-              <code>
-                {dashboard.lifecycle.last_failed_error ??
-                  dashboard.lifecycle.last_error}
-              </code>
-            </p>
-          {/if}
-        </section>
-
-        <section class="panel" aria-labelledby="queue-heading">
-          <p class="eyebrow">QUEUE &amp; DELIVERIES</p>
-          <h2 id="queue-heading">Job totals</h2>
-          <dl class="metrics">
-            <div>
-              <dt>Queued</dt>
-              <dd>{dashboard.queue_counts.queued ?? 0}</dd>
-            </div>
-            <div>
-              <dt>Running</dt>
-              <dd>{dashboard.queue_counts.running ?? 0}</dd>
-            </div>
-            <div>
-              <dt>Review</dt>
-              <dd>{dashboard.queue_counts.review ?? 0}</dd>
-            </div>
-            <div>
-              <dt>Failed</dt>
-              <dd>{dashboard.queue_counts.failed ?? 0}</dd>
-            </div>
-            <div>
-              <dt>Completed</dt>
-              <dd>{dashboard.queue_counts.completed ?? 0}</dd>
-            </div>
-            <div>
-              <dt>Pending deliveries</dt>
-              <dd>{dashboard.pending_deliveries.length}</dd>
-            </div>
-          </dl>
-          <div class="card-actions">
-            <a class="action-link" href={resolve('/operations')}>
-              Inspect jobs &amp; review queue
-            </a>
-          </div>
-        </section>
-      </div>
-
-      <div class="grid">
-        <section class="panel" aria-labelledby="integrations-heading">
-          <p class="eyebrow">INTEGRATIONS</p>
-          <h2 id="integrations-heading">Configured vs verified</h2>
-          <div class="badge-list">
-            {#if dashboard.integrations}
-              {#each ['kapowarr', 'kavita', 'discord'] as const as svc (svc)}
-                <div class="integration-row">
-                  <strong>{svc}</strong>
-                  <span class="pill">
-                    {dashboard.integrations[svc].configured
-                      ? 'Configured'
-                      : 'Not configured'}
-                  </span>
-                  <span
-                    class={[
-                      'pill',
-                      {
-                        ok: dashboard.integrations[svc].verified,
-                        warn:
-                          !dashboard.integrations[svc].verified &&
-                          dashboard.integrations[svc].configured,
-                      },
-                    ]}
-                  >
-                    {dashboard.integrations[svc].identity_status === 'mismatch'
-                      ? 'Identity mismatch'
-                      : dashboard.integrations[svc].verified
-                        ? 'Verified'
-                        : 'Unverified'}
-                  </span>
-                </div>
-              {/each}
-            {/if}
-            <div class="integration-row">
-              <strong>webhook</strong>
-              <span class="pill">
-                {dashboard.lifecycle.webhook_verified
-                  ? 'Verified'
-                  : 'Polling fallback'}
-              </span>
-              {#if dashboard.lifecycle.webhook_last_received}
-                <span class="muted">
-                  Last: {formatTimestamp(
-                    dashboard.lifecycle.webhook_last_received,
-                  )}
-                </span>
-              {/if}
-            </div>
-          </div>
-        </section>
-
-        <section class="panel" aria-labelledby="modules-heading">
-          <p class="eyebrow">MODULES</p>
-          <h2 id="modules-heading">Active capabilities</h2>
-          {#if dashboard.modules}
-            <div class="badge-list">
-              {#each Object.entries(dashboard.modules) as [name, mod] (name)}
-                <div class="integration-row">
-                  <strong>{name}</strong>
-                  <span
-                    class={['pill', { ok: mod.enabled && mod.implemented }]}
-                  >
-                    {mod.status}
-                  </span>
-                </div>
-              {/each}
-            </div>
-          {/if}
-        </section>
-      </div>
-
-      <section class="panel" aria-labelledby="activity-heading">
-        <p class="eyebrow">RECENT ACTIVITY</p>
-        <h2 id="activity-heading">Latest jobs</h2>
-        {#if dashboard.recent_jobs.length === 0}
-          <p class="status-detail">No jobs recorded yet.</p>
-        {:else}
-          <ul class="activity-list">
-            {#each dashboard.recent_jobs.slice(0, 8) as job (job.id)}
-              <li>
-                <span class="pill">{job.status}</span>
-                <code>{job.relative_path}</code>
-                <span class="muted">{job.kind} ({job.mode})</span>
-                {#if job.error}
-                  <span class="muted">· {job.error}</span>
+            {#if archiveActivity}
+              <p class="progress-subline">
+                {#if archiveActivity.inspectedLabel}
+                  <strong>{archiveActivity.inspectedLabel}</strong>
                 {/if}
-              </li>
-            {/each}
-          </ul>
+                {#if archiveActivity.inspectedLabel && archiveActivity.lastActivityLabel}
+                  ·
+                {/if}
+                {#if archiveActivity.lastActivityLabel}
+                  <span>{archiveActivity.lastActivityLabel}</span>
+                {/if}
+              </p>
+            {/if}
+          </div>
+        {/if}
+
+        {#if dashboard.lifecycle.last_failed_error || dashboard.lifecycle.last_error}
+          <p class="error-box" role="alert">
+            Last failure reason:
+            <code>
+              {dashboard.lifecycle.last_failed_error ??
+                dashboard.lifecycle.last_error}
+            </code>
+          </p>
         {/if}
       </section>
-    {/if}
-  </main>
 
-  <footer>
-    <span>ComicForge</span>
-    <span>Self-hosted digital comic library management.</span>
-  </footer>
+      <section class="panel surface" aria-labelledby="queue-heading">
+        <p class="eyebrow">QUEUE &amp; DELIVERIES</p>
+        <h2 id="queue-heading">Job totals</h2>
+        <dl class="metrics">
+          <div>
+            <dt>Queued</dt>
+            <dd>{dashboard.queue_counts.queued ?? 0}</dd>
+          </div>
+          <div>
+            <dt>Running</dt>
+            <dd>{dashboard.queue_counts.running ?? 0}</dd>
+          </div>
+          <div>
+            <dt>Review</dt>
+            <dd>{dashboard.queue_counts.review ?? 0}</dd>
+          </div>
+          <div>
+            <dt>Failed</dt>
+            <dd>{dashboard.queue_counts.failed ?? 0}</dd>
+          </div>
+          <div>
+            <dt>Completed</dt>
+            <dd>{dashboard.queue_counts.completed ?? 0}</dd>
+          </div>
+          <div>
+            <dt>Pending deliveries</dt>
+            <dd>{deliveryCounts.pending}</dd>
+          </div>
+          <div>
+            <dt>Deliveries in review</dt>
+            <dd>{deliveryCounts.review}</dd>
+          </div>
+          <div>
+            <dt>Failed deliveries</dt>
+            <dd>{deliveryCounts.failed}</dd>
+          </div>
+        </dl>
+        <div class="card-actions">
+          <a class="action-link" href={resolve('/operations')}>
+            Inspect jobs &amp; review queue
+          </a>
+        </div>
+      </section>
+    </div>
+
+    <div class="grid">
+      <section class="panel surface" aria-labelledby="integrations-heading">
+        <p class="eyebrow">INTEGRATIONS</p>
+        <h2 id="integrations-heading">Configured vs verified</h2>
+        <div class="badge-list">
+          {#if dashboard.integrations}
+            {#each ['kapowarr', 'kavita', 'discord'] as const as svc (svc)}
+              <div class="integration-row">
+                <strong>{svc}</strong>
+                <span class="pill">
+                  {dashboard.integrations[svc].configured
+                    ? 'Configured'
+                    : 'Not configured'}
+                </span>
+                <span
+                  class={[
+                    'pill',
+                    {
+                      ok: dashboard.integrations[svc].verified,
+                      warn:
+                        !dashboard.integrations[svc].verified &&
+                        dashboard.integrations[svc].configured,
+                    },
+                  ]}
+                >
+                  {dashboard.integrations[svc].identity_status === 'mismatch'
+                    ? 'Identity mismatch'
+                    : dashboard.integrations[svc].verified
+                      ? 'Verified'
+                      : 'Unverified'}
+                </span>
+              </div>
+            {/each}
+          {/if}
+          <div class="integration-row">
+            <strong>webhook</strong>
+            <span class="pill">
+              {dashboard.lifecycle.webhook_verified
+                ? 'Verified'
+                : 'Polling fallback'}
+            </span>
+            {#if dashboard.lifecycle.webhook_last_received}
+              <span class="muted">
+                Last: {formatTimestamp(
+                  dashboard.lifecycle.webhook_last_received,
+                )}
+              </span>
+            {/if}
+          </div>
+        </div>
+      </section>
+
+      <section class="panel surface" aria-labelledby="modules-heading">
+        <p class="eyebrow">MODULES</p>
+        <h2 id="modules-heading">Active capabilities</h2>
+        {#if dashboard.modules}
+          <div class="badge-list">
+            {#each Object.entries(dashboard.modules).filter(([, info]) => info.implemented) as [name, mod] (name)}
+              <div class="integration-row">
+                {#if moduleBrand[name]}<img
+                    class="module-icon"
+                    src={moduleBrand[name].icon}
+                    alt=""
+                  />{/if}
+                <strong>{moduleBrand[name]?.label ?? name}</strong>
+                <span class={['pill', { ok: mod.enabled && mod.implemented }]}>
+                  {mod.status}
+                </span>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </section>
+    </div>
+
+    {#if Object.keys(dashboard.per_library_totals).length > 0}
+      <section class="panel surface" aria-labelledby="libraries-heading">
+        <h2 id="libraries-heading">Library activity</h2>
+        {#each Object.entries(dashboard.per_library_totals) as [library, counts] (library)}
+          <p class="integration-row">
+            <strong>{library}</strong>
+            {#each Object.entries(counts).filter(([, count]) => count > 0) as [status, count] (status)}
+              <span class="pill">{count} {status.replaceAll('_', ' ')}</span>
+            {:else}
+              <span class="muted">No activity recorded</span>
+            {/each}
+          </p>
+        {/each}
+      </section>
+    {/if}
+
+    <section class="panel surface" aria-labelledby="activity-heading">
+      <div class="panel-header">
+        <div>
+          <p class="eyebrow">RECENT ACTIVITY</p>
+          <h2 id="activity-heading">Latest jobs</h2>
+        </div>
+        <a class="action-link" href={resolve('/operations')}>
+          View details in Diagnostics
+        </a>
+      </div>
+      {#if latestJobs.length === 0}
+        <p class="status-detail">No jobs recorded yet.</p>
+      {:else}
+        <ul class="activity-list">
+          {#each latestJobs as job (job.id)}
+            <li>
+              <span class="activity-title">{job.title}</span>
+              <span class="activity-meta">
+                <span
+                  class={[
+                    'pill',
+                    {
+                      ok: job.tone === 'ok',
+                      warn: job.tone === 'warn',
+                      err: job.tone === 'err',
+                    },
+                  ]}
+                >
+                  {job.outcome}
+                </span>
+                {#if job.relativeTime}
+                  <time
+                    class="muted activity-time"
+                    title={job.timestampTitle ?? undefined}
+                  >
+                    {job.relativeTime}
+                  </time>
+                {/if}
+              </span>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </section>
+  {/if}
 </div>
 
 <style>
-  :global(*) {
-    box-sizing: border-box;
-  }
-
-  :global(body) {
-    margin: 0;
-    background: #101222;
-    color: #f7f3eb;
-    font-family:
-      Inter,
-      ui-sans-serif,
-      system-ui,
-      -apple-system,
-      BlinkMacSystemFont,
-      'Segoe UI',
-      sans-serif;
-    -webkit-font-smoothing: antialiased;
-  }
-
-  :global(button),
-  :global(a),
-  :global(input) {
-    font: inherit;
-  }
-
-  .app-shell {
-    display: flex;
-    min-height: 100vh;
-    flex-direction: column;
-    background:
-      radial-gradient(
-        ellipse at 50% 18%,
-        rgb(71 77 129 / 22%),
-        transparent 52%
-      ),
-      #101222;
-  }
-
-  .topbar,
-  main,
-  footer {
-    width: min(100% - 2.5rem, 72rem);
-    margin-inline: auto;
-  }
-
-  .topbar {
-    display: flex;
-    min-height: 4.75rem;
-    align-items: center;
-    justify-content: space-between;
-    border-bottom: 1px solid #2d3048;
-  }
-
-  .brand {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.65rem;
-    color: inherit;
-    font-size: 1.15rem;
-    font-weight: 750;
-    text-decoration: none;
-  }
-
-  .brand img {
-    width: 1.9rem;
-    height: 1.9rem;
-  }
-
-  .topbar-nav {
-    display: inline-flex;
-    align-items: center;
-    gap: 1.15rem;
-  }
-
-  .topbar-label,
   .eyebrow {
     color: #b6b8cb;
     font-size: 0.7rem;
     font-weight: 700;
     letter-spacing: 0.14em;
-    text-decoration: none;
-    text-transform: uppercase;
+  }
+  .module-icon {
+    width: 2rem;
+    height: 2rem;
   }
 
-  .topbar-label.active {
-    color: #ffd477;
-  }
-
-  .lock-button {
-    padding: 0.35rem 0.7rem;
-    border: 1px solid #555978;
-    border-radius: 0.45rem;
-    background: #232741;
-    color: #f7f3eb;
-    cursor: pointer;
-    font-size: 0.8rem;
-  }
-
-  main {
+  .dashboard {
     display: flex;
-    flex: 1;
     flex-direction: column;
     gap: 1.25rem;
-    padding-block: 1.75rem 3rem;
-  }
-
-  .status-banner,
-  .panel {
-    padding: 1.35rem 1.5rem;
-    border: 1px solid #373a55;
-    border-radius: 1rem;
-    background: rgb(25 28 49 / 90%);
   }
 
   .warning-panel {
@@ -673,7 +661,7 @@
     margin: 0 0 0.4rem;
   }
 
-  h1 {
+  #status-title {
     margin: 0;
     font-size: 1.35rem;
     letter-spacing: -0.02em;
@@ -721,6 +709,16 @@
     background: rgb(255 212 119 / 8%);
     color: #ffe3a3;
     font-size: 0.88rem;
+  }
+
+  .progress-line {
+    margin: 0;
+  }
+
+  .progress-subline {
+    margin: 0.3rem 0 0;
+    color: #f3d796;
+    font-size: 0.84rem;
   }
 
   .error-box {
@@ -850,30 +848,55 @@
     color: #ffd477;
   }
 
+  .pill.err {
+    border-color: rgb(255 136 123 / 50%);
+    color: #ff887b;
+  }
+
   .activity-list {
     display: flex;
     flex-direction: column;
-    gap: 0.5rem;
+    gap: 0.65rem;
     padding: 0;
     margin: 0.85rem 0 0;
     list-style: none;
   }
 
   .activity-list li {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.5rem;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    column-gap: 0.85rem;
+    row-gap: 0.2rem;
+    padding-top: 0.65rem;
+    border-top: 1px solid rgb(255 255 255 / 7%);
     font-size: 0.88rem;
   }
 
-  footer {
+  .activity-list li:first-child {
+    padding-top: 0;
+    border-top: 0;
+  }
+
+  .activity-title {
+    min-width: 0;
+    font-weight: 600;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+
+  .activity-meta {
     display: flex;
-    justify-content: space-between;
-    gap: 1rem;
-    padding-block: 1.25rem;
-    border-top: 1px solid #2d3048;
-    color: #9da0b7;
-    font-size: 0.82rem;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 0.2rem;
+    flex-shrink: 0;
+    text-align: right;
+    white-space: nowrap;
+  }
+
+  .activity-time {
+    font-size: 0.78rem;
+    line-height: 1.2;
   }
 </style>

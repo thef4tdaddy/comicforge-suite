@@ -96,3 +96,14 @@ def test_container_build_includes_frontend_and_conversion() -> None:
     assert "libarchive13" in dockerfile
     assert "comicforge-suite[conversion]" in dockerfile
     assert "comicforge.api.container:create_container_app" in dockerfile
+
+
+def test_container_logging_defaults_follow_published_channel() -> None:
+    dockerfile = (SCRIPT.parents[2] / "Dockerfile").read_text()
+    preview = (WORKFLOWS / "container-preview.yml").read_text()
+    release = (WORKFLOWS / "container-release.yml").read_text()
+
+    assert "ARG COMICFORGE_DEFAULT_LOG_LEVEL=INFO" in dockerfile
+    assert "ENV COMICFORGE_LOG_LEVEL=${COMICFORGE_DEFAULT_LOG_LEVEL}" in dockerfile
+    assert "COMICFORGE_DEFAULT_LOG_LEVEL=DEBUG" in preview
+    assert "COMICFORGE_DEFAULT_LOG_LEVEL=INFO" in release
