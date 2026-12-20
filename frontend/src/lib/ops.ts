@@ -79,6 +79,7 @@ export type OpsDelivery = {
   attempts: number;
   max_attempts: number;
   last_error: string | null;
+  dismissed_at?: number | null;
   endpoint_configured: boolean;
 };
 
@@ -125,14 +126,17 @@ export async function opsRequest<T>(
   path: string,
   method: 'GET' | 'POST' = 'GET',
   fetchImpl: typeof fetch = fetch,
+  body?: unknown,
 ): Promise<T> {
   const response = await fetchImpl('/api/ops' + path, {
     method,
     headers: {
       Authorization: 'Bearer ' + token,
       Accept: 'application/json',
+      ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
     },
     cache: 'no-store',
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
   if (!response.ok) {
     throw new Error(`Operational request failed (${response.status})`);

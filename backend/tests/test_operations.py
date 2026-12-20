@@ -131,6 +131,21 @@ def test_ops_auth_redaction_report_counts_and_actions(tmp_path):
     retried = api.post(f"/api/ops/deliveries/{rec.id}/retry", headers=headers)
     assert retried.status_code == 200 and retried.json()["state"] == "eligible"
 
+    # Bulk dismissal is authenticated, idempotent, and excludes active rows.
+    held = ops.deliveries.record_intent("kavita_scan", "comics", "Series B", job_id="j2")
+    with ops.jobs._connect() as db:
+        db.execute("UPDATE external_deliveries SET state='review' WHERE id=?", (held.id,))
+    dismiss = "/api/ops/deliveries/dismiss"
+    assert api.post(dismiss, json=[held.id]).status_code == 401
+    assert api.post(dismiss, headers=headers, json=[held.id, rec.id]).json() == {"dismissed": 1}
+    assert api.post(dismiss, headers=headers, json=[held.id]).json() == {"dismissed": 0}
+    assert api.post(f"/api/ops/deliveries/{held.id}/retry", headers=headers).status_code == 409
+    assert ops.deliveries.connection_status()["kavita"]["review"] == 0
+    reopened = ExternalDeliveryService(ops.jobs, ops.settings)
+    records = {item.id: item for item in reopened.list_deliveries()}
+    assert records[held.id].dismissed_at is not None
+    assert records[rec.id].state == "eligible" and records[rec.id].dismissed_at is None
+
     # Unauthenticated /api/health stays minimal and free of private details.
     health = api.get("/api/health")
     assert health.status_code == 200 and set(health.json()) == {"status"}
