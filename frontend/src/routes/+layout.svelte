@@ -1,8 +1,18 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import type { Snippet } from 'svelte';
+  import { onMount, type Snippet } from 'svelte';
   import AppHeader from '../lib/AppHeader.svelte';
   import { adminUnlocked, clearAdminToken } from '../lib/auth';
+
+  import { fetchBackendVersion, type BackendVersion } from '../lib/backend';
+
+  let build = $state<BackendVersion | null>(null);
+  onMount(() => {
+    void fetchBackendVersion().then(
+      (details) => (build = details),
+      () => (build = null),
+    );
+  });
 
   let { children }: { children: Snippet } = $props();
   let lockRevision = $state(0);
@@ -37,7 +47,17 @@
       {@render children()}
     {/key}
   </main>
-  <footer>ComicForge</footer>
+  <footer>
+    {#if build}
+      ComicForge {build.version}
+      {#if build.channel}
+        · {build.channel}{/if}
+      {#if build.revision}
+        · <code title={build.revision}>{build.revision.slice(0, 12)}</code>{/if}
+    {:else}
+      ComicForge · Build details unavailable
+    {/if}
+  </footer>
 </div>
 
 <style>

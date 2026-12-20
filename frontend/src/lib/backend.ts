@@ -11,6 +11,8 @@ export interface BackendReadiness {
 export interface BackendVersion {
   name: string;
   version: string;
+  channel?: string;
+  revision?: string;
 }
 
 export interface BackendStatus extends BackendVersion, BackendReadiness {}
@@ -113,6 +115,12 @@ export async function fetchBackendStatus(
     );
   }
 
+  return { ...(await fetchBackendVersion(fetcher)), ...readiness };
+}
+
+export async function fetchBackendVersion(
+  fetcher: typeof fetch = fetch,
+): Promise<BackendVersion> {
   let versionResponse: Response;
   try {
     versionResponse = await fetcher('/api/version');
@@ -154,6 +162,11 @@ export async function fetchBackendStatus(
   return {
     name: version.name,
     version: version.version,
-    ...readiness,
+    ...(typeof version.channel === 'string'
+      ? { channel: version.channel }
+      : {}),
+    ...(typeof version.revision === 'string'
+      ? { revision: version.revision }
+      : {}),
   };
 }

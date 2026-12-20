@@ -53,6 +53,8 @@ jobs:
           platforms: linux/amd64,linux/arm64
           build-args: |
             COMICFORGE_DEFAULT_LOG_LEVEL=DEBUG
+            COMICFORGE_BUILD_REVISION=${{ github.sha }}
+            COMICFORGE_BUILD_CHANNEL=preview
           push: true
           tags: |
             ghcr.io/${{ github.repository }}:preview
