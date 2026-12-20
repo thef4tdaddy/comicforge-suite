@@ -67,5 +67,9 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
+          build-args: |
+            COMICFORGE_DEFAULT_LOG_LEVEL=INFO
+            COMICFORGE_BUILD_REVISION=${{ github.sha }}
+            COMICFORGE_BUILD_CHANNEL=release
           push: true
           tags: ${{ steps.release.outputs.tags }}

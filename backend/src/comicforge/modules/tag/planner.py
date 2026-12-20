@@ -92,6 +92,7 @@ def plan(
     now: float | None = None,
     stopping: Callable[[], bool] | None = None,
     on_file_progress: Callable[[int, int], None] | None = None,
+    on_archive_activity: Callable[[bool], None] | None = None,
 ) -> list[FilePlan]:
     """Build read-only per-file plans from normalized volume/issue/file mappings.
 
@@ -144,16 +145,25 @@ def plan(
                 raise ValueError("Path outside library root or symlink")
             if timestamp - path.stat().st_mtime < _SETTLING_SECONDS:
                 raise ValueError("Recently changed file; retry later")
+
+            def _on_chunk_bytes(_bytes: int, i: int = index, t: int = total_files) -> None:
+                if on_archive_activity is not None:
+                    on_archive_activity(False)
+                if on_file_progress is not None:
+                    on_file_progress(i - 1, t)
+
             source = archive.inspect_archive(
                 path,
                 library_root,
                 stopping=stopping,
                 on_bytes_read=(
-                    (lambda _bytes, i=index, t=total_files: on_file_progress(i - 1, t))
-                    if on_file_progress is not None
+                    _on_chunk_bytes
+                    if (on_file_progress is not None or on_archive_activity is not None)
                     else None
                 ),
             )
+            if on_archive_activity is not None:
+                on_archive_activity(True)
             if any(source.tags.get(field) for field in _OVERRIDE_FIELDS):
                 raise ValueError("Grouping override tag present; manual review required")
             fields = desired_tags(volume, issue)

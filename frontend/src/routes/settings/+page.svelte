@@ -1,10 +1,16 @@
 <script lang="ts">
-  import { resolve } from '$app/paths';
+  const settingsPages = [
+    'Libraries',
+    'Processing',
+    'Retention',
+    'Integrations',
+    'Import / export',
+  ] as const;
+  let settingsPage = $state<(typeof settingsPages)[number]>('Libraries');
   import { onDestroy, onMount } from 'svelte';
   import {
     DEFAULT_DOCKER_WEBHOOK_BASE,
     buildWebhookEndpoint,
-    clearAdminToken,
     getAdminToken,
     getAuthGeneration,
     isAdminRequestCurrent,
@@ -109,7 +115,7 @@
   let notice = $state('');
   let busy = $state(false);
   let portable = $state('');
-  let confirmDestructive = $state(false);
+  let confirmedActions = $state('');
   let webhookStatus = $state<WebhookStatus | null>(null);
   let revealedWebhookToken = $state<string | null>(null);
   let webhookBaseUrl = $state(DEFAULT_DOCKER_WEBHOOK_BASE);
@@ -339,7 +345,7 @@
       pending = {};
       volumeIds = {};
       connectionResults = {};
-      confirmDestructive = false;
+      confirmedActions = '';
       revealedWebhookToken = null;
       await loadWebhookStatus();
     } catch {
@@ -388,7 +394,10 @@
       notice = 'Volume filters must contain positive comma-separated IDs.';
       return;
     }
-    if (destructiveActions.length > 0 && !confirmDestructive) {
+    if (
+      destructiveActions.length > 0 &&
+      confirmedActions !== destructiveActions.join('|')
+    ) {
       notice = 'Confirm the destructive changes listed below before saving.';
       return;
     }
@@ -415,7 +424,7 @@
       pending = {};
       volumeIds = {};
       connectionResults = {};
-      confirmDestructive = false;
+      confirmedActions = '';
       notice = 'Settings saved.';
     } catch {
       if (!session.current()) return;
@@ -586,70 +595,61 @@
       notice = 'Invalid settings export.';
     }
   }
-
-  function lock() {
-    clearAdminToken();
-    data = null;
-    savedSettings = '';
-    token = '';
-    revealedWebhookToken = null;
-    webhookStatus = null;
-    webhookNotice = '';
-    modalCredential = null;
-    modalValue = '';
-    confirmRotateWebhook = false;
-    confirmDestructive = false;
-    busy = false;
+  function discardChanges() {
+    if (!data || !savedSettings) return;
+    data.settings = JSON.parse(savedSettings) as Config;
     pending = {};
     volumeIds = {};
-    connectionResults = {};
-    discordNotice = '';
-    portable = '';
-    notice = '';
+    confirmedActions = '';
+    notice = 'Staged changes discarded.';
   }
 </script>
 
 <svelte:head><title>Settings · ComicForge</title></svelte:head>
 
-<main>
-  <header>
-    <a href={resolve('/')}>ComicForge</a>
-    <a href={resolve('/operations')}>Operations</a>
-    <h1>Settings</h1>
-    {#if data}<button onclick={lock}>Lock settings</button>{/if}
-  </header>
-  {#if !data}
-    <section>
-      <h2>Unlock configuration</h2>
-      <p>
-        Enter the local administrator token from the persistent state directory.
-        It is not saved in the browser.
-      </p>
-      <label>
-        Admin token <input
-          type="password"
-          bind:value={token}
-          disabled={busy}
-          autocomplete="off"
-        />
-      </label>
-      <button disabled={busy || !token} onclick={load}>Unlock</button>
+{#if !data}
+  <section class="surface">
+    <h2>Unlock configuration</h2>
+    <p>
+      Enter the local administrator token from the persistent state directory.
+      It is not saved in the browser.
+    </p>
+    <label>
+      Admin token <input
+        type="password"
+        bind:value={token}
+        disabled={busy}
+        autocomplete="off"
+      />
+    </label>
+    <button disabled={busy || !token} onclick={load}>Unlock</button>
+  </section>
+{:else}
+  {#if !data.setup_complete}<p>
+      Add your first mounted comic library to finish setup.
+    </p>{/if}
+  {#if data.disabled_reasons && data.disabled_reasons.length > 0}
+    <section class="identity-box warn" role="status">
+      <strong>Automated processing is currently disabled:</strong>
+      <ul>
+        {#each data.disabled_reasons as reason (reason)}
+          <li>{reason}</li>
+        {/each}
+      </ul>
     </section>
-  {:else}
-    {#if !data.setup_complete}<p>
-        Add your first mounted comic library to finish setup.
-      </p>{/if}
-    {#if data.disabled_reasons && data.disabled_reasons.length > 0}
-      <section class="identity-box warn" role="status">
-        <strong>Automated processing is currently disabled:</strong>
-        <ul>
-          {#each data.disabled_reasons as reason (reason)}
-            <li>{reason}</li>
-          {/each}
-        </ul>
-      </section>
-    {/if}
-    <section>
+  {/if}
+  <nav class="settings-pages" aria-label="Settings sections">
+    {#each settingsPages as page (page)}
+      <button
+        aria-pressed={settingsPage === page}
+        onclick={() => (settingsPage = page)}
+      >
+        {page}
+      </button>
+    {/each}
+  </nav>
+  {#if settingsPage === 'Libraries'}
+    <section class="surface">
       <h2>Libraries</h2>
       <p>
         Paths are inside the server or container. Registered roots cannot be
@@ -709,17 +709,20 @@
       </label>
       <button onclick={addLibrary}>Add to configuration</button>
     </section>
-    <section>
+  {:else if settingsPage === 'Processing'}
+    <section class="surface">
       <h2>Processing defaults</h2>
       <label>
         Default processing mode
         <select bind:value={data.settings.processing_mode}>
-          <option value="preview">Preview only</option>
-          <option value="write">
-            Write (still requires per-job authorization)
-          </option>
+          <option value="preview">Preview (read-only)</option>
+          <option value="write">Automatic processing (write)</option>
         </select>
       </label>
+      <p>
+        Automatic processing applies eligible changes. Unsafe or ambiguous
+        matches still go to review. Configure retention separately.
+      </p>
       <label>
         Settling seconds <input
           type="number"
@@ -798,7 +801,10 @@
           {moduleDescriptions[module as keyof Modules]}
         </label>
       {/each}
-      <h3>Retention</h3>
+    </section>
+  {:else if settingsPage === 'Retention'}
+    <section class="surface">
+      <h2>Retention</h2>
       <label>
         Retention mode
         <select bind:value={data.settings.retention.mode}>
@@ -849,7 +855,8 @@
         performing deletions.
       </p>
     </section>
-    <section>
+  {:else if settingsPage === 'Integrations'}
+    <section class="surface">
       <h2>Integrations</h2>
       {#each services as service (service)}
         <div class="integration">
@@ -903,9 +910,10 @@
           </label>
           <p class="hint">
             Confirmed identity:
-            <code>{data.settings[service].confirmed_identity ?? 'Unset'}</code>.
-            Account identity scopes operational deliveries and preserves
-            retention history per account.
+            <code>
+              {data.settings[service].confirmed_identity ?? 'Unset'}
+            </code>. Account identity scopes operational deliveries and
+            preserves retention history per account.
           </p>
           <div class="actions">
             <button disabled={busy} onclick={() => connection(service)}>
@@ -1118,7 +1126,8 @@
         </div>
       </div>
     </section>
-    <section>
+  {:else}
+    <section class="surface">
       <h2>Configuration import / export</h2>
       <p>
         Exports omit credentials. Imported settings are staged until you save.
@@ -1132,6 +1141,8 @@
         </button><button onclick={stageImport}>Stage import</button>
       </div>
     </section>
+  {/if}
+  <div class="settings-save-bar">
     {#if destructiveActions.length > 0}
       <div class="identity-box warn">
         <strong>Confirm destructive changes before saving:</strong>
@@ -1141,96 +1152,88 @@
           {/each}
         </ul>
         <label class="check">
-          <input type="checkbox" bind:checked={confirmDestructive} />
+          <input
+            type="checkbox"
+            checked={confirmedActions === destructiveActions.join('|')}
+            onchange={(event) => {
+              confirmedActions = event.currentTarget.checked
+                ? destructiveActions.join('|')
+                : '';
+            }}
+          />
           I confirm these destructive actions
         </label>
       </div>
     {/if}
-    <div class="actions">
-      <span>
+    <div class="save-bar-row">
+      <span class="save-bar-status">
         {hasChanges
           ? 'Unsaved changes staged'
           : `Saved revision ${data.revision}`}
       </span>
-      <button class="primary" disabled={busy} onclick={save}>
-        Save settings
-      </button><button disabled={busy} onclick={load}>
-        Reload saved settings
-      </button>
-    </div>
-  {/if}
-  <p role="status">{notice}</p>
-  {#if modalCredential}
-    <div class="modal-backdrop" role="dialog" aria-modal="true">
-      <div class="modal-card">
-        <h3>Change {credentialLabels[modalCredential]}</h3>
-        <p class="hint">
-          Enter the new value below. It will be staged and persisted when you
-          click Save settings.
-        </p>
-        <label>
-          {credentialLabels[modalCredential]}
-          <input
-            type="password"
-            autocomplete="off"
-            bind:value={modalValue}
-            placeholder="Paste new credential"
-          />
-        </label>
-        <div class="actions">
-          <button
-            class="primary"
-            disabled={!modalValue.trim()}
-            onclick={applyCredentialModal}
-          >
-            Stage credential
-          </button>
-          <button
-            onclick={() => {
-              modalCredential = null;
-              modalValue = '';
-            }}
-          >
-            Cancel
-          </button>
-        </div>
+      <div class="actions">
+        <button class="primary" disabled={busy || !hasChanges} onclick={save}>
+          Save settings
+        </button>
+        <button disabled={busy || !hasChanges} onclick={discardChanges}>
+          Discard changes
+        </button>
+        <button disabled={busy} onclick={load}> Reload saved settings </button>
       </div>
     </div>
-  {/if}
-</main>
+  </div>
+{/if}
+<p role="status">{notice}</p>
+{#if modalCredential}
+  <div class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <h3>Change {credentialLabels[modalCredential]}</h3>
+      <p class="hint">
+        Enter the new value below. It will be staged and persisted when you
+        click Save settings.
+      </p>
+      <label>
+        {credentialLabels[modalCredential]}
+        <input
+          type="password"
+          autocomplete="off"
+          bind:value={modalValue}
+          placeholder="Paste new credential"
+        />
+      </label>
+      <div class="actions">
+        <button
+          class="primary"
+          disabled={!modalValue.trim()}
+          onclick={applyCredentialModal}
+        >
+          Stage credential
+        </button>
+        <button
+          onclick={() => {
+            modalCredential = null;
+            modalValue = '';
+          }}
+        >
+          Cancel
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
 
 <style>
-  :global(body) {
-    margin: 0;
-    background: #101222;
-    color: #f7f3eb;
-    font-family: system-ui, sans-serif;
-  }
-  main {
-    max-width: 54rem;
-    margin: 0 auto;
-    padding: 2rem 1.25rem 4rem;
-  }
-  header {
+  .settings-pages {
     display: flex;
-    align-items: center;
     flex-wrap: wrap;
-    gap: 1rem;
+    gap: 0.5rem;
+    margin-top: 1rem;
   }
-  header a {
+  .settings-pages button[aria-pressed='true'] {
+    border-color: #ffd477;
     color: #ffd477;
-    text-decoration: none;
-    font-weight: 750;
-  }
-  h1 {
-    flex: 1;
-    margin: 0;
   }
   section {
-    background: #191c31;
-    border: 1px solid #373a55;
-    border-radius: 0.8rem;
-    padding: 1.25rem;
     margin: 1rem 0;
   }
   h2 {
@@ -1246,6 +1249,7 @@
     margin: 0.85rem 0;
   }
   input:not([type='checkbox']),
+  select,
   textarea {
     box-sizing: border-box;
     width: 100%;
@@ -1278,6 +1282,45 @@
     display: flex;
     gap: 0.6rem;
     flex-wrap: wrap;
+  }
+  .settings-save-bar {
+    position: sticky;
+    bottom: 0;
+    z-index: 20;
+    margin-top: 1.25rem;
+    padding: 0.85rem 1rem;
+    border: 1px solid #4d5170;
+    border-radius: 0.75rem;
+    background: rgb(20 23 43 / 96%);
+    backdrop-filter: blur(8px);
+    box-shadow: 0 -0.5rem 1.5rem rgb(0 0 0 / 32%);
+  }
+  .save-bar-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+  .save-bar-status {
+    color: #d3d4df;
+    font-size: 0.9rem;
+    font-weight: 600;
+  }
+  @media (max-width: 40rem) {
+    .settings-save-bar {
+      padding: 0.75rem;
+    }
+    .save-bar-row {
+      flex-direction: column;
+      align-items: stretch;
+    }
+    .save-bar-row .actions {
+      width: 100%;
+    }
+    .save-bar-row .actions button {
+      flex: 1 1 auto;
+    }
   }
   .check {
     display: flex;

@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from comicforge.api.app import create_app
 from comicforge.core.jobs import JobStore
 from comicforge.core.lifecycle import RuntimeLifecycle
-from comicforge.core.logging import QuietProbeAccessFilter
+from comicforge.core.logging import QuietProbeAccessFilter, QuietProgressFilter
 from comicforge.core.settings import (
     RuntimeSettings,
     SettingsStore,
@@ -24,7 +24,7 @@ def _make_record(msg: str) -> logging.LogRecord:
     return logging.LogRecord("uvicorn.access", logging.INFO, "", 0, msg, (), None)
 
 
-def test_quiet_probe_access_filter_suppresses_2xx_health_and_version_only() -> None:
+def test_quiet_probe_access_filter_suppresses_successful_probes_and_polling() -> None:
     flt = QuietProbeAccessFilter()
     assert flt.filter(_make_record('127.0.0.1 - "GET /api/health HTTP/1.1" 200')) is False
     assert flt.filter(_make_record('127.0.0.1 - "GET /api/health/live HTTP/1.1" 200')) is False
@@ -32,11 +32,29 @@ def test_quiet_probe_access_filter_suppresses_2xx_health_and_version_only() -> N
     assert flt.filter(_make_record('127.0.0.1 - "GET /api/version HTTP/1.1" 200')) is False
     assert flt.filter(_make_record('127.0.0.1 - "GET /_app/version.json HTTP/1.1" 200')) is False
     assert flt.filter(_make_record('127.0.0.1 - "GET /_app/version.json HTTP/1.1" 304')) is False
-    # 4xx/5xx failures and operational routes MUST still be logged.
+    # Failed requests and operator actions remain visible.
     assert flt.filter(_make_record('127.0.0.1 - "GET /_app/version.json HTTP/1.1" 500')) is True
     assert flt.filter(_make_record('127.0.0.1 - "GET /api/health/ready HTTP/1.1" 503')) is True
-    assert flt.filter(_make_record('127.0.0.1 - "GET /api/ops/dashboard HTTP/1.1" 200')) is True
+    assert flt.filter(_make_record('127.0.0.1 - "GET /api/ops/dashboard HTTP/1.1" 200')) is False
+    assert (
+        flt.filter(_make_record('127.0.0.1 - "GET /api/ops/jobs?limit=10 HTTP/1.1" 200')) is False
+    )
+    assert flt.filter(_make_record('127.0.0.1 - "GET /api/ops/jobs HTTP/1.1" 403')) is True
+    assert flt.filter(_make_record('127.0.0.1 - "POST /api/ops/reconcile HTTP/1.1" 200')) is True
     assert flt.filter(_make_record('127.0.0.1 - "POST /hooks/[redacted] HTTP/1.1" 202')) is True
+
+
+def test_batch_progress_is_available_in_debug_logs(caplog) -> None:
+    flt = QuietProgressFilter()
+    record = _make_record("Snapshot batch")
+    record.levelno = logging.INFO
+    record.event = "reconcile_progress"
+    with caplog.at_level(logging.INFO, logger="comicforge"):
+        assert not flt.filter(record)
+    with caplog.at_level(logging.DEBUG, logger="comicforge"):
+        assert flt.filter(record)
+    record.levelno = logging.WARNING
+    assert flt.filter(record)
 
 
 def test_failed_cycle_ignores_unrelated_review_outcome_and_logs_error(

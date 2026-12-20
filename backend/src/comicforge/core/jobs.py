@@ -120,6 +120,8 @@ class Job:
     cancel_requested: bool
     result: dict[str, Any] | None
     error: str | None
+    created: float | None = None
+    updated: float | None = None
 
 
 @dataclass(frozen=True)
@@ -726,6 +728,8 @@ class JobStore:
             bool(row["cancel_requested"]),
             json.loads(row["result"]) if row["result"] else None,
             row["error"],
+            row["created"],
+            row["updated"],
         )
 
     def get(self, job_id: str) -> Job:

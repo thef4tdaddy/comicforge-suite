@@ -378,3 +378,198 @@ def test_cooperative_cancellation_stops_archive_planning_promptly(
     assert report.status == "failed"
     assert report.outcomes[0].reason == "reconciliation_cancelled"
     assert inspected[0] == 3
+
+
+def test_in_batch_archive_activity_exposed_in_ops_dashboard_without_paths_or_heartbeat_drift(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from comicforge.api.app import create_app
+    from comicforge.core.settings import admin_token
+
+    state = tmp_path / "state"
+    root = tmp_path / "library"
+    root.mkdir()
+    wall_now = [time.time() + 10]
+    mono_now = [100.0]
+
+    # 100 volumes across 2 batches of 50 (reproducing the Cerebro 0 -> 50 -> 100 batch flow).
+    volumes: list[dict] = []
+    for vid in range(1, 101):
+        title = f"SecretSeries {vid:03d}"
+        cbz = _make_tagged_cbz(
+            root / title / f"SecretFile_{vid:03d}.cbz",
+            series=f"{title} [CV-{9000 + vid}]",
+            volume="2024",
+            number="1",
+        )
+        volumes.append(
+            {
+                "id": vid,
+                "title": title,
+                "year": 2024,
+                "comicvine_id": 9000 + vid,
+                "issues": [
+                    {
+                        "id": 10_000 + vid,
+                        "issue_number": "1",
+                        "files": [{"id": 20_000 + vid, "filepath": str(cbz)}],
+                    }
+                ],
+            }
+        )
+
+    app = create_app(
+        state_directory=state,
+        client_factory=lambda _u, _k: _MockKapowarr(volumes),
+        clock=lambda: wall_now[0],
+    )
+    api = TestClient(app)
+    lifecycle = app.state.get_lifecycle()
+    lifecycle._monotonic = lambda: mono_now[0]
+    _configure(lifecycle.settings, root, settle_seconds=0)
+    lifecycle.jobs.scan_library("comics", settle=0, inspect=False)
+    headers = {"Authorization": f"Bearer {admin_token(state)}"}
+
+    # 1. Heartbeat-only updates must NEVER advance archive activity.
+    before_hb = api.get("/api/ops/dashboard", headers=headers).json()["lifecycle"]["cycle_progress"]
+    assert before_hb["archives_inspected"] == 0
+    assert before_hb["last_archive_activity_at"] is None
+    wall_now[0] += 15.0
+    mono_now[0] += 15.0
+    lifecycle.heartbeat()
+    after_hb = api.get("/api/ops/dashboard", headers=headers).json()["lifecycle"]["cycle_progress"]
+    assert after_hb["archives_inspected"] == 0
+    assert after_hb["last_archive_activity_at"] is None
+
+    # 2. Observe dashboard API mid-batch 1 (volumes_processed == 0) and mid-batch 2 (== 50),
+    #    including mid-archive on_bytes_read activity without inventing a fake count.
+    batch1_snapshots: list[dict] = []
+    batch2_snapshots: list[dict] = []
+    mid_archive_snapshots: list[dict] = []
+    inspect_count = [0]
+    real_inspect = archive.inspect_archive
+
+    def observing_inspect(path, lib_root, **kwargs):
+        inspect_count[0] += 1
+        on_bytes = kwargs.get("on_bytes_read")
+        # Simulate a slow single archive emitting mid-inspection byte progress on file #55.
+        if inspect_count[0] == 55 and on_bytes is not None:
+            wall_now[0] += 2.0
+            mono_now[0] += 2.0
+            on_bytes(4 * 1024 * 1024)
+            snap_mid = api.get("/api/ops/dashboard", headers=headers).json()["lifecycle"][
+                "cycle_progress"
+            ]
+            mid_archive_snapshots.append(snap_mid)
+            # Sub-second chunk must be throttled (timestamp unchanged).
+            wall_now[0] += 0.2
+            mono_now[0] += 0.2
+            on_bytes(8 * 1024 * 1024)
+            snap_throttled = api.get("/api/ops/dashboard", headers=headers).json()["lifecycle"][
+                "cycle_progress"
+            ]
+            mid_archive_snapshots.append(snap_throttled)
+
+        wall_now[0] += 1.0
+        mono_now[0] += 1.0
+        result = real_inspect(path, lib_root, **kwargs)
+        return result
+
+    monkeypatch.setattr(archive, "inspect_archive", observing_inspect)
+
+    # Also sample dashboard right after archive completion via on_archive_activity wrapper.
+    real_invoke = lifecycle._invoke_reconcile
+
+    def wrapped_invoke(
+        reconciler, *, stopping, on_progress, on_phase_progress=None, on_archive_activity=None
+    ):
+        def spy_activity(completed: bool) -> None:
+            if on_archive_activity is not None:
+                on_archive_activity(completed)
+            if completed:
+                if inspect_count[0] in (5, 25):
+                    batch1_snapshots.append(
+                        api.get("/api/ops/dashboard", headers=headers).json()["lifecycle"][
+                            "cycle_progress"
+                        ]
+                    )
+                elif inspect_count[0] in (55, 75):
+                    batch2_snapshots.append(
+                        api.get("/api/ops/dashboard", headers=headers).json()["lifecycle"][
+                            "cycle_progress"
+                        ]
+                    )
+
+        return real_invoke(
+            reconciler,
+            stopping=stopping,
+            on_progress=on_progress,
+            on_phase_progress=on_phase_progress,
+            on_archive_activity=spy_activity,
+        )
+
+    monkeypatch.setattr(lifecycle, "_invoke_reconcile", wrapped_invoke)
+
+    res = lifecycle.run_cycle()
+    assert res.status == "completed"
+
+    # Mid-batch 1: completed volumes stay at 0 while real archive inspections advance.
+    assert len(batch1_snapshots) == 2
+    assert batch1_snapshots[0]["volumes_processed"] == 0
+    assert batch1_snapshots[0]["batches_processed"] == 0
+    assert batch1_snapshots[0]["archives_inspected"] == 5
+    assert batch1_snapshots[1]["volumes_processed"] == 0
+    assert batch1_snapshots[1]["archives_inspected"] == 25
+    assert (
+        batch1_snapshots[1]["last_archive_activity_at"]
+        > batch1_snapshots[0]["last_archive_activity_at"]
+    )
+
+    # Mid-archive signal on file #55: timestamp advances without inventing a count;
+    # sub-second chunk is throttled.
+    assert len(mid_archive_snapshots) == 2
+    assert mid_archive_snapshots[0]["volumes_processed"] == 50
+    assert mid_archive_snapshots[0]["archives_inspected"] == 54
+    assert mid_archive_snapshots[0]["last_archive_activity_at"] is not None
+    assert (
+        mid_archive_snapshots[1]["last_archive_activity_at"]
+        == mid_archive_snapshots[0]["last_archive_activity_at"]
+    )
+
+    # Mid-batch 2: completed volumes stay at 50 while archives_inspected advances (55 -> 75).
+    assert len(batch2_snapshots) == 2
+    assert batch2_snapshots[0]["volumes_processed"] == 50
+    assert batch2_snapshots[0]["batches_processed"] == 1
+    assert batch2_snapshots[0]["archives_inspected"] == 55
+    assert batch2_snapshots[1]["volumes_processed"] == 50
+    assert batch2_snapshots[1]["archives_inspected"] == 75
+    assert (
+        batch2_snapshots[1]["last_archive_activity_at"]
+        > batch2_snapshots[0]["last_archive_activity_at"]
+    )
+
+    # Final completed dashboard state: volumes advance to 100, exact keys only, no paths leaked.
+    final_progress = api.get("/api/ops/dashboard", headers=headers).json()["lifecycle"][
+        "cycle_progress"
+    ]
+    assert final_progress["volumes_processed"] == 100
+    assert final_progress["volumes_total"] == 100
+    assert final_progress["batches_processed"] == 2
+    assert final_progress["archives_inspected"] == 100
+    assert final_progress["last_archive_activity_at"] is not None
+    expected_keys = {
+        "phase",
+        "volumes_processed",
+        "volumes_total",
+        "batches_processed",
+        "archives_inspected",
+        "last_archive_activity_at",
+    }
+    for snap in [*batch1_snapshots, *batch2_snapshots, *mid_archive_snapshots, final_progress]:
+        assert set(snap.keys()) == expected_keys
+        serialized = str(snap)
+        assert "SecretSeries" not in serialized
+        assert "SecretFile" not in serialized
+        assert ".cbz" not in serialized
