@@ -1,5 +1,14 @@
 <script lang="ts">
-  import { resolve } from '$app/paths';
+  import AppHeader from '../../lib/AppHeader.svelte';
+
+  const settingsPages = [
+    'Libraries',
+    'Processing',
+    'Retention',
+    'Integrations',
+    'Import / export',
+  ] as const;
+  let settingsPage = $state<(typeof settingsPages)[number]>('Libraries');
   import { onDestroy, onMount } from 'svelte';
   import {
     DEFAULT_DOCKER_WEBHOOK_BASE,
@@ -611,13 +620,9 @@
 
 <svelte:head><title>Settings · ComicForge</title></svelte:head>
 
+<AppHeader active="settings" onLock={data ? lock : undefined} />
 <main>
-  <header>
-    <a href={resolve('/')}>ComicForge</a>
-    <a href={resolve('/operations')}>Operations</a>
-    <h1>Settings</h1>
-    {#if data}<button onclick={lock}>Lock settings</button>{/if}
-  </header>
+  <h1>Settings</h1>
   {#if !data}
     <section>
       <h2>Unlock configuration</h2>
@@ -649,489 +654,516 @@
         </ul>
       </section>
     {/if}
-    <section>
-      <h2>Libraries</h2>
-      <p>
-        Paths are inside the server or container. Registered roots cannot be
-        removed or remapped yet.
-      </p>
-      {#each data.settings.libraries as library (library.id)}
-        <div class="library">
-          <strong>{library.id}</strong><code>ComicForge: {library.root}</code>
-          <label>
-            Kapowarr path root <input
-              value={library.kapowarr_root ?? ''}
-              oninput={(event) => {
-                const value = event.currentTarget.value.trim();
-                library.kapowarr_root = value || null;
-              }}
-              placeholder="/kapowarr/comics"
-            />
-          </label>
-          <label>
-            Kavita path root <input
-              value={library.kavita_root ?? ''}
-              oninput={(event) => {
-                const value = event.currentTarget.value.trim();
-                library.kavita_root = value || null;
-              }}
-              placeholder="/kavita/comics"
-            />
-          </label>
-          <label>
-            Kapowarr volume IDs (optional, comma-separated) <input
-              value={volumeIds[library.id] ??
-                library.kapowarr_volume_ids?.join(', ') ??
-                ''}
-              oninput={(event) => {
-                const raw = event.currentTarget.value;
-                volumeIds[library.id] = raw;
-                const values = raw
-                  .split(',')
-                  .map((value) => value.trim())
-                  .filter(Boolean);
-                library.kapowarr_volume_ids =
-                  values.length && values.every((value) => /^\d+$/.test(value))
-                    ? values.map(Number)
-                    : values.length
-                      ? null
-                      : null;
-              }}
-            />
-          </label>
-        </div>
+    <nav class="settings-pages" aria-label="Settings sections">
+      {#each settingsPages as page (page)}
+        <button
+          aria-pressed={settingsPage === page}
+          onclick={() => (settingsPage = page)}
+        >
+          {page}
+        </button>
       {/each}
-      <label>
-        Library ID <input bind:value={libraryId} placeholder="comics" />
-      </label>
-      <label>
-        Mounted path <input bind:value={libraryRoot} placeholder="/comics" />
-      </label>
-      <button onclick={addLibrary}>Add to configuration</button>
-    </section>
-    <section>
-      <h2>Processing defaults</h2>
-      <label>
-        Default processing mode
-        <select bind:value={data.settings.processing_mode}>
-          <option value="preview">Preview only</option>
-          <option value="write">
-            Write (still requires per-job authorization)
-          </option>
-        </select>
-      </label>
-      <label>
-        Settling seconds <input
-          type="number"
-          min="0"
-          max="86400"
-          bind:value={data.settings.settle_seconds}
-        />
-      </label>
-      <label>
-        Polling seconds <input
-          type="number"
-          min="60"
-          max="86400"
-          bind:value={data.settings.poll_seconds}
-        />
-      </label>
-      <label>
-        Reconciliation seconds <input
-          type="number"
-          min="60"
-          max="604800"
-          value={data.settings.reconcile_seconds ?? ''}
-          oninput={(event) => {
-            const value = event.currentTarget.value;
-            data!.settings.reconcile_seconds = value ? Number(value) : null;
-          }}
-        />
-      </label>
-      <label class="check">
-        <input
-          type="checkbox"
-          checked={data.settings.reconcile_seconds !== null}
-          onchange={(event) => {
-            data!.settings.reconcile_seconds = event.currentTarget.checked
-              ? 3600
-              : null;
-          }}
-        /> Enable reconciliation
-      </label>
-      <label>
-        Worker concurrency <input
-          type="number"
-          min="1"
-          max="16"
-          bind:value={data.settings.concurrency}
-        />
-      </label>
-      <label class="check">
-        <input type="checkbox" bind:checked={data.settings.convert_cbr} /> Allow CBR
-        conversion in explicitly authorized jobs
-      </label>
-      <label class="check">
-        <input
-          type="checkbox"
-          bind:checked={data.settings.remove_cbr_source}
-          disabled={!data.settings.convert_cbr}
-        /> Remove CBR source after verified conversion
-      </label>
-      <p>
-        Preview mode is non-destructive and reports planned changes without
-        modifying archives. Write mode runs automatic ForgeTag writes and
-        conversions when enabled. CBR source removal only runs when explicitly
-        enabled alongside write mode.
-      </p>
-      <h3>Modules</h3>
-      {#each Object.entries(data.settings.modules) as [module, enabled] (module)}
+    </nav>
+    {#if settingsPage === 'Libraries'}
+      <section>
+        <h2>Libraries</h2>
+        <p>
+          Paths are inside the server or container. Registered roots cannot be
+          removed or remapped yet.
+        </p>
+        {#each data.settings.libraries as library (library.id)}
+          <div class="library">
+            <strong>{library.id}</strong><code>ComicForge: {library.root}</code>
+            <label>
+              Kapowarr path root <input
+                value={library.kapowarr_root ?? ''}
+                oninput={(event) => {
+                  const value = event.currentTarget.value.trim();
+                  library.kapowarr_root = value || null;
+                }}
+                placeholder="/kapowarr/comics"
+              />
+            </label>
+            <label>
+              Kavita path root <input
+                value={library.kavita_root ?? ''}
+                oninput={(event) => {
+                  const value = event.currentTarget.value.trim();
+                  library.kavita_root = value || null;
+                }}
+                placeholder="/kavita/comics"
+              />
+            </label>
+            <label>
+              Kapowarr volume IDs (optional, comma-separated) <input
+                value={volumeIds[library.id] ??
+                  library.kapowarr_volume_ids?.join(', ') ??
+                  ''}
+                oninput={(event) => {
+                  const raw = event.currentTarget.value;
+                  volumeIds[library.id] = raw;
+                  const values = raw
+                    .split(',')
+                    .map((value) => value.trim())
+                    .filter(Boolean);
+                  library.kapowarr_volume_ids =
+                    values.length &&
+                    values.every((value) => /^\d+$/.test(value))
+                      ? values.map(Number)
+                      : values.length
+                        ? null
+                        : null;
+                }}
+              />
+            </label>
+          </div>
+        {/each}
+        <label>
+          Library ID <input bind:value={libraryId} placeholder="comics" />
+        </label>
+        <label>
+          Mounted path <input bind:value={libraryRoot} placeholder="/comics" />
+        </label>
+        <button onclick={addLibrary}>Add to configuration</button>
+      </section>
+    {:else if settingsPage === 'Processing'}
+      <section>
+        <h2>Processing defaults</h2>
+        <label>
+          Default processing mode
+          <select bind:value={data.settings.processing_mode}>
+            <option value="preview">Preview only</option>
+            <option value="write">
+              Write (still requires per-job authorization)
+            </option>
+          </select>
+        </label>
+        <label>
+          Settling seconds <input
+            type="number"
+            min="0"
+            max="86400"
+            bind:value={data.settings.settle_seconds}
+          />
+        </label>
+        <label>
+          Polling seconds <input
+            type="number"
+            min="60"
+            max="86400"
+            bind:value={data.settings.poll_seconds}
+          />
+        </label>
+        <label>
+          Reconciliation seconds <input
+            type="number"
+            min="60"
+            max="604800"
+            value={data.settings.reconcile_seconds ?? ''}
+            oninput={(event) => {
+              const value = event.currentTarget.value;
+              data!.settings.reconcile_seconds = value ? Number(value) : null;
+            }}
+          />
+        </label>
         <label class="check">
           <input
             type="checkbox"
-            checked={enabled}
+            checked={data.settings.reconcile_seconds !== null}
             onchange={(event) => {
-              data!.settings.modules[module as keyof Modules] =
-                event.currentTarget.checked;
+              data!.settings.reconcile_seconds = event.currentTarget.checked
+                ? 3600
+                : null;
+            }}
+          /> Enable reconciliation
+        </label>
+        <label>
+          Worker concurrency <input
+            type="number"
+            min="1"
+            max="16"
+            bind:value={data.settings.concurrency}
+          />
+        </label>
+        <label class="check">
+          <input type="checkbox" bind:checked={data.settings.convert_cbr} /> Allow
+          CBR conversion in explicitly authorized jobs
+        </label>
+        <label class="check">
+          <input
+            type="checkbox"
+            bind:checked={data.settings.remove_cbr_source}
+            disabled={!data.settings.convert_cbr}
+          /> Remove CBR source after verified conversion
+        </label>
+        <p>
+          Preview mode is non-destructive and reports planned changes without
+          modifying archives. Write mode runs automatic ForgeTag writes and
+          conversions when enabled. CBR source removal only runs when explicitly
+          enabled alongside write mode.
+        </p>
+        <h3>Modules</h3>
+        {#each Object.entries(data.settings.modules) as [module, enabled] (module)}
+          <label class="check">
+            <input
+              type="checkbox"
+              checked={enabled}
+              onchange={(event) => {
+                data!.settings.modules[module as keyof Modules] =
+                  event.currentTarget.checked;
+              }}
+            />
+            {moduleDescriptions[module as keyof Modules]}
+          </label>
+        {/each}
+      </section>
+    {:else if settingsPage === 'Retention'}
+      <section>
+        <h2>Retention</h2>
+        <label>
+          Retention mode
+          <select bind:value={data.settings.retention.mode}>
+            <option value="off">Off</option>
+            <option value="preview">Preview only</option>
+            <option value="write">Write</option>
+          </select>
+        </label>
+        <label>
+          Minimum age in days <input
+            type="number"
+            min="1"
+            max="36500"
+            bind:value={data.settings.retention.minimum_age_days}
+          />
+        </label>
+        <label>
+          Keep reading list ID (optional) <input
+            type="number"
+            min="1"
+            value={data.settings.retention.keep_list_id ?? ''}
+            oninput={(event) => {
+              const value = event.currentTarget.value.trim();
+              data!.settings.retention.keep_list_id = value
+                ? Number(value)
+                : null;
             }}
           />
-          {moduleDescriptions[module as keyof Modules]}
         </label>
-      {/each}
-      <h3>Retention</h3>
-      <label>
-        Retention mode
-        <select bind:value={data.settings.retention.mode}>
-          <option value="off">Off</option>
-          <option value="preview">Preview only</option>
-          <option value="write">Write</option>
-        </select>
-      </label>
-      <label>
-        Minimum age in days <input
-          type="number"
-          min="1"
-          max="36500"
-          bind:value={data.settings.retention.minimum_age_days}
-        />
-      </label>
-      <label>
-        Keep reading list ID (optional) <input
-          type="number"
-          min="1"
-          value={data.settings.retention.keep_list_id ?? ''}
-          oninput={(event) => {
-            const value = event.currentTarget.value.trim();
-            data!.settings.retention.keep_list_id = value
-              ? Number(value)
-              : null;
-          }}
-        />
-      </label>
-      <label>
-        Retention interval seconds <input
-          type="number"
-          min="60"
-          max="604800"
-          bind:value={data.settings.retention.interval_seconds}
-        />
-      </label>
-      <label>
-        Max deletions per cycle <input
-          type="number"
-          min="1"
-          max="100"
-          bind:value={data.settings.retention.max_deletions_per_cycle}
-        />
-      </label>
-      <p>
-        Retention defaults to off and requires explicit authorization before
-        performing deletions.
-      </p>
-    </section>
-    <section>
-      <h2>Integrations</h2>
-      {#each services as service (service)}
+        <label>
+          Retention interval seconds <input
+            type="number"
+            min="60"
+            max="604800"
+            bind:value={data.settings.retention.interval_seconds}
+          />
+        </label>
+        <label>
+          Max deletions per cycle <input
+            type="number"
+            min="1"
+            max="100"
+            bind:value={data.settings.retention.max_deletions_per_cycle}
+          />
+        </label>
+        <p>
+          Retention defaults to off and requires explicit authorization before
+          performing deletions.
+        </p>
+      </section>
+    {:else if settingsPage === 'Integrations'}
+      <section>
+        <h2>Integrations</h2>
+        {#each services as service (service)}
+          <div class="integration">
+            <h3>{service === 'kapowarr' ? 'Kapowarr' : 'Kavita'}</h3>
+            <label>
+              Server URL <input
+                bind:value={data.settings[service].url}
+                placeholder="http://server:port"
+              />
+            </label>
+            <div class="credential-inline">
+              <p class="hint">
+                {credentialLabels[serviceCredentialKey[service]]}:
+                <strong>
+                  {pending[serviceCredentialKey[service]] === null
+                    ? 'Removal staged'
+                    : pending[serviceCredentialKey[service]]
+                      ? 'Update staged'
+                      : data.credentials[serviceCredentialKey[service]]}
+                </strong>
+              </p>
+              <div class="actions">
+                <button
+                  disabled={data.credentials[serviceCredentialKey[service]] ===
+                    'external'}
+                  onclick={() =>
+                    openCredentialModal(serviceCredentialKey[service])}
+                >
+                  {data.credentials[serviceCredentialKey[service]] === 'missing'
+                    ? 'Set API key'
+                    : 'Change API key'}
+                </button>
+                {#if data.credentials[serviceCredentialKey[service]] === 'configured'}
+                  <button
+                    onclick={() =>
+                      stageCredentialRemoval(serviceCredentialKey[service])}
+                  >
+                    Remove on save
+                  </button>
+                {/if}
+              </div>
+            </div>
+            <label class="check">
+              <input
+                type="checkbox"
+                bind:checked={data.settings[service].enabled}
+              />
+              {service === 'kapowarr'
+                ? 'Enable Kapowarr integration'
+                : 'Enable Kavita integration'}
+            </label>
+            <p class="hint">
+              Confirmed identity:
+              <code>
+                {data.settings[service].confirmed_identity ?? 'Unset'}
+              </code>. Account identity scopes operational deliveries and
+              preserves retention history per account.
+            </p>
+            <div class="actions">
+              <button disabled={busy} onclick={() => connection(service)}>
+                Test saved connection
+              </button>
+              {#if identityViews[service]?.canConfirm && connectionResults[service]?.detected_identity}
+                <button
+                  class="primary"
+                  disabled={busy}
+                  onclick={() => applyConfirmedIdentity(service)}
+                >
+                  Confirm detected identity
+                </button>
+              {/if}
+            </div>
+            {#if identityViews[service]}
+              <div
+                class="identity-box {identityViews[service].tone}"
+                role="status"
+              >
+                <strong>{identityViews[service].summary}</strong>
+                <p>{identityViews[service].detail}</p>
+              </div>
+            {/if}
+            {#if identityViews[service]?.allowManualFallback}
+              <label>
+                Manual confirmed identity fallback
+                <input
+                  value={data.settings[service].confirmed_identity ?? ''}
+                  oninput={(event) => {
+                    const value = event.currentTarget.value.trim();
+                    data!.settings[service].confirmed_identity = value || null;
+                  }}
+                  placeholder="Enter a verified instance or account identity"
+                />
+              </label>
+            {/if}
+          </div>
+        {/each}
         <div class="integration">
-          <h3>{service === 'kapowarr' ? 'Kapowarr' : 'Kavita'}</h3>
-          <label>
-            Server URL <input
-              bind:value={data.settings[service].url}
-              placeholder="http://server:port"
+          <h3>Discord notifications</h3>
+          <label class="check">
+            <input
+              type="checkbox"
+              bind:checked={data.settings.discord_enabled}
             />
+            Enable Discord notifications
           </label>
           <div class="credential-inline">
             <p class="hint">
-              {credentialLabels[serviceCredentialKey[service]]}:
+              Discord webhook URL:
               <strong>
-                {pending[serviceCredentialKey[service]] === null
+                {pending.discord_webhook === null
                   ? 'Removal staged'
-                  : pending[serviceCredentialKey[service]]
+                  : pending.discord_webhook
                     ? 'Update staged'
-                    : data.credentials[serviceCredentialKey[service]]}
+                    : data.credentials.discord_webhook}
               </strong>
             </p>
             <div class="actions">
               <button
-                disabled={data.credentials[serviceCredentialKey[service]] ===
-                  'external'}
-                onclick={() =>
-                  openCredentialModal(serviceCredentialKey[service])}
+                disabled={data.credentials.discord_webhook === 'external'}
+                onclick={() => openCredentialModal('discord_webhook')}
               >
-                {data.credentials[serviceCredentialKey[service]] === 'missing'
-                  ? 'Set API key'
-                  : 'Change API key'}
+                {data.credentials.discord_webhook === 'missing'
+                  ? 'Set webhook URL'
+                  : 'Change webhook URL'}
               </button>
-              {#if data.credentials[serviceCredentialKey[service]] === 'configured'}
+              {#if data.credentials.discord_webhook === 'configured'}
                 <button
-                  onclick={() =>
-                    stageCredentialRemoval(serviceCredentialKey[service])}
+                  onclick={() => stageCredentialRemoval('discord_webhook')}
                 >
                   Remove on save
                 </button>
               {/if}
+              <button disabled={busy} onclick={testDiscord}>
+                Send test notification
+              </button>
             </div>
           </div>
-          <label class="check">
-            <input
-              type="checkbox"
-              bind:checked={data.settings[service].enabled}
-            />
-            {service === 'kapowarr'
-              ? 'Enable Kapowarr integration'
-              : 'Enable Kavita integration'}
-          </label>
+          {#if discordNotice}
+            <p class="hint" role="status">{discordNotice}</p>
+          {/if}
+        </div>
+        <div class="integration">
+          <h3>Incoming Kapowarr webhook</h3>
           <p class="hint">
-            Confirmed identity:
-            <code>{data.settings[service].confirmed_identity ?? 'Unset'}</code>.
-            Account identity scopes operational deliveries and preserves
-            retention history per account.
+            Status:
+            <strong>
+              {webhookStatus?.verified
+                ? 'Verified'
+                : webhookStatus?.configured
+                  ? 'Configured (polling fallback until first event)'
+                  : 'Not configured (polling fallback active)'}
+            </strong>
+            {#if webhookStatus?.last_received_at}
+              · Last received:
+              {new Date(webhookStatus.last_received_at * 1000).toLocaleString()}
+            {/if}
           </p>
-          <div class="actions">
-            <button disabled={busy} onclick={() => connection(service)}>
-              Test saved connection
-            </button>
-            {#if identityViews[service]?.canConfirm && connectionResults[service]?.detected_identity}
+          {#if webhookStatus?.configured}
+            <p class="hint">
+              Token:
+              <code>
+                {revealedWebhookToken ?? webhookStatus.masked_token}
+              </code>
+            </p>
+            <label>
+              Webhook base URL (reachable from Kapowarr, e.g. Docker network)
+              <input
+                bind:value={webhookBaseUrl}
+                placeholder={DEFAULT_DOCKER_WEBHOOK_BASE}
+              />
+            </label>
+            <p class="hint">
+              Endpoint:
+              <code>
+                {buildWebhookEndpoint(
+                  webhookBaseUrl,
+                  revealedWebhookToken ?? '<token>',
+                )}
+              </code>
+            </p>
+            <div class="actions">
+              <button disabled={busy} onclick={toggleRevealWebhook}>
+                {revealedWebhookToken ? 'Hide token' : 'Reveal token'}
+              </button>
+              <button disabled={busy} onclick={() => copyWebhook(false)}>
+                Copy token
+              </button>
+              <button disabled={busy} onclick={() => copyWebhook(true)}>
+                Copy full endpoint URL
+              </button>
+              <button
+                type="button"
+                onclick={() => (webhookBaseUrl = DEFAULT_DOCKER_WEBHOOK_BASE)}
+              >
+                Use Docker default
+              </button>
+              {#if typeof window !== 'undefined'}
+                <button
+                  type="button"
+                  onclick={() => (webhookBaseUrl = window.location.origin)}
+                >
+                  Use browser origin
+                </button>
+              {/if}
+              {#if webhookStatus.source !== 'external'}
+                {#if confirmRotateWebhook}
+                  <button
+                    class="primary"
+                    disabled={busy}
+                    onclick={rotateWebhookToken}
+                  >
+                    Confirm rotate token
+                  </button>
+                  <button
+                    disabled={busy}
+                    onclick={() => (confirmRotateWebhook = false)}
+                  >
+                    Cancel
+                  </button>
+                {:else}
+                  <button
+                    disabled={busy}
+                    onclick={() => (confirmRotateWebhook = true)}
+                  >
+                    Rotate token
+                  </button>
+                {/if}
+              {/if}
+            </div>
+          {:else if webhookStatus?.source !== 'external'}
+            <div class="actions">
               <button
                 class="primary"
                 disabled={busy}
-                onclick={() => applyConfirmedIdentity(service)}
+                onclick={generateWebhookToken}
               >
-                Confirm detected identity
+                Generate webhook token
               </button>
-            {/if}
-          </div>
-          {#if identityViews[service]}
-            <div
-              class="identity-box {identityViews[service].tone}"
-              role="status"
-            >
-              <strong>{identityViews[service].summary}</strong>
-              <p>{identityViews[service].detail}</p>
             </div>
           {/if}
-          {#if identityViews[service]?.allowManualFallback}
-            <label>
-              Manual confirmed identity fallback
-              <input
-                value={data.settings[service].confirmed_identity ?? ''}
-                oninput={(event) => {
-                  const value = event.currentTarget.value.trim();
-                  data!.settings[service].confirmed_identity = value || null;
-                }}
-                placeholder="Enter a verified instance or account identity"
-              />
-            </label>
+          {#if webhookNotice}
+            <p class="hint" role="status">{webhookNotice}</p>
           {/if}
         </div>
-      {/each}
-      <div class="integration">
-        <h3>Discord notifications</h3>
-        <label class="check">
-          <input type="checkbox" bind:checked={data.settings.discord_enabled} />
-          Enable Discord notifications
-        </label>
-        <div class="credential-inline">
+        <div class="integration">
+          <h3>ComicVine API key (optional)</h3>
           <p class="hint">
-            Discord webhook URL:
+            Status:
             <strong>
-              {pending.discord_webhook === null
+              {pending.comicvine_api_key === null
                 ? 'Removal staged'
-                : pending.discord_webhook
+                : pending.comicvine_api_key
                   ? 'Update staged'
-                  : data.credentials.discord_webhook}
+                  : data.credentials.comicvine_api_key}
             </strong>
+            · Optional for future metadata enrichment.
           </p>
           <div class="actions">
             <button
-              disabled={data.credentials.discord_webhook === 'external'}
-              onclick={() => openCredentialModal('discord_webhook')}
+              disabled={data.credentials.comicvine_api_key === 'external'}
+              onclick={() => openCredentialModal('comicvine_api_key')}
             >
-              {data.credentials.discord_webhook === 'missing'
-                ? 'Set webhook URL'
-                : 'Change webhook URL'}
+              {data.credentials.comicvine_api_key === 'missing'
+                ? 'Set API key'
+                : 'Change API key'}
             </button>
-            {#if data.credentials.discord_webhook === 'configured'}
-              <button onclick={() => stageCredentialRemoval('discord_webhook')}>
+            {#if data.credentials.comicvine_api_key === 'configured'}
+              <button
+                onclick={() => stageCredentialRemoval('comicvine_api_key')}
+              >
                 Remove on save
               </button>
             {/if}
-            <button disabled={busy} onclick={testDiscord}>
-              Send test notification
-            </button>
           </div>
         </div>
-        {#if discordNotice}
-          <p class="hint" role="status">{discordNotice}</p>
-        {/if}
-      </div>
-      <div class="integration">
-        <h3>Incoming Kapowarr webhook</h3>
-        <p class="hint">
-          Status:
-          <strong>
-            {webhookStatus?.verified
-              ? 'Verified'
-              : webhookStatus?.configured
-                ? 'Configured (polling fallback until first event)'
-                : 'Not configured (polling fallback active)'}
-          </strong>
-          {#if webhookStatus?.last_received_at}
-            · Last received:
-            {new Date(webhookStatus.last_received_at * 1000).toLocaleString()}
-          {/if}
+      </section>
+    {:else}
+      <section>
+        <h2>Configuration import / export</h2>
+        <p>
+          Exports omit credentials. Imported settings are staged until you save.
         </p>
-        {#if webhookStatus?.configured}
-          <p class="hint">
-            Token:
-            <code>
-              {revealedWebhookToken ?? webhookStatus.masked_token}
-            </code>
-          </p>
-          <label>
-            Webhook base URL (reachable from Kapowarr, e.g. Docker network)
-            <input
-              bind:value={webhookBaseUrl}
-              placeholder={DEFAULT_DOCKER_WEBHOOK_BASE}
-            />
-          </label>
-          <p class="hint">
-            Endpoint:
-            <code>
-              {buildWebhookEndpoint(
-                webhookBaseUrl,
-                revealedWebhookToken ?? '<token>',
-              )}
-            </code>
-          </p>
-          <div class="actions">
-            <button disabled={busy} onclick={toggleRevealWebhook}>
-              {revealedWebhookToken ? 'Hide token' : 'Reveal token'}
-            </button>
-            <button disabled={busy} onclick={() => copyWebhook(false)}>
-              Copy token
-            </button>
-            <button disabled={busy} onclick={() => copyWebhook(true)}>
-              Copy full endpoint URL
-            </button>
-            <button
-              type="button"
-              onclick={() => (webhookBaseUrl = DEFAULT_DOCKER_WEBHOOK_BASE)}
-            >
-              Use Docker default
-            </button>
-            {#if typeof window !== 'undefined'}
-              <button
-                type="button"
-                onclick={() => (webhookBaseUrl = window.location.origin)}
-              >
-                Use browser origin
-              </button>
-            {/if}
-            {#if webhookStatus.source !== 'external'}
-              {#if confirmRotateWebhook}
-                <button
-                  class="primary"
-                  disabled={busy}
-                  onclick={rotateWebhookToken}
-                >
-                  Confirm rotate token
-                </button>
-                <button
-                  disabled={busy}
-                  onclick={() => (confirmRotateWebhook = false)}
-                >
-                  Cancel
-                </button>
-              {:else}
-                <button
-                  disabled={busy}
-                  onclick={() => (confirmRotateWebhook = true)}
-                >
-                  Rotate token
-                </button>
-              {/if}
-            {/if}
-          </div>
-        {:else if webhookStatus?.source !== 'external'}
-          <div class="actions">
-            <button
-              class="primary"
-              disabled={busy}
-              onclick={generateWebhookToken}
-            >
-              Generate webhook token
-            </button>
-          </div>
-        {/if}
-        {#if webhookNotice}
-          <p class="hint" role="status">{webhookNotice}</p>
-        {/if}
-      </div>
-      <div class="integration">
-        <h3>ComicVine API key (optional)</h3>
-        <p class="hint">
-          Status:
-          <strong>
-            {pending.comicvine_api_key === null
-              ? 'Removal staged'
-              : pending.comicvine_api_key
-                ? 'Update staged'
-                : data.credentials.comicvine_api_key}
-          </strong>
-          · Optional for future metadata enrichment.
-        </p>
+        <label>
+          Settings JSON <textarea rows="7" bind:value={portable}></textarea>
+        </label>
         <div class="actions">
-          <button
-            disabled={data.credentials.comicvine_api_key === 'external'}
-            onclick={() => openCredentialModal('comicvine_api_key')}
-          >
-            {data.credentials.comicvine_api_key === 'missing'
-              ? 'Set API key'
-              : 'Change API key'}
-          </button>
-          {#if data.credentials.comicvine_api_key === 'configured'}
-            <button onclick={() => stageCredentialRemoval('comicvine_api_key')}>
-              Remove on save
-            </button>
-          {/if}
+          <button onclick={exportConfig}>
+            Export saved configuration
+          </button><button onclick={stageImport}>Stage import</button>
         </div>
-      </div>
-    </section>
-    <section>
-      <h2>Configuration import / export</h2>
-      <p>
-        Exports omit credentials. Imported settings are staged until you save.
-      </p>
-      <label>
-        Settings JSON <textarea rows="7" bind:value={portable}></textarea>
-      </label>
-      <div class="actions">
-        <button onclick={exportConfig}>
-          Export saved configuration
-        </button><button onclick={stageImport}>Stage import</button>
-      </div>
-    </section>
+      </section>
+    {/if}
     {#if destructiveActions.length > 0}
       <div class="identity-box warn">
         <strong>Confirm destructive changes before saving:</strong>
@@ -1207,20 +1239,19 @@
     font-family: system-ui, sans-serif;
   }
   main {
-    max-width: 54rem;
+    max-width: 72rem;
     margin: 0 auto;
     padding: 2rem 1.25rem 4rem;
   }
-  header {
+  .settings-pages {
     display: flex;
-    align-items: center;
     flex-wrap: wrap;
-    gap: 1rem;
+    gap: 0.5rem;
+    margin-top: 1rem;
   }
-  header a {
+  .settings-pages button[aria-pressed='true'] {
+    border-color: #ffd477;
     color: #ffd477;
-    text-decoration: none;
-    font-weight: 750;
   }
   h1 {
     flex: 1;
@@ -1246,6 +1277,7 @@
     margin: 0.85rem 0;
   }
   input:not([type='checkbox']),
+  select,
   textarea {
     box-sizing: border-box;
     width: 100%;

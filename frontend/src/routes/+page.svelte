@@ -1,7 +1,14 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
   import { onDestroy, onMount } from 'svelte';
-  import logo from '../../../assets/comicforge.svg';
+  import AppHeader from '../lib/AppHeader.svelte';
+  import forgeTagIcon from '../../../assets/branding/icons/forgetag.svg';
+  import forgeAuditIcon from '../../../assets/branding/icons/forgeaudit.svg';
+
+  const moduleBrand: Record<string, { label: string; icon: string }> = {
+    forgetag: { label: 'ForgeTag', icon: forgeTagIcon },
+    forgeaudit: { label: 'ForgeAudit', icon: forgeAuditIcon },
+  };
   import {
     clearAdminToken,
     dashboardPollIntervalMs,
@@ -26,6 +33,17 @@
 
   let token = $state(getAdminToken());
   let dashboard = $state<DashboardData | null>(null);
+  const deliveryCounts = $derived(
+    Object.values(dashboard?.adapters ?? {}).reduce(
+      (counts, adapter) => ({
+        pending:
+          counts.pending + adapter.eligible + adapter.pending_verification,
+        review: counts.review + adapter.review,
+        failed: counts.failed + adapter.failed,
+      }),
+      { pending: 0, review: 0, failed: 0 },
+    ),
+  );
   let busy = $state(false);
   let notice = $state('');
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -166,20 +184,7 @@
 </svelte:head>
 
 <div class="app-shell">
-  <header class="topbar">
-    <a class="brand" href={resolve('/')} aria-label="ComicForge home">
-      <img src={logo} alt="" />
-      <span>ComicForge</span>
-    </a>
-    <nav class="topbar-nav" aria-label="Primary">
-      <a class="topbar-label active" href={resolve('/')}>Dashboard</a>
-      <a class="topbar-label" href={resolve('/operations')}>Operations</a>
-      <a class="topbar-label" href={resolve('/settings')}>Settings</a>
-      {#if dashboard}
-        <button class="lock-button" onclick={lock}>Lock</button>
-      {/if}
-    </nav>
-  </header>
+  <AppHeader active="dashboard" onLock={dashboard ? lock : undefined} />
 
   <main>
     <section class="status-banner" aria-labelledby="status-title">
@@ -222,8 +227,22 @@
               Scheduler is currently disabled. Open Settings to finish setup or
               review Operations for held items.
             {:else}
-              Backend is ready, with operational items awaiting review or a
-              recent cycle error. Diagnostics remain accessible below.
+              {#if dashboard && deliveryCounts.review > 0}
+                {deliveryCounts.review} external deliveries await review.
+              {/if}
+              {#if dashboard && deliveryCounts.failed > 0}
+                {deliveryCounts.failed} external deliveries failed.
+              {/if}
+              {#if dashboard?.retention?.last_run?.status === 'review' || dashboard?.retention?.last_run?.status === 'skipped'}
+                The last retention cycle was marked {dashboard.retention
+                  .last_run.status}.
+              {/if}
+              {#if !dashboard}
+                Unlock the dashboard to see which items need attention.
+              {:else if !deliveryCounts.review && !deliveryCounts.failed && !['review', 'skipped'].includes(dashboard.retention?.last_run?.status ?? '')}
+                Readiness reported a warning. Refresh status or check
+                Diagnostics.
+              {/if}
             {/if}
           </p>
         {:else if connectionState === 'not_ready'}
@@ -256,7 +275,7 @@
         >
           Refresh status
         </button>
-        <a class="action-link" href={resolve('/operations')}>Full Operations</a>
+        <a class="action-link" href={resolve('/operations')}>Diagnostics</a>
         <a class="action-link" href={resolve('/settings')}>Settings</a>
       </div>
     </section>
@@ -268,7 +287,7 @@
         <p class="status-detail">
           Enter the local administrator token from
           <code>/config/core/admin-token</code>. It is shared in memory across
-          Dashboard, Operations, and Settings during this tab session and never
+          Dashboard, Diagnostics, and Settings during this tab session and never
           stored on disk or in browser storage.
         </p>
         <form
@@ -429,7 +448,15 @@
             </div>
             <div>
               <dt>Pending deliveries</dt>
-              <dd>{dashboard.pending_deliveries.length}</dd>
+              <dd>{deliveryCounts.pending}</dd>
+            </div>
+            <div>
+              <dt>Deliveries in review</dt>
+              <dd>{deliveryCounts.review}</dd>
+            </div>
+            <div>
+              <dt>Failed deliveries</dt>
+              <dd>{deliveryCounts.failed}</dd>
             </div>
           </dl>
           <div class="card-actions">
@@ -497,9 +524,14 @@
           <h2 id="modules-heading">Active capabilities</h2>
           {#if dashboard.modules}
             <div class="badge-list">
-              {#each Object.entries(dashboard.modules) as [name, mod] (name)}
+              {#each Object.entries(dashboard.modules).filter(([, info]) => info.implemented) as [name, mod] (name)}
                 <div class="integration-row">
-                  <strong>{name}</strong>
+                  {#if moduleBrand[name]}<img
+                      class="module-icon"
+                      src={moduleBrand[name].icon}
+                      alt=""
+                    />{/if}
+                  <strong>{moduleBrand[name]?.label ?? name}</strong>
                   <span
                     class={['pill', { ok: mod.enabled && mod.implemented }]}
                   >
@@ -511,6 +543,22 @@
           {/if}
         </section>
       </div>
+
+      {#if Object.keys(dashboard.per_library_totals).length > 0}
+        <section class="panel" aria-labelledby="libraries-heading">
+          <h2 id="libraries-heading">Library activity</h2>
+          {#each Object.entries(dashboard.per_library_totals) as [library, counts] (library)}
+            <p class="integration-row">
+              <strong>{library}</strong>
+              {#each Object.entries(counts).filter(([, count]) => count > 0) as [status, count] (status)}
+                <span class="pill">{count} {status.replaceAll('_', ' ')}</span>
+              {:else}
+                <span class="muted">No activity recorded</span>
+              {/each}
+            </p>
+          {/each}
+        </section>
+      {/if}
 
       <section class="panel" aria-labelledby="activity-heading">
         <p class="eyebrow">RECENT ACTIVITY</p>
@@ -534,11 +582,6 @@
       </section>
     {/if}
   </main>
-
-  <footer>
-    <span>ComicForge</span>
-    <span>Self-hosted digital comic library management.</span>
-  </footer>
 </div>
 
 <style>
@@ -580,64 +623,20 @@
       #101222;
   }
 
-  .topbar,
-  main,
-  footer {
+  main {
     width: min(100% - 2.5rem, 72rem);
     margin-inline: auto;
   }
 
-  .topbar {
-    display: flex;
-    min-height: 4.75rem;
-    align-items: center;
-    justify-content: space-between;
-    border-bottom: 1px solid #2d3048;
-  }
-
-  .brand {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.65rem;
-    color: inherit;
-    font-size: 1.15rem;
-    font-weight: 750;
-    text-decoration: none;
-  }
-
-  .brand img {
-    width: 1.9rem;
-    height: 1.9rem;
-  }
-
-  .topbar-nav {
-    display: inline-flex;
-    align-items: center;
-    gap: 1.15rem;
-  }
-
-  .topbar-label,
   .eyebrow {
     color: #b6b8cb;
     font-size: 0.7rem;
     font-weight: 700;
     letter-spacing: 0.14em;
-    text-decoration: none;
-    text-transform: uppercase;
   }
-
-  .topbar-label.active {
-    color: #ffd477;
-  }
-
-  .lock-button {
-    padding: 0.35rem 0.7rem;
-    border: 1px solid #555978;
-    border-radius: 0.45rem;
-    background: #232741;
-    color: #f7f3eb;
-    cursor: pointer;
-    font-size: 0.8rem;
+  .module-icon {
+    width: 2rem;
+    height: 2rem;
   }
 
   main {
@@ -865,15 +864,5 @@
     align-items: center;
     gap: 0.5rem;
     font-size: 0.88rem;
-  }
-
-  footer {
-    display: flex;
-    justify-content: space-between;
-    gap: 1rem;
-    padding-block: 1.25rem;
-    border-top: 1px solid #2d3048;
-    color: #9da0b7;
-    font-size: 0.82rem;
   }
 </style>

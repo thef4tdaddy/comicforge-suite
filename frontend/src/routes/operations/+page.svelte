@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { resolve } from '$app/paths';
+  import AppHeader from '../../lib/AppHeader.svelte';
   import { onDestroy, onMount } from 'svelte';
   import {
     clearAdminToken,
@@ -147,24 +147,6 @@
     stopPolling();
   });
 
-  async function triggerReconcile() {
-    busy = true;
-    try {
-      const res = await opsRequest<{
-        accepted: boolean;
-        already_pending: boolean;
-      }>(token, '/reconcile', 'POST');
-      notice = res.already_pending
-        ? 'Reconciliation wake was already pending.'
-        : 'Reconciliation wake queued.';
-      await refreshAll();
-    } catch {
-      notice = 'Could not request reconciliation.';
-    } finally {
-      busy = false;
-    }
-  }
-
   async function cancelJob(id: string) {
     busy = true;
     try {
@@ -264,28 +246,23 @@
   }
 </script>
 
-<svelte:head><title>Operations · ComicForge</title></svelte:head>
+<svelte:head><title>Diagnostics · ComicForge</title></svelte:head>
 
+<AppHeader active="diagnostics" onLock={dashboard ? lock : undefined} />
 <main>
-  <header>
-    <nav aria-label="Primary">
-      <a href={resolve('/')}>ComicForge</a>
-      <a href={resolve('/operations')} aria-current="page">Operations</a>
-      <a href={resolve('/settings')}>Settings</a>
-    </nav>
-    {#if dashboard}
-      <div class="actions">
-        <button disabled={busy} onclick={refreshAll}>Refresh</button>
-        <button onclick={lock}>Lock</button>
-      </div>
-    {/if}
-  </header>
-
-  <h1>Operations &amp; Review Queue</h1>
+  <h1>Diagnostics</h1>
+  {#if dashboard}
+    <div class="actions">
+      <a href="#jobs-title">Jobs &amp; review</a>
+      <a href="#del-title">Deliveries</a>
+      <a href="#rep-title">Reports</a>
+      <button disabled={busy} onclick={refreshAll}>Refresh</button>
+    </div>
+  {/if}
 
   {#if !dashboard}
     <section>
-      <h2>Unlock operations</h2>
+      <h2>Unlock diagnostics</h2>
       <p>
         Enter the local administrator token from the state directory. It is kept
         in memory only.
@@ -299,198 +276,6 @@
       </button>
     </section>
   {:else}
-    <section aria-labelledby="dash-title">
-      <div class="row-between">
-        <h2 id="dash-title">Runtime dashboard</h2>
-        <button class="primary" disabled={busy} onclick={triggerReconcile}>
-          Run reconciliation
-        </button>
-      </div>
-      <div class="badges">
-        <span class="badge" data-mode={dashboard.mode}>
-          Mode: {dashboard.mode.toUpperCase()}
-        </span>
-        <span class="badge" data-mode={dashboard.retention_mode}>
-          Retention: {dashboard.retention_mode.toUpperCase()}
-        </span>
-        <span
-          class="badge"
-          data-healthy={dashboard.lifecycle.healthy ? 'yes' : 'no'}
-        >
-          Health: {dashboard.lifecycle.healthy
-            ? 'HEALTHY'
-            : dashboard.lifecycle.stale
-              ? 'STALE'
-              : 'DEGRADED'}
-        </span>
-        <span class="badge">
-          Webhook: {dashboard.lifecycle.webhook_verified
-            ? 'Verified'
-            : 'Fallback poll'}
-        </span>
-      </div>
-      {#if dashboard.disabled_reasons && dashboard.disabled_reasons.length > 0}
-        <div class="callout-warn" role="status">
-          <strong>Processing is currently disabled:</strong>
-          <ul>
-            {#each dashboard.disabled_reasons as reason (reason)}
-              <li>{reason}</li>
-            {/each}
-          </ul>
-        </div>
-      {/if}
-      <dl class="meta-grid">
-        <div>
-          <dt>Scheduler &amp; progress</dt>
-          <dd>
-            {dashboard.lifecycle.running ? 'Running' : 'Not started'} · status
-            <code>{dashboard.lifecycle.last_status}</code>
-            {#if dashboard.lifecycle.cycle_progress}
-              · {dashboard.lifecycle.cycle_progress.phase}
-              ({dashboard.lifecycle.cycle_progress.volumes_processed}/{dashboard
-                .lifecycle.cycle_progress.volumes_total} volumes,
-              {dashboard.lifecycle.cycle_progress.batches_processed} batches)
-            {/if}
-          </dd>
-        </div>
-        <div>
-          <dt>Last successful cycle</dt>
-          <dd>{formatTimestamp(dashboard.lifecycle.last_success_at)}</dd>
-        </div>
-        <div>
-          <dt>Last failed cycle</dt>
-          <dd>
-            {formatTimestamp(dashboard.lifecycle.last_failed_at ?? null)}
-            {#if dashboard.lifecycle.last_failed_error || dashboard.lifecycle.last_error}
-              · <code>
-                {dashboard.lifecycle.last_failed_error ??
-                  dashboard.lifecycle.last_error}
-              </code>
-            {/if}
-          </dd>
-        </div>
-        <div>
-          <dt>Next scheduled cycle</dt>
-          <dd>
-            {formatTimestamp(dashboard.lifecycle.next_cycle_at)}
-            {#if dashboard.lifecycle.next_run_seconds != null}
-              (in {Math.ceil(dashboard.lifecycle.next_run_seconds)}s)
-            {/if}
-            {#if dashboard.lifecycle.delay_reason}
-              · {dashboard.lifecycle.delay_reason}
-            {/if}
-          </dd>
-        </div>
-        <div>
-          <dt>Inbound webhook</dt>
-          <dd>
-            {dashboard.lifecycle.webhook_verified
-              ? 'Verified'
-              : 'Fallback polling'}
-            · last received:
-            {formatTimestamp(dashboard.lifecycle.webhook_last_received ?? null)}
-          </dd>
-        </div>
-        <div>
-          <dt>Queue totals</dt>
-          <dd>
-            queued {dashboard.queue_counts.queued ?? 0} · running
-            {dashboard.queue_counts.running ?? 0} · completed
-            {dashboard.queue_counts.completed ?? 0} · review
-            {dashboard.queue_counts.review ?? 0} · failed
-            {dashboard.queue_counts.failed ?? 0}
-          </dd>
-        </div>
-      </dl>
-      {#if dashboard.integrations}
-        <h3>Integrations (configured vs verified)</h3>
-        <dl class="meta-grid">
-          {#each Object.entries(dashboard.integrations) as [name, info] (name)}
-            <div>
-              <dt>{name}</dt>
-              <dd>
-                {info.configured ? 'Configured' : 'Not configured'} ·
-                <strong>
-                  {info.verified ? 'Verified' : 'Unverified'}
-                </strong>
-                {#if info.identity_status}
-                  · identity: <code>{info.identity_status}</code>
-                {/if}
-                {#if info.last_tested_at}
-                  · tested {formatTimestamp(info.last_tested_at)}
-                {/if}
-              </dd>
-            </div>
-          {/each}
-        </dl>
-      {/if}
-      {#if dashboard.modules}
-        <h3>Modules</h3>
-        <div class="badges">
-          {#each Object.entries(dashboard.modules) as [mod, info] (mod)}
-            <span class="badge">
-              {mod}: {info.status}
-            </span>
-          {/each}
-        </div>
-      {/if}
-      <dl class="meta-grid">
-        <div>
-          <dt>Kapowarr deliveries</dt>
-          <dd>
-            {dashboard.adapters.kapowarr.enabled ? 'Enabled' : 'Disabled'} · eligible
-            {dashboard.adapters.kapowarr.eligible}, accepted
-            {dashboard.adapters.kapowarr.accepted}, failed
-            {dashboard.adapters.kapowarr.failed}
-          </dd>
-        </div>
-        <div>
-          <dt>Kavita deliveries</dt>
-          <dd>
-            {dashboard.adapters.kavita.enabled ? 'Enabled' : 'Disabled'} · eligible
-            {dashboard.adapters.kavita.eligible}, accepted
-            {dashboard.adapters.kavita.accepted}, failed
-            {dashboard.adapters.kavita.failed}
-          </dd>
-        </div>
-      </dl>
-      {#if Object.keys(dashboard.per_library_totals).length > 0}
-        <h3>Per-library totals</h3>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Library</th>
-                <th>Settling</th>
-                <th>Unmapped</th>
-                <th>Review</th>
-                <th>Unchanged</th>
-                <th>Proposed</th>
-                <th>Written</th>
-                <th>Converted</th>
-                <th>Failed</th>
-              </tr>
-            </thead>
-            <tbody>
-              {#each Object.entries(dashboard.per_library_totals) as [lib, counts] (lib)}
-                <tr>
-                  <td><code>{lib}</code></td>
-                  <td>{counts.settling}</td>
-                  <td>{counts.unmapped}</td>
-                  <td>{counts.review}</td>
-                  <td>{counts.unchanged}</td>
-                  <td>{counts.proposed}</td>
-                  <td>{counts.written}</td>
-                  <td>{counts.converted}</td>
-                  <td>{counts.failed}</td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
-      {/if}
-    </section>
-
     <section aria-labelledby="jobs-title">
       <h2 id="jobs-title">Jobs &amp; review queue</h2>
       <div class="filters">
@@ -720,32 +505,9 @@
     font-family: system-ui, sans-serif;
   }
   main {
-    max-width: 68rem;
+    max-width: 72rem;
     margin: 0 auto;
     padding: 1.5rem 1.25rem 4rem;
-  }
-  header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 1rem;
-    padding-bottom: 1rem;
-    border-bottom: 1px solid #2d3048;
-  }
-  nav {
-    display: flex;
-    gap: 1.25rem;
-    align-items: center;
-  }
-  nav a {
-    color: #b6b8cb;
-    text-decoration: none;
-    font-weight: 650;
-  }
-  nav a[aria-current='page'],
-  nav a:first-child {
-    color: #ffd477;
   }
   section {
     background: #191c31;
@@ -763,41 +525,6 @@
     align-items: center;
     flex-wrap: wrap;
     gap: 0.75rem;
-  }
-  .badges {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.5rem;
-    margin: 0.75rem 0 1rem;
-  }
-  .badge {
-    padding: 0.3rem 0.65rem;
-    border-radius: 999px;
-    border: 1px solid #555978;
-    background: #232744;
-    font-size: 0.8rem;
-    font-weight: 700;
-  }
-  .badge[data-mode='write'] {
-    border-color: #ffd477;
-    color: #ffd477;
-  }
-  .badge[data-healthy='no'] {
-    border-color: #ff887b;
-    color: #ff887b;
-  }
-  .meta-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
-    gap: 0.75rem;
-    margin: 0;
-  }
-  dt {
-    color: #9da0b7;
-    font-size: 0.8rem;
-  }
-  dd {
-    margin: 0.2rem 0 0;
   }
   .filters {
     display: flex;

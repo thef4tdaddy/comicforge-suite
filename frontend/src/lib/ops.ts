@@ -87,6 +87,7 @@ export type DashboardData = {
   mode: 'preview' | 'write';
   convert_cbr: boolean;
   remove_cbr_source: boolean;
+  retention?: { last_run?: { status: string } | null };
   retention_mode: 'off' | 'preview' | 'write';
   discord_enabled: boolean;
   disabled_reasons?: string[];
