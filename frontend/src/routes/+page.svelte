@@ -21,9 +21,10 @@
     type BackendStatus,
   } from '../lib/backend';
   import {
+    createNextRunTicker,
     formatArchivePlanningActivity,
     formatCyclePhase,
-    formatNextRun,
+    formatLatestJob,
     formatTimestamp,
     opsRequest,
     type DashboardData,
@@ -52,10 +53,20 @@
   const archiveActivity = $derived(
     formatArchivePlanningActivity(dashboard?.lifecycle.cycle_progress),
   );
+  const latestJobs = $derived(
+    (dashboard?.recent_jobs ?? []).slice(0, 8).map((job) => ({
+      id: job.id,
+      ...formatLatestJob(job),
+    })),
+  );
   let busy = $state(false);
   let notice = $state('');
+  let nextRunLabel = $state('');
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let destroyed = false;
+  const nextRunTicker = createNextRunTicker((label) => {
+    nextRunLabel = label;
+  });
 
   function stopPolling() {
     if (pollTimer !== null) {
@@ -119,6 +130,7 @@
         return;
       }
       dashboard = dash;
+      nextRunTicker.update(dash.lifecycle);
       schedulePoll();
     } catch {
       if (
@@ -130,6 +142,7 @@
       }
       if (!silent) {
         dashboard = null;
+        nextRunTicker.update(null);
         notice =
           'Could not unlock dashboard. Check the local admin token and backend.';
       } else {
@@ -172,6 +185,7 @@
   onDestroy(() => {
     destroyed = true;
     stopPolling();
+    nextRunTicker.stop();
   });
 </script>
 
@@ -365,7 +379,7 @@
           </div>
           <div>
             <dt>Next run</dt>
-            <dd>{formatNextRun(dashboard.lifecycle)}</dd>
+            <dd>{nextRunLabel}</dd>
           </div>
           <div>
             <dt>Last success</dt>
@@ -566,20 +580,44 @@
     {/if}
 
     <section class="panel surface" aria-labelledby="activity-heading">
-      <p class="eyebrow">RECENT ACTIVITY</p>
-      <h2 id="activity-heading">Latest jobs</h2>
-      {#if dashboard.recent_jobs.length === 0}
+      <div class="panel-header">
+        <div>
+          <p class="eyebrow">RECENT ACTIVITY</p>
+          <h2 id="activity-heading">Latest jobs</h2>
+        </div>
+        <a class="action-link" href={resolve('/operations')}>
+          View details in Diagnostics
+        </a>
+      </div>
+      {#if latestJobs.length === 0}
         <p class="status-detail">No jobs recorded yet.</p>
       {:else}
         <ul class="activity-list">
-          {#each dashboard.recent_jobs.slice(0, 8) as job (job.id)}
+          {#each latestJobs as job (job.id)}
             <li>
-              <span class="pill">{job.status}</span>
-              <code>{job.relative_path}</code>
-              <span class="muted">{job.kind} ({job.mode})</span>
-              {#if job.error}
-                <span class="muted">· {job.error}</span>
-              {/if}
+              <span class="activity-title">{job.title}</span>
+              <span class="activity-meta">
+                <span
+                  class={[
+                    'pill',
+                    {
+                      ok: job.tone === 'ok',
+                      warn: job.tone === 'warn',
+                      err: job.tone === 'err',
+                    },
+                  ]}
+                >
+                  {job.outcome}
+                </span>
+                {#if job.relativeTime}
+                  <time
+                    class="muted activity-time"
+                    title={job.timestampTitle ?? undefined}
+                  >
+                    {job.relativeTime}
+                  </time>
+                {/if}
+              </span>
             </li>
           {/each}
         </ul>
@@ -810,20 +848,55 @@
     color: #ffd477;
   }
 
+  .pill.err {
+    border-color: rgb(255 136 123 / 50%);
+    color: #ff887b;
+  }
+
   .activity-list {
     display: flex;
     flex-direction: column;
-    gap: 0.5rem;
+    gap: 0.65rem;
     padding: 0;
     margin: 0.85rem 0 0;
     list-style: none;
   }
 
   .activity-list li {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.5rem;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    column-gap: 0.85rem;
+    row-gap: 0.2rem;
+    padding-top: 0.65rem;
+    border-top: 1px solid rgb(255 255 255 / 7%);
     font-size: 0.88rem;
+  }
+
+  .activity-list li:first-child {
+    padding-top: 0;
+    border-top: 0;
+  }
+
+  .activity-title {
+    min-width: 0;
+    font-weight: 600;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+
+  .activity-meta {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 0.2rem;
+    flex-shrink: 0;
+    text-align: right;
+    white-space: nowrap;
+  }
+
+  .activity-time {
+    font-size: 0.78rem;
+    line-height: 1.2;
   }
 </style>

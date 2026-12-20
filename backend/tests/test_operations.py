@@ -289,3 +289,37 @@ def test_ops_metadata_rollback_and_review_retry_safety(tmp_path):
     assert retry_resp.status_code == 200
     assert retry_resp.json()["reconcile_queued"] is True
     assert ops.jobs.get(recoverable.id).status == "cancelled"
+
+
+def test_public_job_exposes_title_issue_and_timestamps(tmp_path):
+    root = tmp_path / "comics"
+    book = root / "Saga (2012)" / "Saga 001 (2012).cbz"
+    make_cbz(book)
+    state = tmp_path / "state"
+    app = create_app(state_directory=state)
+    ops = app.state.get_ops()
+    ops.jobs.register_library("comics", root)
+    ops.jobs.scan_library("comics", settle=0)
+
+    preview_job = ops.jobs.enqueue(
+        "comics",
+        "Saga (2012)/Saga 001 (2012).cbz",
+        "forgetag.reconcile_preview",
+        {"volume": {"title": "Saga"}, "issue": {"issue_number": "1"}},
+    )
+    fallback_job = ops.jobs.enqueue(
+        "comics",
+        "Saga (2012)/Saga 001 (2012).cbz",
+        "forgetag.rollback",
+        {},
+    )
+
+    by_id = {item["id"]: item for item in ops.list_jobs()}
+    assert by_id[preview_job.id]["title"] == "Saga"
+    assert by_id[preview_job.id]["issue_number"] == "1"
+    assert isinstance(by_id[preview_job.id]["created_at"], float)
+    assert isinstance(by_id[preview_job.id]["updated_at"], float)
+
+    assert by_id[fallback_job.id]["title"] is None
+    assert by_id[fallback_job.id]["issue_number"] is None
+    assert isinstance(by_id[fallback_job.id]["created_at"], float)
