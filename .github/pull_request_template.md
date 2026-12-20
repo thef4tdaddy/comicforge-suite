@@ -1,20 +1,26 @@
 ## Summary
 
-What changes does this pull request introduce, and why?
-
 ## Related issues
+Refs # (do not auto-close without authorization)
 
-Link any related issues (for example, `Closes #123`).
+## Acceptance criteria and implementation evidence
+| Requirement | Change / evidence | Status |
+| --- | --- | --- |
+| | | |
 
 ## Verification
+- Targeted checks actually run:
+- Required CI checks / final commit:
+- Blocked or pending checks:
 
-Describe how the changes were tested. Note any tests that could not be run.
+## Risks and compatibility
+Describe state migrations, archive safety, credentials, rollback, deployment impact and remaining limitations as applicable.
 
 ## Checklist
+- [ ] Scope and actual diff reviewed; no unrelated changes.
+- [ ] Regression tests and documentation updated where applicable.
+- [ ] No secrets or private data; safe defaults and existing state preserved.
+- [ ] Required CI checks pass on final head (leave unchecked while pending).
+- [ ] Remaining limitations disclosed; maintainer review pending.
 
-- [ ] I reviewed the changes and kept the scope focused.
-- [ ] I added or updated tests and documentation where applicable.
-- [ ] I checked for credentials, private configuration, and sensitive data.
-- [ ] I considered archive integrity, metadata preservation, and backward compatibility where relevant.
-
-Target `develop` for routine development and `main` for release promotion or approved hotfixes.
+Routine application PRs target develop; default-branch repository maintenance targets main. No release or deployment authorization is implied.

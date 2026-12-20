@@ -1,0 +1,28 @@
+name: Technical debt or refactor
+description: Improve architecture, maintainability or infrastructure without unrelated feature work
+title: "[Refactor] "
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Current problem and evidence
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Proposed scope and non-goals
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria and compatibility
+      description: Include preserved behavior, migration risks and regression coverage.
+    validations:
+      required: true
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: Dependencies and rollout constraints
