@@ -195,8 +195,8 @@
     busy = true;
     try {
       await opsRequest(token, `/jobs/${id}/retry`, 'POST');
+      await fetchOperations(true);
       notice = 'Stale job cleared and fresh reconciliation queued.';
-      await refreshAll();
     } catch {
       notice =
         'Job cannot be blindly replayed (uncertain publication or ineligible).';
@@ -210,9 +210,9 @@
     try {
       await opsRequest(token, `/jobs/${id}/rollback?confirm=true`, 'POST');
       pendingRollbackId = null;
+      await fetchOperations(true);
       notice =
         'Metadata-only rollback queued (restores ComicInfo.xml bytes only, not original archive bytes).';
-      await refreshAll();
     } catch {
       notice =
         'Metadata rollback rejected (requires write mode and unchanged settled CBZ).';
@@ -569,6 +569,43 @@
                     {/if}
                     {#if job.rollback_eligible}
                       {#if pendingRollbackId === job.id}
+                        <div class="rollback-details">
+                          <strong>Review metadata rollback</strong>
+                          <p>
+                            Restores ComicInfo.xml only. It cannot restore the
+                            original archive bytes or removed CBR files.
+                          </p>
+                          <dl>
+                            <dt>Source</dt>
+                            <dd>{job.library_id}/{job.relative_path}</dd>
+                            <dt>Write settings revision</dt>
+                            <dd>{job.settings_revision ?? 'Unavailable'}</dd>
+                            <dt>Changed fields</dt>
+                            <dd>
+                              {Array.isArray(job.result?.changed_fields)
+                                ? job.result.changed_fields.join(', ')
+                                : 'Unavailable for this write'}
+                            </dd>
+                            <dt>Expected archive SHA-256</dt>
+                            <dd>
+                              <code>
+                                {String(job.result?.sha256 ?? 'Unavailable')}
+                              </code>
+                            </dd>
+                            <dt>Metadata backup</dt>
+                            <dd>
+                              {String(job.result?.backup ?? 'Unavailable')}
+                            </dd>
+                            <dt>Backup SHA-256</dt>
+                            <dd>
+                              <code>
+                                {String(
+                                  job.result?.backup_sha256 ?? 'Unavailable',
+                                )}
+                              </code>
+                            </dd>
+                          </dl>
+                        </div>
                         <button
                           class="primary"
                           disabled={busy}
@@ -847,6 +884,11 @@
     display: flex;
     gap: 0.5rem;
     flex-wrap: wrap;
+  }
+  .rollback-details {
+    flex-basis: 100%;
+    overflow-wrap: anywhere;
+    min-width: 12rem;
   }
   .table-wrap {
     overflow-x: auto;
