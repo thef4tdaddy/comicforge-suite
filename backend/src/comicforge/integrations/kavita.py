@@ -26,6 +26,65 @@ class KavitaError(RuntimeError):
         self.retryable = retryable
 
 
+class KavitaLibraryResolutionError(KavitaError):
+    """Raised when a Kavita library cannot be unambiguously resolved for a root path."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message, retryable=False)
+        self.reason = reason
+
+
+def _normalize_posix_root(path: str | Path) -> str:
+    text = str(path).strip().replace("\\", "/")
+    if not text or not text.startswith("/") or ".." in Path(text).parts:
+        raise ValueError("Kavita comics root must be absolute")
+    normalized = text.rstrip("/")
+    return normalized or "/"
+
+
+def _normalize_issue_number(value: Any) -> tuple[float | None, str | None]:
+    if isinstance(value, bool) or value is None:
+        return None, None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        if num != num:  # NaN
+            return None, None
+        return num, str(int(num)) if num.is_integer() else str(num)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None, None
+        stripped = text.lstrip("#").strip()
+        try:
+            num = float(stripped)
+            if num == num:
+                return num, str(int(num)) if num.is_integer() else str(num)
+        except ValueError:
+            pass
+        return None, stripped.casefold()
+    return None, None
+
+
+def _chapter_matches_issue(chapter: dict[str, Any], expected_issue: str) -> bool:
+    exp_num, exp_text = _normalize_issue_number(expected_issue)
+    if exp_text is None:
+        return False
+    for key in ("number", "range"):
+        ch_num, ch_text = _normalize_issue_number(chapter.get(key))
+        if exp_num is not None and ch_num is not None and ch_num == exp_num:
+            return True
+        if ch_text is not None and ch_text == exp_text:
+            return True
+    min_num, _ = _normalize_issue_number(chapter.get("minNumber"))
+    max_num, _ = _normalize_issue_number(chapter.get("maxNumber"))
+    if exp_num is not None and min_num is not None:
+        if max_num is not None and min_num <= exp_num <= max_num:
+            return True
+        if max_num is None and min_num == exp_num:
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class ScanRequest:
     """A Kavita scan was accepted; acceptance does not indicate completion."""
@@ -257,6 +316,107 @@ class KavitaClient:
                 retryable=status in (408, 429) or status >= 500,
             )
         return ScanRequest(http_status=status)
+
+    def resolve_library_id(self, kavita_comics_root: str | Path) -> int:
+        """Resolve a single unambiguous Kavita library ID matching kavita_comics_root."""
+        target = _normalize_posix_root(kavita_comics_root)
+        data = self.libraries()
+        if not isinstance(data, list):
+            raise KavitaError("Invalid Kavita libraries response")
+        matches: list[int] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            lib_id = item.get("id")
+            if type(lib_id) is not int or lib_id <= 0:
+                continue
+            folders = item.get("folders")
+            if not isinstance(folders, list):
+                continue
+            for folder in folders:
+                if not isinstance(folder, str):
+                    continue
+                try:
+                    normalized = _normalize_posix_root(folder)
+                except ValueError:
+                    continue
+                if normalized == target:
+                    matches.append(lib_id)
+                    break
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise KavitaLibraryResolutionError(
+                "kavita_library_ambiguous",
+                "Multiple Kavita libraries match the configured comics root",
+            )
+        raise KavitaLibraryResolutionError(
+            "kavita_library_not_found",
+            "No Kavita library matches the configured comics root",
+        )
+
+    def request_library_scan(self, library_id: int, *, force: bool = False) -> ScanRequest:
+        """Request a scan of one unambiguously resolved Kavita library."""
+        if type(library_id) is not int or library_id <= 0:
+            raise ValueError("Kavita library ID must be a positive integer")
+        force_param = "true" if force else "false"
+        _, _, status = self._send(
+            f"Library/scan?libraryId={library_id}&force={force_param}",
+            method="POST",
+            authenticate_header=True,
+        )
+        if status not in (200, 202, 204):
+            raise KavitaError(
+                f"Kavita library scan request was not accepted (HTTP {status})",
+                http_status=status,
+                retryable=status in (408, 429) or status >= 500,
+            )
+        return ScanRequest(http_status=status)
+
+    def has_series_issue(
+        self,
+        expected_series: str,
+        expected_issue: str | None = None,
+        *,
+        library_id: int | None = None,
+    ) -> bool:
+        """Check read-only Kavita series/volumes API for the expected tagged series and issue."""
+        target_series = expected_series.strip().casefold()
+        if not target_series:
+            raise ValueError("Expected series name is required")
+        matched_ids: list[int] = []
+        for series in self.paged("Series/all-v2", {"statements": []}):
+            if not isinstance(series, dict):
+                continue
+            if library_id is not None:
+                series_lib = series.get("libraryId")
+                if series_lib is not None and series_lib != library_id:
+                    continue
+            name = series.get("name")
+            if isinstance(name, str) and name.strip().casefold() == target_series:
+                series_id = series.get("id")
+                if type(series_id) is int and series_id > 0:
+                    matched_ids.append(series_id)
+        if not matched_ids:
+            return False
+        if expected_issue is None or not str(expected_issue).strip():
+            return True
+        for series_id in matched_ids:
+            volumes, _ = self._request(f"Series/volumes?seriesId={series_id}")
+            if not isinstance(volumes, list):
+                raise KavitaError("Invalid volumes")
+            for volume in volumes:
+                if not isinstance(volume, dict):
+                    continue
+                chapters = volume.get("chapters")
+                if not isinstance(chapters, list):
+                    continue
+                for chapter in chapters:
+                    if isinstance(chapter, dict) and _chapter_matches_issue(
+                        chapter, str(expected_issue)
+                    ):
+                        return True
+        return False
 
     def paged(self, route: str, body: dict[str, Any] | None = None) -> list[Any]:
         results: list[Any] = []
