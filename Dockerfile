@@ -16,7 +16,9 @@ RUN python -m pip wheel --no-cache-dir --wheel-dir /wheels ".[conversion]"
 
 FROM python:3.13-slim-bookworm@sha256:e7eb637a371cde6969075753238611dfda78dc9eeea4b5790708ebf4f1addee7 AS runtime
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
+ARG COMICFORGE_DEFAULT_LOG_LEVEL=INFO
+ENV COMICFORGE_LOG_LEVEL=${COMICFORGE_DEFAULT_LOG_LEVEL} \
+    PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     COMICFORGE_STATE_DIR=/config/core
 

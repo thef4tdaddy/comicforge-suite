@@ -51,6 +51,8 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
+          build-args: |
+            COMICFORGE_DEFAULT_LOG_LEVEL=DEBUG
           push: true
           tags: |
             ghcr.io/${{ github.repository }}:preview

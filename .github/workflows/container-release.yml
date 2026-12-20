@@ -67,5 +67,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
+          build-args: |
+            COMICFORGE_DEFAULT_LOG_LEVEL=INFO
           push: true
           tags: ${{ steps.release.outputs.tags }}
