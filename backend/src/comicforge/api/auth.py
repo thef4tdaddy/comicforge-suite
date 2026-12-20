@@ -7,6 +7,7 @@ import sqlite3
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
+from itsdangerous import BadSignature, URLSafeSerializer
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from comicforge.core.admin_auth import REMEMBER_SECONDS, AdminAuth, RateLimited
@@ -25,8 +26,27 @@ def _browser_action(request: Request) -> None:
         raise HTTPException(403, "Missing same-origin action header")
 
 
+def _cookie_serializer(request: Request) -> URLSafeSerializer:
+    return URLSafeSerializer(request.app.state.config.secret_key, salt="comicforge-session-cookie")
+
+
+def _encode_session_cookie(request: Request, session: str) -> str:
+    return _cookie_serializer(request).dumps(session)
+
+
+def _decode_session_cookie(request: Request) -> str:
+    token = request.cookies.get(_COOKIE, "")
+    if not token:
+        return ""
+    try:
+        value = _cookie_serializer(request).loads(token)
+    except (BadSignature, ValueError, TypeError):
+        return ""
+    return value if isinstance(value, str) else ""
+
+
 def _session(request: Request) -> str:
-    secret = request.cookies.get(_COOKIE, "")
+    secret = _decode_session_cookie(request)
     if not _auth(request).session(secret):
         raise HTTPException(401, "Sign in required")
     return secret
@@ -88,7 +108,7 @@ def _session_response(request: Request, session: str, remember: bool) -> JSONRes
     result = _response({"authenticated": True})
     result.set_cookie(
         _COOKIE,
-        session,
+        _encode_session_cookie(request, session),
         httponly=True,
         secure=request.url.scheme == "https",
         samesite="strict",
@@ -117,7 +137,7 @@ def admin_auth_router() -> APIRouter:
     def status(request: Request):
         auth = _auth(request)
         username = auth.account()
-        signed_in = auth.session(request.cookies.get(_COOKIE, ""))
+        signed_in = auth.session(_decode_session_cookie(request))
         return _response(
             {
                 "enrolled": username is not None,
@@ -145,7 +165,7 @@ def admin_auth_router() -> APIRouter:
     @router.post("/logout")
     def logout(request: Request):
         _browser_action(request)
-        _auth(request).logout(request.cookies.get(_COOKIE, ""))
+        _auth(request).logout(_decode_session_cookie(request))
         response = _response({"authenticated": False})
         response.delete_cookie(
             _COOKIE, httponly=True, secure=request.url.scheme == "https", samesite="strict"
