@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 import zipfile
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -13,14 +15,23 @@ from typing import Any, Literal
 from comicforge.core import scheduling
 from comicforge.core.jobs import Job, JobContext, JobOutcome, JobStore, ReviewJob
 from comicforge.core.settings import SettingsStore
-from comicforge.integrations.kapowarr import KapowarrClient
+from comicforge.integrations.kapowarr import KapowarrAPIError, KapowarrClient
 from comicforge.modules.optimize.cbr import plan_conversion
 from comicforge.modules.tag.planner import desired_tags, plan
 
 JOB_KIND = "forgetag.preview"
-MAX_VOLUMES = 100
-MAX_FILES = 10_000
+DEFAULT_BATCH_SIZE = 50
+DEFAULT_FETCH_RETRIES = 2
+DEFAULT_RETRY_BACKOFF_SECONDS = 0.25
 _SCHEMA_VERSION = 1
+
+
+class _SnapshotError(RuntimeError):
+    """Sanitized snapshot fetch/validation failure reason."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -41,6 +52,7 @@ class ReconciliationReport:
     outcomes: tuple[ReconciliationOutcome, ...]
     affected_folders: tuple[str, ...] = ()
     volume_ids: tuple[int, ...] = ()
+    batches_processed: int = 0
 
 
 @dataclass(frozen=True)
@@ -108,16 +120,25 @@ class KapowarrReconciler:
         settings: SettingsStore,
         client: KapowarrClient | None = None,
         *,
-        max_volumes: int = MAX_VOLUMES,
-        max_files: int = MAX_FILES,
+        max_volumes: int | None = None,
+        max_files: int | None = None,
+        batch_size: int = DEFAULT_BATCH_SIZE,
+        fetch_retries: int = DEFAULT_FETCH_RETRIES,
+        retry_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         if settings.jobs.path != jobs.path:
             raise ValueError("Reconciliation must use the shared Core database")
         if (
-            type(max_volumes) is not int
-            or not 1 <= max_volumes <= MAX_VOLUMES
-            or type(max_files) is not int
-            or not 1 <= max_files <= MAX_FILES
+            (max_volumes is not None and (type(max_volumes) is not int or max_volumes < 1))
+            or (max_files is not None and (type(max_files) is not int or max_files < 1))
+            or type(batch_size) is not int
+            or batch_size < 1
+            or type(fetch_retries) is not int
+            or fetch_retries < 0
+            or isinstance(retry_backoff_seconds, bool)
+            or not isinstance(retry_backoff_seconds, (int, float))
+            or retry_backoff_seconds < 0
         ):
             raise ValueError("Invalid reconciliation bounds")
         self.jobs = jobs
@@ -125,6 +146,11 @@ class KapowarrReconciler:
         self.client = client
         self.max_volumes = max_volumes
         self.max_files = max_files
+        self.batch_size = batch_size
+        self.fetch_retries = fetch_retries
+        self.retry_backoff_seconds = float(retry_backoff_seconds)
+        self._sleep = sleep
+        self._record_buffer: list[tuple[Any, ...]] | None = None
         with jobs._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute(
@@ -167,7 +193,12 @@ class KapowarrReconciler:
             ):
                 raise ValueError("Unknown ForgeTag reconciliation schema")
 
-    def reconcile(self) -> ReconciliationReport:
+    def reconcile(
+        self,
+        *,
+        stopping: Callable[[], bool] | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> ReconciliationReport:
         settings_snapshot = self.settings.snapshot()
         config = settings_snapshot["settings"]
         kapowarr = config["kapowarr"]
@@ -183,7 +214,14 @@ class KapowarrReconciler:
             client = KapowarrClient(kapowarr["url"], key)
 
         try:
-            volumes = self._fetch_snapshot(client)
+            volumes, batches_processed = self._fetch_snapshot(
+                client, stopping=stopping, on_progress=on_progress
+            )
+        except _SnapshotError as error:
+            self._record_run("failed", error.reason)
+            return ReconciliationReport(
+                "failed", (ReconciliationOutcome("failed", reason=error.reason),)
+            )
         except Exception:
             self._record_run("failed", "kapowarr_snapshot_failed")
             return ReconciliationReport(
@@ -198,16 +236,24 @@ class KapowarrReconciler:
                 "failed",
                 (ReconciliationOutcome("failed", reason="library_configuration_invalid"),),
                 volume_ids=tuple(volume["id"] for volume in volumes),
+                batches_processed=batches_processed,
             )
 
         try:
-            return self._process_snapshot(settings_snapshot, config, volumes, libraries)
+            return self._process_snapshot(
+                settings_snapshot,
+                config,
+                volumes,
+                libraries,
+                batches_processed=batches_processed,
+            )
         except Exception:
             self._record_run("failed", "reconciliation_failed")
             return ReconciliationReport(
                 "failed",
                 (ReconciliationOutcome("failed", reason="reconciliation_failed"),),
                 volume_ids=tuple(volume["id"] for volume in volumes),
+                batches_processed=batches_processed,
             )
 
     def run_one(self) -> Job | None:
@@ -221,74 +267,120 @@ class KapowarrReconciler:
             self._update_job_result(result)
         return result
 
-    def _fetch_snapshot(self, client: KapowarrClient) -> list[dict[str, Any]]:
-        identifiers = client.list_volumes()
-        if not isinstance(identifiers, list) or len(identifiers) > self.max_volumes:
-            raise ValueError("Kapowarr volume snapshot exceeds limit")
-        volume_ids = []
+    def _fetch_with_retry(
+        self,
+        operation: Callable[[], Any],
+        *,
+        stopping: Callable[[], bool] | None,
+        failure_reason: str,
+    ) -> Any:
+        for attempt in range(self.fetch_retries + 1):
+            if stopping is not None and stopping():
+                raise _SnapshotError("kapowarr_snapshot_cancelled")
+            try:
+                return operation()
+            except KapowarrAPIError:
+                if attempt >= self.fetch_retries:
+                    raise _SnapshotError(failure_reason) from None
+                delay = self.retry_backoff_seconds * (2**attempt)
+                if delay > 0:
+                    self._sleep(delay)
+                if stopping is not None and stopping():
+                    raise _SnapshotError("kapowarr_snapshot_cancelled")
+
+    def _fetch_snapshot(
+        self,
+        client: KapowarrClient,
+        *,
+        stopping: Callable[[], bool] | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        identifiers = self._fetch_with_retry(
+            client.list_volumes,
+            stopping=stopping,
+            failure_reason="kapowarr_volume_fetch_failed",
+        )
+        if not isinstance(identifiers, list):
+            raise _SnapshotError("kapowarr_snapshot_invalid")
+        if self.max_volumes is not None and len(identifiers) > self.max_volumes:
+            raise _SnapshotError("kapowarr_snapshot_limit_exceeded")
+        volume_ids: list[int] = []
+        seen_volume_ids: set[int] = set()
         for item in identifiers:
             volume_id = _positive_id(item.get("id")) if isinstance(item, dict) else None
-            if volume_id is None or volume_id in volume_ids:
-                raise ValueError("Invalid Kapowarr volume snapshot")
+            if volume_id is None or volume_id in seen_volume_ids:
+                raise _SnapshotError("kapowarr_snapshot_invalid")
+            seen_volume_ids.add(volume_id)
             volume_ids.append(volume_id)
 
-        volumes = []
-        issue_ids: set[int] = set()
-        file_ids: set[int] = set()
+        total_volumes = len(volume_ids)
+        volumes: list[dict[str, Any]] = []
         file_count = 0
-        for volume_id in volume_ids:
-            volume = client.get_volume(volume_id)
-            if (
-                not isinstance(volume, dict)
-                or _positive_id(volume.get("id")) != volume_id
-                or not isinstance(volume.get("issues"), list)
-            ):
-                raise ValueError("Incomplete Kapowarr volume snapshot")
-            issues = []
-            for issue in volume["issues"]:
-                if not isinstance(issue, dict) or "issue_number" not in issue:
-                    raise ValueError("Incomplete Kapowarr issue snapshot")
-                if not isinstance(issue.get("files"), list):
-                    raise ValueError("Incomplete Kapowarr file snapshot")
-                issue_id = _positive_id(issue.get("id"))
-                if issue_id is not None:
-                    if issue_id in issue_ids:
-                        raise ValueError("Ambiguous Kapowarr issue identity")
-                    issue_ids.add(issue_id)
-                files = []
-                for file in issue["files"]:
-                    file_count += 1
-                    if file_count > self.max_files:
-                        raise ValueError("Kapowarr file snapshot exceeds limit")
-                    if (
-                        not isinstance(file, dict)
-                        or not isinstance(file.get("filepath"), str)
-                        or not file["filepath"].strip()
-                    ):
-                        raise ValueError("Incomplete Kapowarr file snapshot")
-                    file_id = _positive_id(file.get("id"))
-                    if file_id is not None:
-                        if file_id in file_ids:
-                            raise ValueError("Ambiguous Kapowarr file identity")
-                        file_ids.add(file_id)
-                    files.append({"id": file_id, "filepath": file["filepath"]})
-                issues.append(
+        processed_volumes = 0
+        batches_processed = 0
+        if on_progress is not None:
+            on_progress(0, total_volumes)
+
+        for batch_start in range(0, total_volumes, self.batch_size):
+            if stopping is not None and stopping():
+                raise _SnapshotError("kapowarr_snapshot_cancelled")
+            batch = volume_ids[batch_start : batch_start + self.batch_size]
+            for volume_id in batch:
+                if stopping is not None and stopping():
+                    raise _SnapshotError("kapowarr_snapshot_cancelled")
+                volume = self._fetch_with_retry(
+                    lambda vid=volume_id: client.get_volume(vid),
+                    stopping=stopping,
+                    failure_reason="kapowarr_volume_fetch_failed",
+                )
+                if (
+                    not isinstance(volume, dict)
+                    or _positive_id(volume.get("id")) != volume_id
+                    or not isinstance(volume.get("issues"), list)
+                ):
+                    raise _SnapshotError("kapowarr_snapshot_invalid")
+                issues = []
+                for issue in volume["issues"]:
+                    if not isinstance(issue, dict) or "issue_number" not in issue:
+                        raise _SnapshotError("kapowarr_snapshot_invalid")
+                    if not isinstance(issue.get("files"), list):
+                        raise _SnapshotError("kapowarr_snapshot_invalid")
+                    issue_id = _positive_id(issue.get("id"))
+                    files = []
+                    for file in issue["files"]:
+                        file_count += 1
+                        if self.max_files is not None and file_count > self.max_files:
+                            raise _SnapshotError("kapowarr_snapshot_limit_exceeded")
+                        if (
+                            not isinstance(file, dict)
+                            or not isinstance(file.get("filepath"), str)
+                            or not file["filepath"].strip()
+                        ):
+                            raise _SnapshotError("kapowarr_snapshot_invalid")
+                        file_id = _positive_id(file.get("id"))
+                        files.append({"id": file_id, "filepath": file["filepath"]})
+                    issues.append(
+                        {
+                            "id": issue_id,
+                            "issue_number": issue["issue_number"],
+                            "files": files,
+                        }
+                    )
+                volumes.append(
                     {
-                        "id": issue_id,
-                        "issue_number": issue["issue_number"],
-                        "files": files,
+                        "id": volume_id,
+                        "title": volume.get("title"),
+                        "year": volume.get("year"),
+                        "comicvine_id": volume.get("comicvine_id"),
+                        "issues": issues,
                     }
                 )
-            volumes.append(
-                {
-                    "id": volume_id,
-                    "title": volume.get("title"),
-                    "year": volume.get("year"),
-                    "comicvine_id": volume.get("comicvine_id"),
-                    "issues": issues,
-                }
-            )
-        return volumes
+                processed_volumes += 1
+            batches_processed += 1
+            if on_progress is not None:
+                on_progress(processed_volumes, total_volumes)
+
+        return volumes, batches_processed
 
     def _libraries(self, configured: list[dict[str, Any]]) -> list[_Library]:
         if not isinstance(configured, list):
@@ -355,6 +447,29 @@ class KapowarrReconciler:
         config: dict[str, Any],
         volumes: list[dict[str, Any]],
         libraries: list[_Library],
+        *,
+        batches_processed: int = 0,
+    ) -> ReconciliationReport:
+        self._record_buffer = []
+        try:
+            return self._process_snapshot_body(
+                snapshot,
+                config,
+                volumes,
+                libraries,
+                batches_processed=batches_processed,
+            )
+        finally:
+            self._record_buffer = None
+
+    def _process_snapshot_body(
+        self,
+        snapshot: dict[str, Any],
+        config: dict[str, Any],
+        volumes: list[dict[str, Any]],
+        libraries: list[_Library],
+        *,
+        batches_processed: int = 0,
     ) -> ReconciliationReport:
         inventory = {
             library.id: {
@@ -369,6 +484,21 @@ class KapowarrReconciler:
         candidates: list[_Candidate] = []
         folders: set[str] = set()
         path_mapping_counts: dict[tuple[str, str], int] = {}
+
+        # Count file_id and issue_id occurrences across the entire snapshot so
+        # shared file IDs (e.g. collected editions/TPBs) and duplicate issue IDs
+        # are isolated into review without failing unrelated volumes.
+        file_id_counts: dict[int, int] = {}
+        issue_id_counts: dict[int, int] = {}
+        for volume in volumes:
+            for issue in volume["issues"]:
+                iid = issue["id"]
+                if iid is not None:
+                    issue_id_counts[iid] = issue_id_counts.get(iid, 0) + 1
+                for file in issue["files"]:
+                    fid = file["id"]
+                    if fid is not None:
+                        file_id_counts[fid] = file_id_counts.get(fid, 0) + 1
 
         for volume in volumes:
             for issue_index, issue in enumerate(volume["issues"]):
@@ -400,9 +530,14 @@ class KapowarrReconciler:
                         "issue_id": issue_id,
                         "file_id": file["id"],
                     }
+                    is_duplicate_id = (
+                        file["id"] is not None and file_id_counts.get(file["id"], 0) > 1
+                    ) or (issue_id is not None and issue_id_counts.get(issue_id, 0) > 1)
                     key = _mapping_key(
                         identity,
-                        (issue_index, file_index) if file["id"] is None else None,
+                        (volume["id"], issue_index, file_index)
+                        if (file["id"] is None or is_duplicate_id)
+                        else None,
                     )
                     if error:
                         self._record(
@@ -449,6 +584,37 @@ class KapowarrReconciler:
                 library, relative, file, identity, key = resolved[0]
                 if issue_id is None or file["id"] is None:
                     reason = "missing_confirmed_identity"
+                    self._record(
+                        key,
+                        library.id,
+                        relative,
+                        identity,
+                        None,
+                        None,
+                        "review",
+                        None,
+                        {"reason": reason},
+                    )
+                    outcomes.append(
+                        ReconciliationOutcome(
+                            "review",
+                            volume["id"],
+                            issue_id,
+                            file["id"],
+                            library.id,
+                            relative,
+                            reason=reason,
+                        )
+                    )
+                    continue
+                if file_id_counts.get(file["id"], 0) > 1 or issue_id_counts.get(issue_id, 0) > 1:
+                    reason = (
+                        "ambiguous_shared_file_id"
+                        if file_id_counts.get(file["id"], 0) > 1
+                        else "ambiguous_kapowarr_mapping"
+                    )
+                    path_key = (library.id, relative)
+                    path_mapping_counts[path_key] = path_mapping_counts.get(path_key, 0) + 1
                     self._record(
                         key,
                         library.id,
@@ -618,12 +784,14 @@ class KapowarrReconciler:
             )
             outcomes.append(self._candidate_outcome(candidate, status, reason, job.id))
 
+        self._flush_records()
         self._record_run("completed", None)
         return ReconciliationReport(
             "completed",
             tuple(outcomes),
             tuple(sorted(folders)),
             tuple(volume["id"] for volume in volumes),
+            batches_processed=batches_processed,
         )
 
     def _desired(self, candidate: _Candidate) -> tuple[dict[str, str] | None, str | None]:
@@ -786,6 +954,21 @@ class KapowarrReconciler:
         job_id: str | None,
         result: dict[str, Any] | None,
     ) -> None:
+        row = (
+            mapping_key,
+            library_id,
+            relative_path,
+            _encoded(identity),
+            _encoded(fingerprint) if fingerprint else None,
+            signature,
+            status,
+            job_id,
+            _encoded(result) if result else None,
+            self.jobs.clock(),
+        )
+        if self._record_buffer is not None:
+            self._record_buffer.append(row)
+            return
         with self.jobs._connect() as db:
             db.execute(
                 """INSERT INTO forgetag_reconciliation VALUES (?,?,?,?,?,?,?,?,?,?)
@@ -794,19 +977,23 @@ class KapowarrReconciler:
                 identity=excluded.identity,fingerprint=excluded.fingerprint,
                 signature=excluded.signature,status=excluded.status,job_id=excluded.job_id,
                 result=excluded.result,updated=excluded.updated""",
-                (
-                    mapping_key,
-                    library_id,
-                    relative_path,
-                    _encoded(identity),
-                    _encoded(fingerprint) if fingerprint else None,
-                    signature,
-                    status,
-                    job_id,
-                    _encoded(result) if result else None,
-                    self.jobs.clock(),
-                ),
+                row,
             )
+
+    def _flush_records(self) -> None:
+        if not self._record_buffer:
+            return
+        with self.jobs._connect() as db:
+            db.executemany(
+                """INSERT INTO forgetag_reconciliation VALUES (?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(mapping_key) DO UPDATE SET
+                library_id=excluded.library_id,relative_path=excluded.relative_path,
+                identity=excluded.identity,fingerprint=excluded.fingerprint,
+                signature=excluded.signature,status=excluded.status,job_id=excluded.job_id,
+                result=excluded.result,updated=excluded.updated""",
+                self._record_buffer,
+            )
+        self._record_buffer.clear()
 
     def _record_run(self, status: str, error: str | None) -> None:
         with self.jobs._connect() as db:

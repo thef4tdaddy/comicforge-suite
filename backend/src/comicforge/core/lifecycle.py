@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
+import logging
 import os
 import threading
 import time
@@ -35,6 +37,8 @@ _DEFAULT_STARTUP_GRACE_SECONDS = 30.0
 _DEFAULT_BUSY_GRACE_SECONDS = 600.0
 _MAX_PREVIEW_JOBS_PER_CYCLE = 100
 
+logger = logging.getLogger("comicforge.lifecycle")
+
 CycleStatus = Literal["idle", "running", "completed", "failed", "disabled"]
 
 
@@ -52,6 +56,8 @@ class CycleResult:
     error: str | None = None
     retention_status: str | None = None
     retention_error: str | None = None
+    volumes_processed: int = 0
+    batches_processed: int = 0
 
 
 class RuntimeLifecycle:
@@ -107,6 +113,7 @@ class RuntimeLifecycle:
 
         self._owner_lock = threading.Lock()
         self._cycle_lock = threading.Lock()
+        self._progress_lock = threading.Lock()
         self._wake_event = threading.Event()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -114,6 +121,12 @@ class RuntimeLifecycle:
         self._wake_reason: str | None = None
         self._started_once = False
         self._started_at: float | None = None
+        self._cycle_progress: dict[str, Any] = {
+            "phase": "idle",
+            "volumes_processed": 0,
+            "volumes_total": 0,
+            "batches_processed": 0,
+        }
 
         with self.jobs._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -255,11 +268,48 @@ class RuntimeLifecycle:
                 (now,),
             )
 
+    def _set_progress(
+        self,
+        *,
+        phase: str | None = None,
+        volumes_processed: int | None = None,
+        volumes_total: int | None = None,
+        batches_processed: int | None = None,
+    ) -> dict[str, Any]:
+        with self._progress_lock:
+            if phase is not None:
+                self._cycle_progress["phase"] = phase
+            if volumes_processed is not None:
+                self._cycle_progress["volumes_processed"] = volumes_processed
+            if volumes_total is not None:
+                self._cycle_progress["volumes_total"] = volumes_total
+            if batches_processed is not None:
+                self._cycle_progress["batches_processed"] = batches_processed
+            return dict(self._cycle_progress)
+
+    def _invoke_reconcile(
+        self,
+        reconciler: Any,
+        *,
+        stopping: Callable[[], bool],
+        on_progress: Callable[[int, int], None],
+    ) -> ReconciliationReport:
+        params = inspect.signature(reconciler.reconcile).parameters
+        has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs: dict[str, Any] = {}
+        if has_varkw or "stopping" in params:
+            kwargs["stopping"] = stopping
+        if has_varkw or "on_progress" in params:
+            kwargs["on_progress"] = on_progress
+        return reconciler.reconcile(**kwargs)
+
     def status(self) -> dict[str, Any]:
         """Return persisted runtime status, health, and stale indicators without secrets."""
         now = self._clock()
         with self.jobs._connect() as db:
             row = db.execute("SELECT * FROM runtime_lifecycle WHERE singleton=1").fetchone()
+        with self._progress_lock:
+            progress = dict(self._cycle_progress)
         is_running = self.running
         last_heartbeat = row["last_heartbeat"] if row else None
         last_status = row["last_status"] if row else "idle"
@@ -280,6 +330,7 @@ class RuntimeLifecycle:
             "next_cycle_at": row["next_cycle_at"] if row else None,
             "delay_reason": row["delay_reason"] if row else None,
             "webhook_verified": self.is_webhook_verified(),
+            "cycle_progress": progress,
         }
 
     def readiness(self) -> tuple[int, dict[str, Any]]:
@@ -402,6 +453,13 @@ class RuntimeLifecycle:
         with self._cycle_lock:
             self._wake_event.clear()
             started = self._clock()
+            self._set_progress(
+                phase="starting",
+                volumes_processed=0,
+                volumes_total=0,
+                batches_processed=0,
+            )
+            logger.info("Lifecycle cycle started", extra={"event": "cycle_start"})
             with self.jobs._connect() as db:
                 db.execute(
                     """UPDATE runtime_lifecycle
@@ -410,6 +468,8 @@ class RuntimeLifecycle:
                     (started, started),
                 )
 
+            reconcile_batches = 0
+            reconcile_volumes = 0
             try:
                 cycle = self.settings.cycle_snapshot()
                 config = cycle.settings
@@ -438,9 +498,42 @@ class RuntimeLifecycle:
                         delay_reason="disabled",
                     )
 
+                def _on_reconcile_progress(processed: int, total: int) -> None:
+                    nonlocal reconcile_batches, reconcile_volumes
+                    if processed > 0:
+                        reconcile_batches += 1
+                    reconcile_volumes = processed
+                    self._set_progress(
+                        phase="reconciling",
+                        volumes_processed=processed,
+                        volumes_total=total,
+                        batches_processed=reconcile_batches,
+                    )
+                    self.heartbeat()
+                    logger.info(
+                        "Reconciliation snapshot progress: %d/%d volumes (%d batches)",
+                        processed,
+                        total,
+                        reconcile_batches,
+                        extra={
+                            "event": "reconcile_progress",
+                            "volumes_processed": processed,
+                            "volumes_total": total,
+                            "batches_processed": reconcile_batches,
+                        },
+                    )
+
                 client = self._client_factory(kapowarr["url"], api_key)
                 reconciler = self._reconciler_factory(self.jobs, self.settings, client)
-                report = reconciler.reconcile()
+                report = self._invoke_reconcile(
+                    reconciler,
+                    stopping=self._stop_event.is_set,
+                    on_progress=_on_reconcile_progress,
+                )
+                volumes_processed = (
+                    len(report.volume_ids) if report.volume_ids else reconcile_volumes
+                )
+                batches_processed = report.batches_processed or reconcile_batches
 
                 mode: scheduling.Mode = (
                     "write" if config["processing_mode"] == "write" else "preview"
@@ -453,6 +546,8 @@ class RuntimeLifecycle:
                         if job is None:
                             break
                         jobs_run += 1
+                        if jobs_run % 25 == 0:
+                            self.heartbeat()
                         if job.status == "completed":
                             completed_previews.append(job)
 
@@ -549,7 +644,38 @@ class RuntimeLifecycle:
                     if self._retention_mappings_provider is not None:
                         ret_mappings = list(self._retention_mappings_provider())
                     else:
-                        mapping_res = self.retention.resolve_mappings(cycle=cycle, kapowarr=client)
+                        retention_batches = 0
+
+                        def _on_retention_progress(processed: int, total: int) -> None:
+                            nonlocal retention_batches
+                            if processed > 0:
+                                retention_batches += 1
+                            self._set_progress(
+                                phase="retention_snapshot",
+                                volumes_processed=processed,
+                                volumes_total=total,
+                                batches_processed=retention_batches,
+                            )
+                            self.heartbeat()
+                            logger.info(
+                                "Retention snapshot progress: %d/%d volumes (%d batches)",
+                                processed,
+                                total,
+                                retention_batches,
+                                extra={
+                                    "event": "retention_progress",
+                                    "volumes_processed": processed,
+                                    "volumes_total": total,
+                                    "batches_processed": retention_batches,
+                                },
+                            )
+
+                        mapping_res = self.retention.resolve_mappings(
+                            cycle=cycle,
+                            kapowarr=client,
+                            stopping=self._stop_event.is_set,
+                            on_progress=_on_retention_progress,
+                        )
                         if mapping_res.status != "completed":
                             mapping_failed = True
                             retention_status = "failed"
@@ -671,6 +797,8 @@ class RuntimeLifecycle:
                         error=error,
                         retention_status=retention_status,
                         retention_error=retention_error,
+                        volumes_processed=volumes_processed,
+                        batches_processed=batches_processed,
                     )
                 if report.status == "disabled":
                     return self._finish_cycle(
@@ -678,6 +806,8 @@ class RuntimeLifecycle:
                         delay_seconds=None,
                         delay_reason="disabled",
                         report=report,
+                        volumes_processed=volumes_processed,
+                        batches_processed=batches_processed,
                     )
 
                 if not webhook_seen:
@@ -699,6 +829,8 @@ class RuntimeLifecycle:
                     jobs_run=jobs_run,
                     retention_status=retention_status,
                     retention_error=retention_error,
+                    volumes_processed=volumes_processed,
+                    batches_processed=batches_processed,
                 )
             except Exception:
                 return self._finish_cycle(
@@ -706,6 +838,8 @@ class RuntimeLifecycle:
                     delay_seconds=60.0,
                     delay_reason="retry",
                     error="lifecycle_cycle_failed",
+                    volumes_processed=reconcile_volumes,
+                    batches_processed=reconcile_batches,
                 )
 
     def _has_active_or_review_write(self, library_id: str, relative_path: str) -> bool:
@@ -801,9 +935,16 @@ class RuntimeLifecycle:
         error: str | None = None,
         retention_status: str | None = None,
         retention_error: str | None = None,
+        volumes_processed: int = 0,
+        batches_processed: int = 0,
     ) -> CycleResult:
         completed = self._clock()
         next_at = completed + delay_seconds if delay_seconds is not None else None
+        self._set_progress(
+            phase=status,
+            volumes_processed=volumes_processed,
+            batches_processed=batches_processed,
+        )
         with self.jobs._connect() as db:
             if status == "completed":
                 db.execute(
@@ -821,6 +962,44 @@ class RuntimeLifecycle:
                     WHERE singleton=1""",
                     (completed, completed, status, error, next_at, delay_reason),
                 )
+        log_extra = {
+            "event": "cycle_end",
+            "status": status,
+            "volumes_processed": volumes_processed,
+            "batches_processed": batches_processed,
+            "jobs_run": jobs_run,
+            "delay_seconds": delay_seconds,
+            "delay_reason": delay_reason,
+            "error": error,
+            "retention_status": retention_status,
+            "retention_error": retention_error,
+        }
+        if status == "failed":
+            logger.warning(
+                "Lifecycle cycle failed: error=%s retention_error=%s volumes=%d batches=%d "
+                "jobs=%d delay=%s delay_reason=%s",
+                error,
+                retention_error,
+                volumes_processed,
+                batches_processed,
+                jobs_run,
+                delay_seconds,
+                delay_reason,
+                extra=log_extra,
+            )
+        else:
+            logger.info(
+                "Lifecycle cycle %s: volumes=%d batches=%d jobs=%d delay=%s delay_reason=%s "
+                "retention_status=%s",
+                status,
+                volumes_processed,
+                batches_processed,
+                jobs_run,
+                delay_seconds,
+                delay_reason,
+                retention_status,
+                extra=log_extra,
+            )
         return CycleResult(
             status=status,
             delay_seconds=delay_seconds,
@@ -830,6 +1009,8 @@ class RuntimeLifecycle:
             error=error,
             retention_status=retention_status,
             retention_error=retention_error,
+            volumes_processed=volumes_processed,
+            batches_processed=batches_processed,
         )
 
     def _loop(self) -> None:

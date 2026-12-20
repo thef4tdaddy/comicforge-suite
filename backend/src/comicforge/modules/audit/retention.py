@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,8 +22,17 @@ from comicforge.integrations.kavita import KavitaClient, KavitaError
 
 _SCHEMA_VERSION = 3
 _THREE_DAYS = 3 * 86400
-_MAX_VOLUMES = 100
-_MAX_FILES = 10_000
+_DEFAULT_BATCH_SIZE = 50
+_DEFAULT_FETCH_RETRIES = 2
+_DEFAULT_RETRY_BACKOFF_SECONDS = 0.25
+
+
+class _SnapshotError(RuntimeError):
+    """Sanitized snapshot fetch/validation failure reason."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 def _positive_int(value: Any) -> int | None:
@@ -158,7 +168,25 @@ class RetentionService:
         deliveries: ExternalDeliveryService | None = None,
         notifier_factory: Callable[[str | None], DiscordNotifier] | None = None,
         clock: Callable[[], float] | None = None,
+        max_volumes: int | None = None,
+        max_files: int | None = None,
+        batch_size: int = _DEFAULT_BATCH_SIZE,
+        fetch_retries: int = _DEFAULT_FETCH_RETRIES,
+        retry_backoff_seconds: float = _DEFAULT_RETRY_BACKOFF_SECONDS,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
+        if (
+            (max_volumes is not None and (type(max_volumes) is not int or max_volumes < 1))
+            or (max_files is not None and (type(max_files) is not int or max_files < 1))
+            or type(batch_size) is not int
+            or batch_size < 1
+            or type(fetch_retries) is not int
+            or fetch_retries < 0
+            or isinstance(retry_backoff_seconds, bool)
+            or not isinstance(retry_backoff_seconds, (int, float))
+            or retry_backoff_seconds < 0
+        ):
+            raise ValueError("Invalid retention snapshot bounds")
         self.jobs = jobs
         self.settings = settings
         self._kavita_factory = kavita_factory or (lambda url, key: KavitaClient(url, key))
@@ -166,6 +194,12 @@ class RetentionService:
         self._deliveries = deliveries
         self._notifier_factory = notifier_factory
         self._clock = clock or jobs.clock
+        self._max_volumes = max_volumes
+        self._max_files = max_files
+        self._batch_size = batch_size
+        self._fetch_retries = fetch_retries
+        self._retry_backoff_seconds = float(retry_backoff_seconds)
+        self._sleep = sleep
 
         with self.jobs._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -325,12 +359,97 @@ class RetentionService:
             return lib, relative, "file_missing_or_unsafe"
         return lib, relative, None
 
+    def _fetch_with_retry(
+        self,
+        operation: Callable[[], Any],
+        *,
+        stopping: Callable[[], bool] | None,
+        failure_reason: str,
+    ) -> Any:
+        for attempt in range(self._fetch_retries + 1):
+            if stopping is not None and stopping():
+                raise _SnapshotError("kapowarr_snapshot_cancelled")
+            try:
+                return operation()
+            except KapowarrAPIError:
+                if attempt >= self._fetch_retries:
+                    raise _SnapshotError(failure_reason) from None
+                delay = self._retry_backoff_seconds * (2**attempt)
+                if delay > 0:
+                    self._sleep(delay)
+                if stopping is not None and stopping():
+                    raise _SnapshotError("kapowarr_snapshot_cancelled")
+
+    def _fetch_kapowarr_snapshot(
+        self,
+        kap_client: KapowarrClient,
+        *,
+        stopping: Callable[[], bool] | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> list[dict[str, Any]]:
+        identifiers = self._fetch_with_retry(
+            kap_client.list_volumes,
+            stopping=stopping,
+            failure_reason="kapowarr_volume_fetch_failed",
+        )
+        if not isinstance(identifiers, list):
+            raise _SnapshotError("kapowarr_snapshot_invalid")
+        if self._max_volumes is not None and len(identifiers) > self._max_volumes:
+            raise _SnapshotError("kapowarr_snapshot_limit_exceeded")
+        vol_ids: list[int] = []
+        seen_vol_ids: set[int] = set()
+        for item in identifiers:
+            vid = _positive_int(item.get("id")) if isinstance(item, dict) else None
+            if vid is None or vid in seen_vol_ids:
+                raise _SnapshotError("kapowarr_snapshot_invalid")
+            seen_vol_ids.add(vid)
+            vol_ids.append(vid)
+
+        total_volumes = len(vol_ids)
+        volumes: list[dict[str, Any]] = []
+        total_files = 0
+        processed_volumes = 0
+        if on_progress is not None:
+            on_progress(0, total_volumes)
+
+        for batch_start in range(0, total_volumes, self._batch_size):
+            if stopping is not None and stopping():
+                raise _SnapshotError("kapowarr_snapshot_cancelled")
+            batch = vol_ids[batch_start : batch_start + self._batch_size]
+            for vid in batch:
+                if stopping is not None and stopping():
+                    raise _SnapshotError("kapowarr_snapshot_cancelled")
+                vol = self._fetch_with_retry(
+                    lambda volume_id=vid: kap_client.get_volume(volume_id),
+                    stopping=stopping,
+                    failure_reason="kapowarr_volume_fetch_failed",
+                )
+                if (
+                    not isinstance(vol, dict)
+                    or _positive_int(vol.get("id")) != vid
+                    or not isinstance(vol.get("issues"), list)
+                ):
+                    raise _SnapshotError("kapowarr_snapshot_invalid")
+                for iss in vol["issues"]:
+                    if isinstance(iss, dict) and isinstance(iss.get("files"), list):
+                        total_files += len(iss["files"])
+                        if self._max_files is not None and total_files > self._max_files:
+                            raise _SnapshotError("kapowarr_snapshot_limit_exceeded")
+                volumes.append(vol)
+                processed_volumes += 1
+            if on_progress is not None:
+                on_progress(processed_volumes, total_volumes)
+
+        return volumes
+
     def resolve_mappings(
         self,
         *,
         cycle: SettingsCycleSnapshot | None = None,
         kapowarr: KapowarrClient | None = None,
         kavita: KavitaClient | None = None,
+        stopping: Callable[[], bool] | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> RetentionMappingResolution:
         """Resolve live 1:1 confirmed Kapowarr + Kavita + local file + ComicVine mappings."""
         snap = cycle or self.settings.cycle_snapshot()
@@ -367,33 +486,16 @@ class RetentionService:
         kav_client = kavita or self._kavita_factory(kav_cfg["url"], kav_key)
 
         try:
-            identifiers = kap_client.list_volumes()
-            if not isinstance(identifiers, list) or len(identifiers) > _MAX_VOLUMES:
-                raise ValueError("Kapowarr volume snapshot exceeds limit")
-            vol_ids: list[int] = []
-            for item in identifiers:
-                vid = _positive_int(item.get("id")) if isinstance(item, dict) else None
-                if vid is None or vid in vol_ids:
-                    raise ValueError("Invalid Kapowarr volume list")
-                vol_ids.append(vid)
-            volumes: list[dict[str, Any]] = []
-            total_files = 0
-            for vid in vol_ids:
-                vol = kap_client.get_volume(vid)
-                if (
-                    not isinstance(vol, dict)
-                    or _positive_int(vol.get("id")) != vid
-                    or not isinstance(vol.get("issues"), list)
-                ):
-                    raise ValueError("Invalid Kapowarr volume")
-                for iss in vol["issues"]:
-                    if isinstance(iss, dict) and isinstance(iss.get("files"), list):
-                        total_files += len(iss["files"])
-                        if total_files > _MAX_FILES:
-                            raise ValueError("Kapowarr file snapshot exceeds limit")
-                volumes.append(vol)
+            volumes = self._fetch_kapowarr_snapshot(
+                kap_client, stopping=stopping, on_progress=on_progress
+            )
+        except _SnapshotError as err:
+            return RetentionMappingResolution(status="failed", error=err.reason)
         except (KapowarrAPIError, OSError, RuntimeError, ValueError, KeyError, TypeError):
             return RetentionMappingResolution(status="failed", error="kapowarr_snapshot_failed")
+
+        if stopping is not None and stopping():
+            return RetentionMappingResolution(status="failed", error="kapowarr_snapshot_cancelled")
 
         try:
             inventory = kav_client.inventory()
