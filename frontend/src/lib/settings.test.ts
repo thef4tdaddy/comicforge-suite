@@ -3,6 +3,7 @@ import {
   confirmDetectedIdentity,
   formatDiscordTestResult,
   formatIdentityStatus,
+  newlyDestructiveActions,
 } from './settings';
 
 describe('formatIdentityStatus', () => {
@@ -115,5 +116,35 @@ describe('formatDiscordTestResult', () => {
     });
     expect(failed).toContain('failed');
     expect(failed).not.toContain('https://');
+  });
+});
+
+describe('newlyDestructiveActions', () => {
+  it('returns empty when changing unrelated settings while write mode is already saved', () => {
+    const saved = {
+      processing_mode: 'write' as const,
+      remove_cbr_source: false,
+      retention: { mode: 'off' as const },
+    };
+    const current = { ...saved };
+    expect(newlyDestructiveActions(saved, current)).toEqual([]);
+  });
+
+  it('lists only newly enabled destructive actions', () => {
+    const saved = {
+      processing_mode: 'preview' as const,
+      remove_cbr_source: false,
+      retention: { mode: 'preview' as const },
+    };
+    const current = {
+      processing_mode: 'write' as const,
+      remove_cbr_source: true,
+      retention: { mode: 'write' as const },
+    };
+    expect(newlyDestructiveActions(saved, current)).toEqual([
+      'Enable automatic write processing mode',
+      'Enable CBR source file removal after verified conversion',
+      'Enable retention write mode (verified file deletion)',
+    ]);
   });
 });

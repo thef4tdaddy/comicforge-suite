@@ -4,10 +4,12 @@
     confirmDetectedIdentity,
     formatDiscordTestResult,
     formatIdentityStatus,
+    newlyDestructiveActions,
     type ConnectionTestResult,
     type DiscordTestResult,
     type IdentityStatusView,
     type IntegrationService,
+    type WebhookStatus,
   } from '../../lib/settings';
 
   type Library = {
@@ -61,6 +63,7 @@
     settings: Config;
     credentials: Record<Credential, 'configured' | 'external' | 'missing'>;
     setup_complete: boolean;
+    disabled_reasons?: string[];
   };
 
   const services: IntegrationService[] = ['kapowarr', 'kavita'];
@@ -68,14 +71,20 @@
     kapowarr: 'kapowarr_api_key',
     kavita: 'kavita_api_key',
   };
-  const serviceCredentialLabel: Record<IntegrationService, string> = {
-    kapowarr: 'Kapowarr API key',
-    kavita: 'Kavita API key',
+  const credentialLabels: Record<Credential, string> = {
+    kapowarr_api_key: 'Kapowarr API key',
+    kavita_api_key: 'Kavita API key',
+    comicvine_api_key: 'ComicVine API key',
+    discord_webhook: 'Discord webhook URL',
+    webhook_token: 'Inbound webhook token',
   };
-  const otherCredentials: { key: Credential; label: string }[] = [
-    { key: 'webhook_token', label: 'Inbound webhook token' },
-    { key: 'comicvine_api_key', label: 'ComicVine API key' },
-  ];
+  const moduleDescriptions: Record<keyof Modules, string> = {
+    forgetag: 'ForgeTag — Metadata tagging & CBR conversion (active)',
+    forgeaudit: 'ForgeAudit — Opt-in retention & library checks (active)',
+    forgeoptimize: 'ForgeOptimize — Image optimization (CLI/Flow)',
+    forgelists: 'ForgeLists — Reading orders & CBL (planned)',
+    forgesync: 'ForgeSync — Extended reader sync (planned)',
+  };
   let token = $state('');
   let data = $state<Snapshot | null>(null);
   let savedSettings = $state('');
@@ -91,6 +100,12 @@
   let busy = $state(false);
   let portable = $state('');
   let confirmDestructive = $state(false);
+  let webhookStatus = $state<WebhookStatus | null>(null);
+  let revealedWebhookToken = $state<string | null>(null);
+  let webhookNotice = $state('');
+  let confirmRotateWebhook = $state(false);
+  let modalCredential = $state<Credential | null>(null);
+  let modalValue = $state('');
   let identityViews = $derived<
     Partial<Record<IntegrationService, IdentityStatusView>>
   >({
@@ -101,14 +116,17 @@
       ? formatIdentityStatus('kavita', connectionResults.kavita)
       : undefined,
   });
-  let isDestructive = $derived(
-    Boolean(
-      data &&
-      (data.settings.processing_mode === 'write' ||
-        data.settings.remove_cbr_source ||
-        data.settings.retention.mode === 'write'),
-    ),
-  );
+  let destructiveActions = $derived.by(() => {
+    if (!data || !savedSettings) return [];
+    try {
+      return newlyDestructiveActions(
+        JSON.parse(savedSettings) as Config,
+        data.settings,
+      );
+    } catch {
+      return [];
+    }
+  });
   let hasChanges = $derived(
     Boolean(
       data &&
@@ -133,6 +151,127 @@
     });
   }
 
+  async function loadWebhookStatus() {
+    try {
+      const res = await request('/webhook');
+      if (res.ok) {
+        webhookStatus = (await res.json()) as WebhookStatus;
+      }
+    } catch {
+      webhookStatus = null;
+    }
+  }
+
+  async function generateWebhookToken() {
+    busy = true;
+    webhookNotice = '';
+    try {
+      const res = await request('/webhook/generate', 'POST');
+      if (!res.ok) throw new Error();
+      const body = (await res.json()) as {
+        generated: boolean;
+        token: string;
+      };
+      revealedWebhookToken = body.token;
+      await loadWebhookStatus();
+      await load();
+      webhookNotice = body.generated
+        ? 'Generated new inbound webhook token.'
+        : 'Existing webhook token preserved.';
+    } catch {
+      webhookNotice = 'Could not generate webhook token.';
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function toggleRevealWebhook() {
+    if (revealedWebhookToken) {
+      revealedWebhookToken = null;
+      return;
+    }
+    busy = true;
+    webhookNotice = '';
+    try {
+      const res = await request('/webhook/reveal', 'POST');
+      if (!res.ok) throw new Error();
+      const body = (await res.json()) as { token: string };
+      revealedWebhookToken = body.token;
+    } catch {
+      webhookNotice = 'Could not reveal webhook token.';
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function copyWebhook(fullEndpoint: boolean) {
+    let tok = revealedWebhookToken;
+    if (!tok) {
+      try {
+        const res = await request('/webhook/reveal', 'POST');
+        if (!res.ok) throw new Error();
+        tok = ((await res.json()) as { token: string }).token;
+      } catch {
+        webhookNotice = 'Could not load webhook token for copy.';
+        return;
+      }
+    }
+    const text = fullEndpoint
+      ? `${typeof window !== 'undefined' ? window.location.origin : ''}/hooks/${tok}`
+      : tok;
+    try {
+      await navigator.clipboard.writeText(text);
+      webhookNotice = fullEndpoint
+        ? 'Copied full webhook endpoint URL.'
+        : 'Copied webhook token.';
+    } catch {
+      webhookNotice =
+        'Clipboard unavailable; reveal the token to copy manually.';
+    }
+  }
+
+  async function rotateWebhookToken() {
+    busy = true;
+    webhookNotice = '';
+    try {
+      const res = await request('/webhook/rotate', 'POST');
+      if (!res.ok) throw new Error();
+      const body = (await res.json()) as { token: string };
+      revealedWebhookToken = body.token;
+      confirmRotateWebhook = false;
+      await loadWebhookStatus();
+      webhookNotice =
+        'Webhook token rotated. Update Kapowarr with the new endpoint URL.';
+    } catch {
+      webhookNotice = 'Could not rotate webhook token.';
+    } finally {
+      busy = false;
+    }
+  }
+
+  function openCredentialModal(key: Credential) {
+    modalCredential = key;
+    modalValue = pending[key] ?? '';
+  }
+
+  function applyCredentialModal() {
+    if (!modalCredential) return;
+    const trimmed = modalValue.trim();
+    if (trimmed) {
+      pending[modalCredential] = trimmed;
+    }
+    modalCredential = null;
+    modalValue = '';
+  }
+
+  function stageCredentialRemoval(key: Credential) {
+    pending[key] = null;
+    if (modalCredential === key) {
+      modalCredential = null;
+      modalValue = '';
+    }
+  }
+
   async function load() {
     busy = true;
     notice = '';
@@ -146,6 +285,8 @@
       volumeIds = {};
       connectionResults = {};
       confirmDestructive = false;
+      revealedWebhookToken = null;
+      await loadWebhookStatus();
     } catch {
       data = null;
       notice =
@@ -170,6 +311,10 @@
 
   async function save() {
     if (!data) return;
+    if (!hasChanges) {
+      notice = 'No changes to save.';
+      return;
+    }
     if (
       Object.values(volumeIds).some(
         (raw) =>
@@ -180,8 +325,8 @@
       notice = 'Volume filters must contain positive comma-separated IDs.';
       return;
     }
-    if (isDestructive && !confirmDestructive) {
-      notice = 'Confirm destructive/write settings below before saving.';
+    if (destructiveActions.length > 0 && !confirmDestructive) {
+      notice = 'Confirm the destructive changes listed below before saving.';
       return;
     }
     busy = true;
@@ -404,6 +549,16 @@
     {#if !data.setup_complete}<p>
         Add your first mounted comic library to finish setup.
       </p>{/if}
+    {#if data.disabled_reasons && data.disabled_reasons.length > 0}
+      <section class="identity-box warn" role="status">
+        <strong>Automated processing is currently disabled:</strong>
+        <ul>
+          {#each data.disabled_reasons as reason (reason)}
+            <li>{reason}</li>
+          {/each}
+        </ul>
+      </section>
+    {/if}
     <section>
       <h2>Libraries</h2>
       <p>
@@ -550,7 +705,7 @@
                 event.currentTarget.checked;
             }}
           />
-          Enable {module}
+          {moduleDescriptions[module as keyof Modules]}
         </label>
       {/each}
       <h3>Retention</h3>
@@ -616,36 +771,36 @@
             />
           </label>
           <div class="credential-inline">
-            <label>
-              {serviceCredentialLabel[service]} ({data.credentials[
-                serviceCredentialKey[service]
-              ]})
-              <input
-                type="password"
-                autocomplete="off"
+            <p class="hint">
+              {credentialLabels[serviceCredentialKey[service]]}:
+              <strong>
+                {pending[serviceCredentialKey[service]] === null
+                  ? 'Removal staged'
+                  : pending[serviceCredentialKey[service]]
+                    ? 'Update staged'
+                    : data.credentials[serviceCredentialKey[service]]}
+              </strong>
+            </p>
+            <div class="actions">
+              <button
                 disabled={data.credentials[serviceCredentialKey[service]] ===
                   'external'}
-                value={pending[serviceCredentialKey[service]] ?? ''}
-                oninput={(e) => {
-                  const key = serviceCredentialKey[service];
-                  const value = e.currentTarget.value;
-                  if (value) pending[key] = value;
-                  else delete pending[key];
-                }}
-              />
-            </label>
-            <button
-              disabled={data.credentials[serviceCredentialKey[service]] ===
-                'external'}
-              onclick={() => {
-                pending[serviceCredentialKey[service]] = null;
-              }}
-            >
-              Remove on save
-            </button>
-            {#if pending[serviceCredentialKey[service]] === null}
-              <span>Removal staged</span>
-            {/if}
+                onclick={() =>
+                  openCredentialModal(serviceCredentialKey[service])}
+              >
+                {data.credentials[serviceCredentialKey[service]] === 'missing'
+                  ? 'Set API key'
+                  : 'Change API key'}
+              </button>
+              {#if data.credentials[serviceCredentialKey[service]] === 'configured'}
+                <button
+                  onclick={() =>
+                    stageCredentialRemoval(serviceCredentialKey[service])}
+                >
+                  Remove on save
+                </button>
+              {/if}
+            </div>
           </div>
           <label class="check">
             <input
@@ -707,73 +862,141 @@
           Enable Discord notifications
         </label>
         <div class="credential-inline">
-          <label>
-            Discord webhook URL ({data.credentials.discord_webhook})
-            <input
-              type="password"
-              autocomplete="off"
-              disabled={data.credentials.discord_webhook === 'external'}
-              value={pending.discord_webhook ?? ''}
-              oninput={(e) => {
-                const value = e.currentTarget.value;
-                if (value) pending.discord_webhook = value;
-                else delete pending.discord_webhook;
-              }}
-            />
-          </label>
+          <p class="hint">
+            Discord webhook URL:
+            <strong>
+              {pending.discord_webhook === null
+                ? 'Removal staged'
+                : pending.discord_webhook
+                  ? 'Update staged'
+                  : data.credentials.discord_webhook}
+            </strong>
+          </p>
           <div class="actions">
             <button
               disabled={data.credentials.discord_webhook === 'external'}
-              onclick={() => {
-                pending.discord_webhook = null;
-              }}
+              onclick={() => openCredentialModal('discord_webhook')}
             >
-              Remove on save
+              {data.credentials.discord_webhook === 'missing'
+                ? 'Set webhook URL'
+                : 'Change webhook URL'}
             </button>
+            {#if data.credentials.discord_webhook === 'configured'}
+              <button onclick={() => stageCredentialRemoval('discord_webhook')}>
+                Remove on save
+              </button>
+            {/if}
             <button disabled={busy} onclick={testDiscord}>
               Send test notification
             </button>
-            {#if pending.discord_webhook === null}
-              <span>Removal staged</span>
-            {/if}
           </div>
         </div>
         {#if discordNotice}
           <p class="hint" role="status">{discordNotice}</p>
         {/if}
       </div>
-      {#each otherCredentials as item (item.key)}
-        <div class="credential">
-          <label>
-            {item.label} ({data.credentials[item.key]})
-            <input
-              type="password"
-              autocomplete="off"
-              disabled={data.credentials[item.key] === 'external'}
-              value={pending[item.key] ?? ''}
-              oninput={(e) => {
-                const value = e.currentTarget.value;
-                if (value) pending[item.key] = value;
-                else delete pending[item.key];
-              }}
-            />
-          </label>
+      <div class="integration">
+        <h3>Incoming Kapowarr webhook</h3>
+        <p class="hint">
+          Status:
+          <strong>
+            {webhookStatus?.verified
+              ? 'Verified'
+              : webhookStatus?.configured
+                ? 'Configured (polling fallback until first event)'
+                : 'Not configured (polling fallback active)'}
+          </strong>
+          {#if webhookStatus?.last_received_at}
+            · Last received:
+            {new Date(webhookStatus.last_received_at * 1000).toLocaleString()}
+          {/if}
+        </p>
+        {#if webhookStatus?.configured}
+          <p class="hint">
+            Token:
+            <code>
+              {revealedWebhookToken ?? webhookStatus.masked_token}
+            </code>
+          </p>
+          <div class="actions">
+            <button disabled={busy} onclick={toggleRevealWebhook}>
+              {revealedWebhookToken ? 'Hide token' : 'Reveal token'}
+            </button>
+            <button disabled={busy} onclick={() => copyWebhook(false)}>
+              Copy token
+            </button>
+            <button disabled={busy} onclick={() => copyWebhook(true)}>
+              Copy full endpoint URL
+            </button>
+            {#if webhookStatus.source !== 'external'}
+              {#if confirmRotateWebhook}
+                <button
+                  class="primary"
+                  disabled={busy}
+                  onclick={rotateWebhookToken}
+                >
+                  Confirm rotate token
+                </button>
+                <button
+                  disabled={busy}
+                  onclick={() => (confirmRotateWebhook = false)}
+                >
+                  Cancel
+                </button>
+              {:else}
+                <button
+                  disabled={busy}
+                  onclick={() => (confirmRotateWebhook = true)}
+                >
+                  Rotate token
+                </button>
+              {/if}
+            {/if}
+          </div>
+        {:else if webhookStatus?.source !== 'external'}
+          <div class="actions">
+            <button
+              class="primary"
+              disabled={busy}
+              onclick={generateWebhookToken}
+            >
+              Generate webhook token
+            </button>
+          </div>
+        {/if}
+        {#if webhookNotice}
+          <p class="hint" role="status">{webhookNotice}</p>
+        {/if}
+      </div>
+      <div class="integration">
+        <h3>ComicVine API key (optional)</h3>
+        <p class="hint">
+          Status:
+          <strong>
+            {pending.comicvine_api_key === null
+              ? 'Removal staged'
+              : pending.comicvine_api_key
+                ? 'Update staged'
+                : data.credentials.comicvine_api_key}
+          </strong>
+          · Optional for future metadata enrichment.
+        </p>
+        <div class="actions">
           <button
-            disabled={data.credentials[item.key] === 'external'}
-            onclick={() => {
-              pending[item.key] = null;
-            }}
+            disabled={data.credentials.comicvine_api_key === 'external'}
+            onclick={() => openCredentialModal('comicvine_api_key')}
           >
-            Remove on save
+            {data.credentials.comicvine_api_key === 'missing'
+              ? 'Set API key'
+              : 'Change API key'}
           </button>
-          {#if pending[item.key] === null}<span>Removal staged</span>{/if}
+          {#if data.credentials.comicvine_api_key === 'configured'}
+            <button onclick={() => stageCredentialRemoval('comicvine_api_key')}>
+              Remove on save
+            </button>
+          {/if}
         </div>
-      {/each}
-      <p>
-        Kapowarr, Kavita, Discord, and inbound webhook tokens are active when
-        configured. ComicVine API key is optional for future metadata
-        enrichment.
-      </p>
+      </div>
     </section>
     <section>
       <h2>Configuration import / export</h2>
@@ -789,11 +1012,19 @@
         </button><button onclick={stageImport}>Stage import</button>
       </div>
     </section>
-    {#if isDestructive}
-      <label class="check">
-        <input type="checkbox" bind:checked={confirmDestructive} />
-        I confirm saving write / source-removal / retention-write settings
-      </label>
+    {#if destructiveActions.length > 0}
+      <div class="identity-box warn">
+        <strong>Confirm destructive changes before saving:</strong>
+        <ul>
+          {#each destructiveActions as action (action)}
+            <li>{action}</li>
+          {/each}
+        </ul>
+        <label class="check">
+          <input type="checkbox" bind:checked={confirmDestructive} />
+          I confirm these destructive actions
+        </label>
+      </div>
     {/if}
     <div class="actions">
       <span>
@@ -809,6 +1040,43 @@
     </div>
   {/if}
   <p role="status">{notice}</p>
+  {#if modalCredential}
+    <div class="modal-backdrop" role="dialog" aria-modal="true">
+      <div class="modal-card">
+        <h3>Change {credentialLabels[modalCredential]}</h3>
+        <p class="hint">
+          Enter the new value below. It will be staged and persisted when you
+          click Save settings.
+        </p>
+        <label>
+          {credentialLabels[modalCredential]}
+          <input
+            type="password"
+            autocomplete="off"
+            bind:value={modalValue}
+            placeholder="Paste new credential"
+          />
+        </label>
+        <div class="actions">
+          <button
+            class="primary"
+            disabled={!modalValue.trim()}
+            onclick={applyCredentialModal}
+          >
+            Stage credential
+          </button>
+          <button
+            onclick={() => {
+              modalCredential = null;
+              modalValue = '';
+            }}
+          >
+            Cancel
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
 </main>
 
 <style>
@@ -930,5 +1198,21 @@
   }
   .identity-box.error {
     border-color: #e74c3c;
+  }
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    background: rgb(5 7 15 / 72%);
+    padding: 1rem;
+    z-index: 40;
+  }
+  .modal-card {
+    width: min(100%, 28rem);
+    padding: 1.25rem;
+    border: 1px solid #373a55;
+    border-radius: 0.9rem;
+    background: #171a30;
   }
 </style>

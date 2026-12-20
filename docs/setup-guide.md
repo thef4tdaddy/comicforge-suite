@@ -50,12 +50,13 @@ mkdir -p config library
 sudo chown 10001:10001 config
 ```
 
-On a NAS (such as Synology) where your media share uses a specific UID/GID, export `PUID` and `PGID` (or put them in an untracked local `.env` file) and grant that account write access to `config` and read access to `library`:
+On a NAS (such as Synology `1026:100`, Unraid `99:100`, or Linux `1000:1000`) where your media stack already runs under an existing service account, set Docker's `user: "${PUID:-10001}:${PGID:-10001}"` to match that existing account rather than the default container UID/GID `10001:10001`. Because ComicForge enforces strict owner checks on `COMICFORGE_STATE_DIR` (`/config/core`), the host `config` directory **must** be owned by that exact `PUID:PGID` (and when switching an existing `/config` volume to another UID/GID, run `chown -R "$PUID:$PGID" config` before restarting):
 
 ```sh
 export PUID=1000 PGID=1000
 mkdir -p config library
-sudo chown "$PUID:$PGID" config
+sudo chown -R "$PUID:$PGID" config
+sudo chmod 700 config
 sudo chmod a+rX library
 ```
 

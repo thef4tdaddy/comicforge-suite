@@ -6,11 +6,38 @@ export type LifecycleStatus = {
   last_cycle_started: number | null;
   last_cycle_completed: number | null;
   last_success_at: number | null;
+  last_failed_at?: number | null;
+  last_failed_error?: string | null;
   last_status: string;
   last_error: string | null;
   next_cycle_at: number | null;
+  next_run_seconds?: number | null;
   delay_reason: string | null;
   webhook_verified: boolean;
+  webhook_last_received?: number | null;
+  cycle_progress?: {
+    phase: string;
+    volumes_processed: number;
+    volumes_total: number;
+    batches_processed: number;
+  };
+};
+
+export type IntegrationDashboardStatus = {
+  enabled: boolean;
+  configured: boolean;
+  credential: 'configured' | 'external' | 'missing';
+  confirmed_identity?: string | null;
+  verified: boolean;
+  detected_identity?: string | null;
+  identity_status?: string | null;
+  last_tested_at?: number | null;
+};
+
+export type ModuleDashboardStatus = {
+  enabled: boolean;
+  implemented: boolean;
+  status: string;
 };
 
 export type AdapterStatus = {
@@ -62,6 +89,12 @@ export type DashboardData = {
   remove_cbr_source: boolean;
   retention_mode: 'off' | 'preview' | 'write';
   discord_enabled: boolean;
+  disabled_reasons?: string[];
+  modules?: Record<string, ModuleDashboardStatus>;
+  integrations?: Record<
+    'kapowarr' | 'kavita' | 'discord',
+    IntegrationDashboardStatus
+  >;
   lifecycle: LifecycleStatus;
   adapters: Record<'kapowarr' | 'kavita', AdapterStatus>;
   queue_counts: Record<string, number>;

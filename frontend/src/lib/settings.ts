@@ -116,3 +116,39 @@ export function formatDiscordTestResult(
   }
   return 'Discord test notification failed. Verify the saved webhook URL and network connectivity.';
 }
+
+export type DestructiveSlice = {
+  processing_mode: 'preview' | 'write';
+  remove_cbr_source: boolean;
+  retention: { mode: 'off' | 'preview' | 'write' };
+};
+
+export function newlyDestructiveActions(
+  saved: DestructiveSlice | null,
+  current: DestructiveSlice | null,
+): string[] {
+  if (!current) return [];
+  const actions: string[] = [];
+  if (
+    current.processing_mode === 'write' &&
+    saved?.processing_mode !== 'write'
+  ) {
+    actions.push('Enable automatic write processing mode');
+  }
+  if (current.remove_cbr_source && !saved?.remove_cbr_source) {
+    actions.push('Enable CBR source file removal after verified conversion');
+  }
+  if (current.retention.mode === 'write' && saved?.retention.mode !== 'write') {
+    actions.push('Enable retention write mode (verified file deletion)');
+  }
+  return actions;
+}
+
+export type WebhookStatus = {
+  configured: boolean;
+  source: 'configured' | 'external' | 'missing';
+  masked_token: string | null;
+  verified: boolean;
+  last_received_at: number | null;
+  endpoint_path_template: string;
+};
