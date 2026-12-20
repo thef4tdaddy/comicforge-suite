@@ -79,27 +79,87 @@ def settings_router(
         snapshot = authorize(request).snapshot()
         return response({"schema_version": 1, "settings": snapshot["settings"]})
 
+    @router.post("/test/discord")
+    def test_discord(request: Request):
+        registry = authorize(request)
+        try:
+            webhook_url = registry.credential("discord_webhook")
+        except (ValueError, OSError):
+            return response({"status": "unavailable", "reason": "discord_delivery_failed"})
+        if not webhook_url:
+            raise HTTPException(422, "Save Discord webhook URL first")
+        try:
+            from comicforge.core.notifications.discord import DiscordNotifier
+
+            sent = DiscordNotifier(registry.jobs.directory, webhook_url).send(
+                "ComicForge test notification: Discord webhook delivery is working."
+            )
+            if sent:
+                return response({"status": "sent"})
+            return response({"status": "unavailable", "reason": "discord_delivery_failed"})
+        except Exception as exc:
+            if hasattr(exc, "close"):
+                exc.close()
+            return response({"status": "unavailable", "reason": "discord_delivery_failed"})
+
     @router.post("/test/{integration}")
     def test_connection(integration: str, request: Request):
         registry = authorize(request)
         if integration not in ("kapowarr", "kavita"):
             raise HTTPException(404, "Integration unavailable")
         config = registry.snapshot()["settings"][integration]
+        confirmed_identity: str | None = config.get("confirmed_identity")
+        detected_identity: str | None = None
+        accessible_libraries: int | None = None
         try:
             key = registry.credential(f"{integration}_api_key")
             if not config["url"] or not key:
                 raise HTTPException(422, "Save endpoint and credential first")
             if integration == "kapowarr":
-                from comicforge.integrations.kapowarr import KapowarrClient
+                from comicforge.integrations.kapowarr import KapowarrAPIError, KapowarrClient
 
-                KapowarrClient(config["url"], key, timeout=5).list_volumes()
+                client = KapowarrClient(config["url"], key, timeout=5)
+                client.list_volumes()
+                try:
+                    identity_info = client.detect_identity()
+                    if isinstance(identity_info, dict):
+                        raw_id = identity_info.get("detected_identity")
+                        detected_identity = raw_id if isinstance(raw_id, str) and raw_id else None
+                except (KapowarrAPIError, ValueError, OSError, RuntimeError):
+                    detected_identity = None
             else:
-                from comicforge.integrations.kavita import KavitaClient
+                from comicforge.integrations.kavita import KavitaClient, KavitaError
 
-                result = KavitaClient(config["url"], key, timeout=5).check_connection()
+                client = KavitaClient(config["url"], key, timeout=5)
+                result = client.check_connection()
                 if result["status"] != "connected":
                     return response({"status": "unavailable"})
-            return response({"status": "connected"})
+                libs = result.get("accessible_libraries")
+                accessible_libraries = libs if type(libs) is int else None
+                try:
+                    identity_info = client.detect_identity()
+                    if isinstance(identity_info, dict):
+                        raw_id = identity_info.get("detected_identity")
+                        detected_identity = raw_id if isinstance(raw_id, str) and raw_id else None
+                except (KavitaError, ValueError, OSError, RuntimeError):
+                    detected_identity = None
+            if detected_identity is None:
+                identity_status = "unknown"
+            elif confirmed_identity is None:
+                identity_status = "unconfirmed"
+            elif detected_identity == confirmed_identity:
+                identity_status = "matched"
+            else:
+                identity_status = "mismatch"
+            return response(
+                {
+                    "status": "connected",
+                    "detected_identity": detected_identity,
+                    "confirmed_identity": confirmed_identity,
+                    "identity_status": identity_status,
+                    "accessible_libraries": accessible_libraries,
+                }
+            )
         except HTTPException:
             raise
         except (ValueError, OSError, RuntimeError):

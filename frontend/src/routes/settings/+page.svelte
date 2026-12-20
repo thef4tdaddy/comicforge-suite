@@ -1,5 +1,14 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
+  import {
+    confirmDetectedIdentity,
+    formatDiscordTestResult,
+    formatIdentityStatus,
+    type ConnectionTestResult,
+    type DiscordTestResult,
+    type IdentityStatusView,
+    type IntegrationService,
+  } from '../../lib/settings';
 
   type Library = {
     id: string;
@@ -54,13 +63,18 @@
     setup_complete: boolean;
   };
 
-  const services = ['kapowarr', 'kavita'] as const;
-  const credentials: { key: Credential; label: string }[] = [
-    { key: 'kapowarr_api_key', label: 'Kapowarr API key' },
-    { key: 'kavita_api_key', label: 'Kavita API key' },
+  const services: IntegrationService[] = ['kapowarr', 'kavita'];
+  const serviceCredentialKey: Record<IntegrationService, Credential> = {
+    kapowarr: 'kapowarr_api_key',
+    kavita: 'kavita_api_key',
+  };
+  const serviceCredentialLabel: Record<IntegrationService, string> = {
+    kapowarr: 'Kapowarr API key',
+    kavita: 'Kavita API key',
+  };
+  const otherCredentials: { key: Credential; label: string }[] = [
+    { key: 'webhook_token', label: 'Inbound webhook token' },
     { key: 'comicvine_api_key', label: 'ComicVine API key' },
-    { key: 'discord_webhook', label: 'Discord webhook URL' },
-    { key: 'webhook_token', label: 'Webhook token' },
   ];
   let token = $state('');
   let data = $state<Snapshot | null>(null);
@@ -69,10 +83,24 @@
   let libraryId = $state('');
   let libraryRoot = $state('');
   let volumeIds = $state<Record<string, string>>({});
+  let connectionResults = $state<
+    Partial<Record<IntegrationService, ConnectionTestResult>>
+  >({});
+  let discordNotice = $state('');
   let notice = $state('');
   let busy = $state(false);
   let portable = $state('');
   let confirmDestructive = $state(false);
+  let identityViews = $derived<
+    Partial<Record<IntegrationService, IdentityStatusView>>
+  >({
+    kapowarr: connectionResults.kapowarr
+      ? formatIdentityStatus('kapowarr', connectionResults.kapowarr)
+      : undefined,
+    kavita: connectionResults.kavita
+      ? formatIdentityStatus('kavita', connectionResults.kavita)
+      : undefined,
+  });
   let isDestructive = $derived(
     Boolean(
       data &&
@@ -106,12 +134,9 @@
   }
 
   async function load() {
-    if (isDestructive && !confirmDestructive) {
-      notice = 'Confirm destructive/write settings below before saving.';
-      return;
-    }
     busy = true;
     notice = '';
+    discordNotice = '';
     try {
       const response = await request();
       if (!response.ok) throw new Error('Could not unlock settings.');
@@ -119,6 +144,8 @@
       savedSettings = JSON.stringify(data.settings);
       pending = {};
       volumeIds = {};
+      connectionResults = {};
+      confirmDestructive = false;
     } catch {
       data = null;
       notice =
@@ -176,6 +203,7 @@
       savedSettings = JSON.stringify(data.settings);
       pending = {};
       volumeIds = {};
+      connectionResults = {};
       confirmDestructive = false;
       notice = 'Settings saved.';
     } catch {
@@ -185,21 +213,50 @@
     }
   }
 
-  async function connection(service: 'kapowarr' | 'kavita') {
-    if (isDestructive && !confirmDestructive) {
-      notice = 'Confirm destructive/write settings below before saving.';
-      return;
-    }
+  async function connection(service: IntegrationService) {
     busy = true;
+    notice = '';
     try {
       const response = await request('/test/' + service, 'POST');
-      const result = response.ok ? await response.json() : null;
-      notice =
-        result?.status === 'connected'
-          ? 'Connection verified.'
-          : 'Connection unavailable; save the endpoint and credential first.';
+      const result: ConnectionTestResult = response.ok
+        ? ((await response.json()) as ConnectionTestResult)
+        : { status: 'unavailable' };
+      connectionResults[service] = result;
+      notice = formatIdentityStatus(service, result).summary;
     } catch {
+      connectionResults[service] = { status: 'unavailable' };
       notice = 'Connection test unavailable.';
+    } finally {
+      busy = false;
+    }
+  }
+
+  function applyConfirmedIdentity(service: IntegrationService) {
+    if (!data) return;
+    const result = connectionResults[service];
+    if (!confirmDetectedIdentity(data.settings[service], result)) return;
+    const label = service === 'kapowarr' ? 'Kapowarr' : 'Kavita';
+    notice =
+      result?.identity_status === 'mismatch'
+        ? `Staged new confirmed ${label} identity "${data.settings[service].confirmed_identity}". Saving will switch the retention account scope and isolate prior history.`
+        : `Staged confirmed ${label} identity "${data.settings[service].confirmed_identity}". Save settings to apply.`;
+  }
+
+  async function testDiscord() {
+    busy = true;
+    discordNotice = '';
+    try {
+      const response = await request('/test/discord', 'POST');
+      let body: DiscordTestResult | null = null;
+      if (response.ok) {
+        body = (await response.json()) as DiscordTestResult;
+      }
+      discordNotice = formatDiscordTestResult(response.status, body);
+      notice = discordNotice;
+    } catch {
+      discordNotice =
+        'Discord test notification unavailable. Check backend connectivity.';
+      notice = discordNotice;
     } finally {
       busy = false;
     }
@@ -311,6 +368,8 @@
     token = '';
     pending = {};
     volumeIds = {};
+    connectionResults = {};
+    discordNotice = '';
     portable = '';
     notice = '';
   }
@@ -475,8 +534,10 @@
         /> Remove CBR source after verified conversion
       </label>
       <p>
-        These are saved defaults; automatic processing and source removal are
-        not active in this release.
+        Preview mode is non-destructive and reports planned changes without
+        modifying archives. Write mode runs automatic ForgeTag writes and
+        conversions when enabled. CBR source removal only runs when explicitly
+        enabled alongside write mode.
       </p>
       <h3>Modules</h3>
       {#each Object.entries(data.settings.modules) as [module, enabled] (module)}
@@ -554,33 +615,134 @@
               placeholder="http://server:port"
             />
           </label>
+          <div class="credential-inline">
+            <label>
+              {serviceCredentialLabel[service]} ({data.credentials[
+                serviceCredentialKey[service]
+              ]})
+              <input
+                type="password"
+                autocomplete="off"
+                disabled={data.credentials[serviceCredentialKey[service]] ===
+                  'external'}
+                value={pending[serviceCredentialKey[service]] ?? ''}
+                oninput={(e) => {
+                  const key = serviceCredentialKey[service];
+                  const value = e.currentTarget.value;
+                  if (value) pending[key] = value;
+                  else delete pending[key];
+                }}
+              />
+            </label>
+            <button
+              disabled={data.credentials[serviceCredentialKey[service]] ===
+                'external'}
+              onclick={() => {
+                pending[serviceCredentialKey[service]] = null;
+              }}
+            >
+              Remove on save
+            </button>
+            {#if pending[serviceCredentialKey[service]] === null}
+              <span>Removal staged</span>
+            {/if}
+          </div>
           <label class="check">
             <input
               type="checkbox"
               bind:checked={data.settings[service].enabled}
-            /> Enable preference for future job integration
-          </label>
-          <label>
-            Confirmed account identity (optional)
-            <input
-              value={data.settings[service].confirmed_identity ?? ''}
-              oninput={(event) => {
-                const value = event.currentTarget.value.trim();
-                data!.settings[service].confirmed_identity = value || null;
-              }}
-              placeholder="Confirm this identity against the connected service"
             />
+            {service === 'kapowarr'
+              ? 'Enable Kapowarr integration'
+              : 'Enable Kavita integration'}
           </label>
-          <button disabled={busy} onclick={() => connection(service)}>
-            Test saved connection
-          </button>
+          <p class="hint">
+            Confirmed identity:
+            <code>{data.settings[service].confirmed_identity ?? 'Unset'}</code>.
+            Account identity scopes operational deliveries and preserves
+            retention history per account.
+          </p>
+          <div class="actions">
+            <button disabled={busy} onclick={() => connection(service)}>
+              Test saved connection
+            </button>
+            {#if identityViews[service]?.canConfirm && connectionResults[service]?.detected_identity}
+              <button
+                class="primary"
+                disabled={busy}
+                onclick={() => applyConfirmedIdentity(service)}
+              >
+                Confirm detected identity
+              </button>
+            {/if}
+          </div>
+          {#if identityViews[service]}
+            <div
+              class="identity-box {identityViews[service].tone}"
+              role="status"
+            >
+              <strong>{identityViews[service].summary}</strong>
+              <p>{identityViews[service].detail}</p>
+            </div>
+          {/if}
+          {#if identityViews[service]?.allowManualFallback}
+            <label>
+              Manual confirmed identity fallback
+              <input
+                value={data.settings[service].confirmed_identity ?? ''}
+                oninput={(event) => {
+                  const value = event.currentTarget.value.trim();
+                  data!.settings[service].confirmed_identity = value || null;
+                }}
+                placeholder="Enter a verified instance or account identity"
+              />
+            </label>
+          {/if}
         </div>
       {/each}
-      <label class="check">
-        <input type="checkbox" bind:checked={data.settings.discord_enabled} />
-        Enable Discord notifications (not supported yet)
-      </label>
-      {#each credentials as item (item.key)}
+      <div class="integration">
+        <h3>Discord notifications</h3>
+        <label class="check">
+          <input type="checkbox" bind:checked={data.settings.discord_enabled} />
+          Enable Discord notifications
+        </label>
+        <div class="credential-inline">
+          <label>
+            Discord webhook URL ({data.credentials.discord_webhook})
+            <input
+              type="password"
+              autocomplete="off"
+              disabled={data.credentials.discord_webhook === 'external'}
+              value={pending.discord_webhook ?? ''}
+              oninput={(e) => {
+                const value = e.currentTarget.value;
+                if (value) pending.discord_webhook = value;
+                else delete pending.discord_webhook;
+              }}
+            />
+          </label>
+          <div class="actions">
+            <button
+              disabled={data.credentials.discord_webhook === 'external'}
+              onclick={() => {
+                pending.discord_webhook = null;
+              }}
+            >
+              Remove on save
+            </button>
+            <button disabled={busy} onclick={testDiscord}>
+              Send test notification
+            </button>
+            {#if pending.discord_webhook === null}
+              <span>Removal staged</span>
+            {/if}
+          </div>
+        </div>
+        {#if discordNotice}
+          <p class="hint" role="status">{discordNotice}</p>
+        {/if}
+      </div>
+      {#each otherCredentials as item (item.key)}
         <div class="credential">
           <label>
             {item.label} ({data.credentials[item.key]})
@@ -608,8 +770,9 @@
         </div>
       {/each}
       <p>
-        ComicVine and notification credentials are stored for future module
-        wiring; connection tests are available for Kapowarr and Kavita only.
+        Kapowarr, Kavita, Discord, and inbound webhook tokens are active when
+        configured. ComicVine API key is optional for future metadata
+        enrichment.
       </p>
     </section>
     <section>
@@ -620,12 +783,6 @@
       <label>
         Settings JSON <textarea rows="7" bind:value={portable}></textarea>
       </label>
-      {#if isDestructive}
-        <label class="check">
-          <input type="checkbox" bind:checked={confirmDestructive} />
-          I confirm saving write / source-removal / retention-write settings
-        </label>
-      {/if}
       <div class="actions">
         <button onclick={exportConfig}>
           Export saved configuration
@@ -747,5 +904,31 @@
   .credential {
     border-top: 1px solid #373a55;
     padding: 0.8rem 0;
+  }
+  .credential-inline {
+    margin: 0.5rem 0;
+  }
+  .hint {
+    font-size: 0.92rem;
+    margin: 0.6rem 0;
+  }
+  .identity-box {
+    margin: 0.8rem 0;
+    padding: 0.75rem 0.9rem;
+    border-radius: 0.5rem;
+    border: 1px solid #555978;
+    background: #14172b;
+  }
+  .identity-box p {
+    margin: 0.35rem 0 0;
+  }
+  .identity-box.ok {
+    border-color: #2ecc71;
+  }
+  .identity-box.warn {
+    border-color: #f1c40f;
+  }
+  .identity-box.error {
+    border-color: #e74c3c;
   }
 </style>
