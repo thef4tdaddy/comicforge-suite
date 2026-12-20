@@ -1,3 +1,12 @@
+export type CycleProgress = {
+  phase: string;
+  volumes_processed: number;
+  volumes_total: number;
+  batches_processed: number;
+  archives_inspected?: number;
+  last_archive_activity_at?: number | null;
+};
+
 export type LifecycleStatus = {
   running: boolean;
   healthy: boolean;
@@ -15,12 +24,7 @@ export type LifecycleStatus = {
   delay_reason: string | null;
   webhook_verified: boolean;
   webhook_last_received?: number | null;
-  cycle_progress?: {
-    phase: string;
-    volumes_processed: number;
-    volumes_total: number;
-    batches_processed: number;
-  };
+  cycle_progress?: CycleProgress;
 };
 
 export type IntegrationDashboardStatus = {
@@ -164,6 +168,39 @@ const CYCLE_PHASE_LABELS: Record<string, string> = {
 export function formatCyclePhase(phase: string | null | undefined): string {
   if (!phase) return 'Idle';
   return CYCLE_PHASE_LABELS[phase] ?? phase.replace(/_/g, ' ');
+}
+
+export type ArchivePlanningActivity = {
+  inspectedLabel: string | null;
+  lastActivityLabel: string | null;
+};
+
+export function formatArchivePlanningActivity(
+  progress: CycleProgress | null | undefined,
+): ArchivePlanningActivity | null {
+  if (!progress || progress.phase !== 'archive_planning') {
+    return null;
+  }
+  const hasCount =
+    typeof progress.archives_inspected === 'number' &&
+    Number.isFinite(progress.archives_inspected) &&
+    progress.archives_inspected >= 0;
+  const hasTimestampField = progress.last_archive_activity_at !== undefined;
+  if (!hasCount && !hasTimestampField) {
+    return null;
+  }
+  const inspectedLabel = hasCount
+    ? `${progress.archives_inspected} ${progress.archives_inspected === 1 ? 'archive' : 'archives'} inspected`
+    : null;
+  const lastActivityLabel =
+    typeof progress.last_archive_activity_at === 'number' &&
+    Number.isFinite(progress.last_archive_activity_at) &&
+    progress.last_archive_activity_at > 0
+      ? `Last archive activity: ${formatTimestamp(progress.last_archive_activity_at)}`
+      : hasTimestampField
+        ? 'Last archive activity: None yet'
+        : null;
+  return { inspectedLabel, lastActivityLabel };
 }
 
 export function formatNextRun(

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  formatArchivePlanningActivity,
   formatCyclePhase,
   formatNextRun,
   formatTimestamp,
@@ -80,5 +81,84 @@ describe('opsRequest', () => {
         delay_reason: null,
       }),
     ).toBe('Manual / idle');
+  });
+
+  it('formats in-batch archive planning activity separately from completed volumes', () => {
+    const ts = 1_700_000_123;
+    const active = formatArchivePlanningActivity({
+      phase: 'archive_planning',
+      volumes_processed: 50,
+      volumes_total: 347,
+      batches_processed: 1,
+      archives_inspected: 64,
+      last_archive_activity_at: ts,
+    });
+    expect(active).toEqual({
+      inspectedLabel: '64 archives inspected',
+      lastActivityLabel: `Last archive activity: ${formatTimestamp(ts)}`,
+    });
+
+    // Single large archive updating timestamp while count is still 0.
+    const largeArchive = formatArchivePlanningActivity({
+      phase: 'archive_planning',
+      volumes_processed: 0,
+      volumes_total: 347,
+      batches_processed: 0,
+      archives_inspected: 0,
+      last_archive_activity_at: ts,
+    });
+    expect(largeArchive).toEqual({
+      inspectedLabel: '0 archives inspected',
+      lastActivityLabel: `Last archive activity: ${formatTimestamp(ts)}`,
+    });
+
+    // Singular archive label.
+    expect(
+      formatArchivePlanningActivity({
+        phase: 'archive_planning',
+        volumes_processed: 0,
+        volumes_total: 10,
+        batches_processed: 0,
+        archives_inspected: 1,
+        last_archive_activity_at: ts,
+      })?.inspectedLabel,
+    ).toBe('1 archive inspected');
+
+    // Explicit zero count and null timestamp before first observed archive work.
+    expect(
+      formatArchivePlanningActivity({
+        phase: 'archive_planning',
+        volumes_processed: 0,
+        volumes_total: 347,
+        batches_processed: 0,
+        archives_inspected: 0,
+        last_archive_activity_at: null,
+      }),
+    ).toEqual({
+      inspectedLabel: '0 archives inspected',
+      lastActivityLabel: 'Last archive activity: None yet',
+    });
+
+    // Older backend responses lacking both fields gracefully omit the activity line.
+    expect(
+      formatArchivePlanningActivity({
+        phase: 'archive_planning',
+        volumes_processed: 50,
+        volumes_total: 347,
+        batches_processed: 1,
+      }),
+    ).toBeNull();
+
+    // Other phases do not show archive-planning activity.
+    expect(
+      formatArchivePlanningActivity({
+        phase: 'snapshot_fetch',
+        volumes_processed: 50,
+        volumes_total: 347,
+        batches_processed: 1,
+        archives_inspected: 0,
+        last_archive_activity_at: null,
+      }),
+    ).toBeNull();
   });
 });

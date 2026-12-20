@@ -21,6 +21,7 @@
     type BackendStatus,
   } from '../lib/backend';
   import {
+    formatArchivePlanningActivity,
     formatCyclePhase,
     formatNextRun,
     formatTimestamp,
@@ -47,6 +48,9 @@
       }),
       { pending: 0, review: 0, failed: 0 },
     ),
+  );
+  const archiveActivity = $derived(
+    formatArchivePlanningActivity(dashboard?.lifecycle.cycle_progress),
   );
   let busy = $state(false);
   let notice = $state('');
@@ -383,17 +387,35 @@
         </dl>
 
         {#if dashboard.lifecycle.cycle_progress && dashboard.lifecycle.cycle_progress.phase !== 'idle'}
-          <p class="progress-box">
-            {formatCyclePhase(dashboard.lifecycle.cycle_progress.phase)}:
-            <strong>
-              {dashboard.lifecycle.cycle_progress.volumes_processed}
-              {#if dashboard.lifecycle.cycle_progress.volumes_total > 0}
-                / {dashboard.lifecycle.cycle_progress.volumes_total}
-              {/if}
-            </strong>
-            volumes ·
-            {dashboard.lifecycle.cycle_progress.batches_processed} batches
-          </p>
+          <div class="progress-box">
+            <p class="progress-line">
+              {formatCyclePhase(dashboard.lifecycle.cycle_progress.phase)}:
+              <strong>
+                {dashboard.lifecycle.cycle_progress.volumes_processed}
+                {#if dashboard.lifecycle.cycle_progress.volumes_total > 0}
+                  / {dashboard.lifecycle.cycle_progress.volumes_total}
+                {/if}
+              </strong>
+              volumes complete ·
+              {dashboard.lifecycle.cycle_progress.batches_processed}
+              {dashboard.lifecycle.cycle_progress.batches_processed === 1
+                ? 'batch'
+                : 'batches'}
+            </p>
+            {#if archiveActivity}
+              <p class="progress-subline">
+                {#if archiveActivity.inspectedLabel}
+                  <strong>{archiveActivity.inspectedLabel}</strong>
+                {/if}
+                {#if archiveActivity.inspectedLabel && archiveActivity.lastActivityLabel}
+                  ·
+                {/if}
+                {#if archiveActivity.lastActivityLabel}
+                  <span>{archiveActivity.lastActivityLabel}</span>
+                {/if}
+              </p>
+            {/if}
+          </div>
         {/if}
 
         {#if dashboard.lifecycle.last_failed_error || dashboard.lifecycle.last_error}
@@ -649,6 +671,16 @@
     background: rgb(255 212 119 / 8%);
     color: #ffe3a3;
     font-size: 0.88rem;
+  }
+
+  .progress-line {
+    margin: 0;
+  }
+
+  .progress-subline {
+    margin: 0.3rem 0 0;
+    color: #f3d796;
+    font-size: 0.84rem;
   }
 
   .error-box {
