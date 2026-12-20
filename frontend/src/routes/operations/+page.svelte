@@ -1,21 +1,23 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import AdminSignIn from '../../lib/AdminSignIn.svelte';
+  import { accountRequest } from '../../lib/session';
+  import { onDestroy } from 'svelte';
   import {
+    clearAdminToken,
     dashboardPollIntervalMs,
-    getAdminToken,
     getAuthGeneration,
-    setAdminToken,
   } from '../../lib/auth';
   import {
+    OpsRequestError,
     formatTimestamp,
-    opsRequest,
+    sessionOpsRequest as opsRequest,
     type DashboardData,
     type OpsDelivery,
     type OpsJob,
     type RetentionReport,
   } from '../../lib/ops';
 
-  let token = $state(getAdminToken());
+  let signedIn = $state(false);
   let dashboard = $state<DashboardData | null>(null);
   let jobs = $state<OpsJob[]>([]);
   let deliveries = $state<OpsDelivery[]>([]);
@@ -38,10 +40,8 @@
     busy = true;
     try {
       const result = await opsRequest<{ dismissed: number }>(
-        token,
         '/deliveries/dismiss',
         'POST',
-        fetch,
         selectedDismissible,
       );
       selectedDeliveries = [];
@@ -75,7 +75,7 @@
 
   function schedulePoll() {
     stopPolling();
-    if (destroyed || !token || !dashboard) return;
+    if (destroyed || !signedIn || !dashboard) return;
     const delay = dashboardPollIntervalMs(dashboard.lifecycle.last_status);
     pollTimer = setTimeout(() => {
       void fetchOperations(true);
@@ -106,8 +106,7 @@
   }
 
   async function fetchOperations(silent = false) {
-    const reqToken = token.trim();
-    if (!reqToken) return;
+    if (!signedIn) return;
     const reqGen = getAuthGeneration();
     if (!silent) {
       busy = true;
@@ -124,19 +123,12 @@
       const query = parts.length ? `?${parts.join('&')}` : '';
 
       const [dash, jobRes, delRes, retRes] = await Promise.all([
-        opsRequest<DashboardData>(reqToken, '/dashboard'),
-        opsRequest<{ jobs: OpsJob[] }>(reqToken, '/jobs' + query),
-        opsRequest<{ deliveries: OpsDelivery[] }>(reqToken, '/deliveries'),
-        opsRequest<RetentionReport>(reqToken, '/retention'),
+        opsRequest<DashboardData>('/dashboard'),
+        opsRequest<{ jobs: OpsJob[] }>('/jobs' + query),
+        opsRequest<{ deliveries: OpsDelivery[] }>('/deliveries'),
+        opsRequest<RetentionReport>('/retention'),
       ]);
-      if (
-        destroyed ||
-        reqGen !== getAuthGeneration() ||
-        token.trim() !== reqToken
-      ) {
-        return;
-      }
-      if (!setAdminToken(reqToken, reqGen)) {
+      if (destroyed || reqGen !== getAuthGeneration() || !signedIn) {
         return;
       }
       dashboard = dash;
@@ -144,18 +136,23 @@
       deliveries = delRes.deliveries;
       retention = retRes;
       schedulePoll();
-    } catch {
-      if (
-        destroyed ||
-        reqGen !== getAuthGeneration() ||
-        token.trim() !== reqToken
-      ) {
+    } catch (error) {
+      if (destroyed || reqGen !== getAuthGeneration() || !signedIn) {
+        return;
+      }
+      if (error instanceof OpsRequestError && error.status === 401) {
+        stopPolling();
+        signedIn = false;
+        dashboard = null;
+        jobs = [];
+        deliveries = [];
+        retention = null;
+        notice = 'Your session expired. Sign in again.';
         return;
       }
       if (!silent) {
         dashboard = null;
-        notice =
-          'Could not unlock operations. Check the local admin token and backend.';
+        notice = 'Could not load operations. Check your session and backend.';
       } else {
         schedulePoll();
       }
@@ -170,12 +167,6 @@
     await fetchOperations(false);
   }
 
-  onMount(() => {
-    if (token) {
-      void refreshAll();
-    }
-  });
-
   onDestroy(() => {
     destroyed = true;
     stopPolling();
@@ -184,7 +175,7 @@
   async function cancelJob(id: string) {
     busy = true;
     try {
-      await opsRequest(token, `/jobs/${id}/cancel`, 'POST');
+      await opsRequest(`/jobs/${id}/cancel`, 'POST');
       notice = 'Job cancellation requested.';
       await refreshAll();
     } catch {
@@ -197,7 +188,7 @@
   async function acknowledgeJob(id: string) {
     busy = true;
     try {
-      await opsRequest(token, `/jobs/${id}/acknowledge`, 'POST');
+      await opsRequest(`/jobs/${id}/acknowledge`, 'POST');
       notice = 'Review item acknowledged (marked failed, not replayed).';
       await refreshAll();
     } catch {
@@ -210,7 +201,7 @@
   async function retryJob(id: string) {
     busy = true;
     try {
-      await opsRequest(token, `/jobs/${id}/retry`, 'POST');
+      await opsRequest(`/jobs/${id}/retry`, 'POST');
       await fetchOperations(true);
       notice = 'Stale job cleared and fresh reconciliation queued.';
     } catch {
@@ -224,7 +215,7 @@
   async function confirmRollback(id: string) {
     busy = true;
     try {
-      await opsRequest(token, `/jobs/${id}/rollback?confirm=true`, 'POST');
+      await opsRequest(`/jobs/${id}/rollback?confirm=true`, 'POST');
       pendingRollbackId = null;
       await fetchOperations(true);
       notice =
@@ -241,7 +232,6 @@
     busy = true;
     try {
       await opsRequest(
-        token,
         `/deliveries/${id}/retry${rebind ? '?rebind=true' : ''}`,
         'POST',
       );
@@ -257,7 +247,7 @@
   async function exportReport() {
     busy = true;
     try {
-      const data = await opsRequest<Record<string, unknown>>(token, '/report');
+      const data = await opsRequest<Record<string, unknown>>('/report');
       reportJson = JSON.stringify(data, null, 2);
       notice = 'Operational report exported (sanitized, no credentials).';
     } catch {
@@ -266,33 +256,45 @@
       busy = false;
     }
   }
+  async function lock() {
+    try {
+      await accountRequest('/logout', 'POST');
+    } catch {
+      notice = 'Could not sign out. Try again.';
+      return;
+    }
+    stopPolling();
+    clearAdminToken();
+    signedIn = false;
+    dashboard = null;
+    jobs = [];
+    deliveries = [];
+    retention = null;
+    reportJson = '';
+    notice = '';
+  }
 </script>
 
 <svelte:head><title>Diagnostics · ComicForge</title></svelte:head>
 
 {#if dashboard}
-  <div class="actions">
-    <a href="#jobs-title">Jobs &amp; review</a>
-    <a href="#del-title">Deliveries</a>
-    <a href="#rep-title">Reports</a>
+  <nav class="actions section-nav" aria-label="Diagnostics sections">
+    <a class="section-link" href="#jobs-title">Jobs &amp; review</a>
+    <a class="section-link" href="#del-title">Deliveries</a>
+    <a class="section-link" href="#rep-title">Reports</a>
     <button disabled={busy} onclick={refreshAll}>Refresh</button>
-  </div>
+    <button onclick={lock}>Sign out</button>
+  </nav>
 {/if}
 
 {#if !dashboard}
-  <section class="surface">
-    <h2>Unlock diagnostics</h2>
-    <p>
-      Enter the local administrator token from the state directory. It is kept
-      in memory only.
-    </p>
-    <label>
-      Admin token
-      <input type="password" bind:value={token} autocomplete="off" />
-    </label>
-    <button class="primary" disabled={busy || !token} onclick={refreshAll}>
-      Unlock
-    </button>
+  <section class="surface" aria-label="Administrator sign-in">
+    <AdminSignIn
+      onSignedIn={() => {
+        signedIn = true;
+        void refreshAll();
+      }}
+    />
   </section>
 {:else}
   <section class="surface" aria-labelledby="jobs-title">
@@ -652,8 +654,32 @@
   }
   .actions {
     display: flex;
+    align-items: center;
     gap: 0.5rem;
     flex-wrap: wrap;
+  }
+  .section-link,
+  .section-link:visited {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.55rem 0.85rem;
+    border: 1px solid #555978;
+    border-radius: 0.4rem;
+    background: #292d49;
+    color: #f7f3eb;
+    font: inherit;
+    font-weight: 600;
+    text-decoration: none;
+  }
+  .section-link:hover {
+    border-color: #ffd477;
+    background: #33385a;
+    color: #ffedcb;
+  }
+  .section-link:focus-visible {
+    border-color: #ffd477;
+    outline: 2px solid #ffd477;
+    outline-offset: 2px;
   }
   .rollback-details {
     flex-basis: 100%;

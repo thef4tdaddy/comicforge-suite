@@ -8,8 +8,8 @@ from typing import Literal
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
+from comicforge.api.auth import authorize_admin
 from comicforge.core.operations import OperationsService
-from comicforge.core.settings import token_matches
 from comicforge.integrations.delivery import DeliveryState
 from comicforge.modules.audit.retention import RetentionService
 
@@ -20,12 +20,7 @@ def operations_router(get_ops: Callable[[], OperationsService]) -> APIRouter:
     def authorize(request: Request) -> OperationsService:
         try:
             ops = get_ops()
-            authorization = request.headers.get("authorization", "")
-            token = (
-                authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else ""
-            )
-            if not token_matches(ops.jobs.directory, token):
-                raise HTTPException(401, "Admin authorization required")
+            authorize_admin(request)
             return ops
         except HTTPException:
             raise

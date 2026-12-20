@@ -96,25 +96,52 @@ networks:
 
 ---
 
-## 2. Initial Admin Unlock
+## 2. Set up the administrator account
 
-ComicForge protects `/settings` and `/operations` with a local administrator bearer token rather than multi-user accounts or browser cookies.
-
-1. When the container starts (or when `/settings` is first accessed), ComicForge generates a 384-bit random token and writes it to `/config/core/admin-token` (mode `0600`).
-2. Read the token privately on the host:
+Open ComicForge in your browser. On an existing installation, the local admin token
+links the new username and password to the existing settings and migrated state.
+Read it locally with:
 
 ```sh
-cat ./config/core/admin-token
+sudo docker exec comicforge cat /config/core/admin-token
 ```
 
-3. Open `http://<your-host-or-nas>:8000/settings`.
-4. Paste the token into **Admin token** and click **Unlock**.
+Enter the token once, then choose a username and a new password of at least 12
+characters. ComicForge supports one administrator. You can sign in with the
+username and password after enrollment, including after restart. **Remember me**
+keeps the browser session for up to 30 days; otherwise it is a browser session
+cookie with a 12-hour server-side expiry. Use HTTPS for remote access and
+configure your trusted reverse proxy so the app sees the HTTPS request scheme.
 
-- The token is held in browser memory only (never stored in `localStorage` or cookies). Refreshing the page or clicking **Lock settings** / **Lock** clears it.
-- Do not paste the token into logs, public networks, or bug reports. Use HTTPS or a trusted local tunnel when accessing remotely.
-- To rotate the token, stop ComicForge, delete `./config/core/admin-token`, start ComicForge again, and unlock with the newly generated token.
+The legacy token stops working as an API bearer credential once enrollment
+succeeds. Before enrolling, identify any scripts using that token. In **Settings
+→ Administrator account**, create a separate API key for each script, save it
+when it is shown, and use it as `Authorization: Bearer <key>`. API keys grant
+administrator access. Revoke a key from the same screen when it is no longer
+needed. Health monitoring endpoints remain public.
 
----
+Use **Administrator account** to change your password. If you forget it, use the
+local console and run the recovery command as the container's configured user:
+
+```sh
+sudo docker exec -it comicforge python -m comicforge.core.admin_auth --state-dir /config/core
+```
+
+Recovery resets the password for the existing username and signs out browser
+sessions. It keeps settings, library state and existing automation keys. Keep
+the original token file until account recovery has been verified. Legacy
+compatibility cleanup is tracked in #122.
+
+**Rollback and database restore notes:**
+- **Image rollback:** Downgrading to a pre-enrollment image restores acceptance of
+  `/config/core/admin-token` as a bearer credential and ignores enrolled password
+  sessions and API keys. Rotate or remove `/config/core/admin-token` (or restrict
+  network access) before reopening a downgraded container.
+- **Database backup restore:** `core.sqlite3` stores enrolled credentials, active
+  sessions, and API key hashes. After restoring an older database snapshot, run
+  the password recovery command above (which signs out restored browser sessions)
+  and review/revoke any restored API keys under **Settings → Account** before
+  reopening access.
 
 ## 3. Library Mount & Path Mapping
 

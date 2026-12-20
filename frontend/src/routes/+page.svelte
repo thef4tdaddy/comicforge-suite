@@ -1,4 +1,7 @@
 <script lang="ts">
+  import AdminSignIn from '../lib/AdminSignIn.svelte';
+  import { accountRequest } from '../lib/session';
+
   import { resolve } from '$app/paths';
   import { onDestroy, onMount } from 'svelte';
   import forgeTagIcon from '../../../assets/branding/icons/forgetag.svg';
@@ -9,10 +12,9 @@
     forgeaudit: { label: 'ForgeAudit', icon: forgeAuditIcon },
   };
   import {
+    clearAdminToken,
     dashboardPollIntervalMs,
-    getAdminToken,
     getAuthGeneration,
-    setAdminToken,
   } from '../lib/auth';
   import {
     BackendConnectionError,
@@ -21,12 +23,13 @@
     type BackendStatus,
   } from '../lib/backend';
   import {
+    OpsRequestError,
     createNextRunTicker,
     formatArchivePlanningActivity,
     formatCyclePhase,
     formatLatestJob,
     formatTimestamp,
-    opsRequest,
+    sessionOpsRequest as opsRequest,
     type DashboardData,
   } from '../lib/ops';
 
@@ -37,7 +40,7 @@
   let backend = $state<BackendStatus | null>(null);
   let failedReadiness = $state<BackendReadiness | null>(null);
 
-  let token = $state(getAdminToken());
+  let signedIn = $state(false);
   let dashboard = $state<DashboardData | null>(null);
   const deliveryCounts = $derived(
     Object.values(dashboard?.adapters ?? {}).reduce(
@@ -77,7 +80,7 @@
 
   function schedulePoll() {
     stopPolling();
-    if (destroyed || !token || !dashboard) return;
+    if (destroyed || !signedIn || !dashboard) return;
     const delay = dashboardPollIntervalMs(dashboard.lifecycle.last_status);
     pollTimer = setTimeout(() => {
       void Promise.all([refreshBackend(true), refreshDashboard(true)]);
@@ -110,41 +113,36 @@
   }
 
   async function refreshDashboard(silent = false) {
-    const reqToken = token.trim();
-    if (!reqToken) return;
+    if (!signedIn) return;
     const reqGen = getAuthGeneration();
     if (!silent) {
       busy = true;
       notice = '';
     }
     try {
-      const dash = await opsRequest<DashboardData>(reqToken, '/dashboard');
-      if (
-        destroyed ||
-        reqGen !== getAuthGeneration() ||
-        token.trim() !== reqToken
-      ) {
-        return;
-      }
-      if (!setAdminToken(reqToken, reqGen)) {
+      const dash = await opsRequest<DashboardData>('/dashboard');
+      if (destroyed || reqGen !== getAuthGeneration() || !signedIn) {
         return;
       }
       dashboard = dash;
       nextRunTicker.update(dash.lifecycle);
       schedulePoll();
-    } catch {
-      if (
-        destroyed ||
-        reqGen !== getAuthGeneration() ||
-        token.trim() !== reqToken
-      ) {
+    } catch (error) {
+      if (destroyed || reqGen !== getAuthGeneration() || !signedIn) {
+        return;
+      }
+      if (error instanceof OpsRequestError && error.status === 401) {
+        stopPolling();
+        nextRunTicker.stop();
+        signedIn = false;
+        dashboard = null;
+        notice = 'Your session expired. Sign in again.';
         return;
       }
       if (!silent) {
         dashboard = null;
         nextRunTicker.update(null);
-        notice =
-          'Could not unlock dashboard. Check the local admin token and backend.';
+        notice = 'Could not load dashboard. Check your session and backend.';
       } else {
         schedulePoll();
       }
@@ -156,14 +154,14 @@
   }
 
   async function triggerReconcile() {
-    if (!token.trim()) return;
+    if (!signedIn) return;
     busy = true;
     notice = '';
     try {
       const res = await opsRequest<{
         accepted: boolean;
         already_pending: boolean;
-      }>(token, '/reconcile', 'POST');
+      }>('/reconcile', 'POST');
       notice = res.already_pending
         ? 'Reconciliation cycle was already queued.'
         : 'Reconciliation cycle requested.';
@@ -175,11 +173,23 @@
     }
   }
 
+  async function lock() {
+    try {
+      await accountRequest('/logout', 'POST');
+    } catch {
+      notice = 'Could not sign out. Try again.';
+      return;
+    }
+    stopPolling();
+    nextRunTicker.stop();
+    clearAdminToken();
+    signedIn = false;
+    dashboard = null;
+    notice = '';
+  }
+
   onMount(() => {
     void refreshBackend();
-    if (token) {
-      void refreshDashboard();
-    }
   });
 
   onDestroy(() => {
@@ -249,7 +259,7 @@
                 .status}.
             {/if}
             {#if !dashboard}
-              Unlock the dashboard to see which items need attention.
+              Sign in to see which items need attention.
             {:else if !deliveryCounts.review && !deliveryCounts.failed && !['review', 'skipped'].includes(dashboard.retention?.last_run?.status ?? '')}
               Readiness reported a warning. Refresh status or check Diagnostics.
             {/if}
@@ -260,7 +270,7 @@
           {#if failedReadiness}
             Readiness reported storage: {failedReadiness.storage}, scheduler:
             {failedReadiness.scheduler}, cycle: {failedReadiness.cycleStatus}.
-            You can still unlock diagnostics below.
+            You can still sign in below.
           {:else}
             The backend responded with a readiness failure. Check diagnostics
             below or container logs.
@@ -287,43 +297,20 @@
       </button>
       <a class="action-link" href={resolve('/operations')}>Diagnostics</a>
       <a class="action-link" href={resolve('/settings')}>Settings</a>
+      {#if dashboard}
+        <button class="action-button" onclick={lock}>Sign out</button>
+      {/if}
     </div>
   </section>
 
   {#if !dashboard}
-    <section class="panel surface" aria-labelledby="unlock-title">
-      <p class="eyebrow">OPERATIONAL DASHBOARD</p>
-      <h2 id="unlock-title">Unlock live operational status</h2>
-      <p class="status-detail">
-        Enter the local administrator token from
-        <code>/config/core/admin-token</code>. It is shared in memory across
-        Dashboard, Diagnostics, and Settings during this tab session and never
-        stored on disk or in browser storage.
-      </p>
-      <form
-        class="unlock-form"
-        onsubmit={(event) => {
-          event.preventDefault();
+    <section class="panel surface" aria-label="Administrator sign-in">
+      <AdminSignIn
+        onSignedIn={() => {
+          signedIn = true;
           void refreshDashboard();
         }}
-      >
-        <label class="token-label">
-          <span>Admin token</span>
-          <input
-            type="password"
-            bind:value={token}
-            autocomplete="off"
-            placeholder="Paste local admin token"
-          />
-        </label>
-        <button
-          class="primary-button"
-          type="submit"
-          disabled={busy || !token.trim()}
-        >
-          {busy ? 'Unlocking…' : 'Unlock dashboard'}
-        </button>
-      </form>
+      />
       {#if notice}
         <p class="notice" role="status">{notice}</p>
       {/if}
@@ -762,31 +749,6 @@
     border-color: #ffd477;
     background: #ffd477;
     color: #101222;
-  }
-
-  .unlock-form {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-end;
-    gap: 0.75rem;
-    margin-top: 0.9rem;
-  }
-
-  .token-label {
-    display: flex;
-    min-width: 18rem;
-    flex: 1;
-    flex-direction: column;
-    gap: 0.35rem;
-    font-size: 0.85rem;
-  }
-
-  .token-label input {
-    padding: 0.55rem 0.75rem;
-    border: 1px solid #4d5170;
-    border-radius: 0.5rem;
-    background: #14172b;
-    color: #f7f3eb;
   }
 
   .grid {
