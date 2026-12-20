@@ -16,6 +16,11 @@ RUN python -m pip wheel --no-cache-dir --wheel-dir /wheels ".[conversion]"
 
 FROM python:3.13-slim-bookworm@sha256:e7eb637a371cde6969075753238611dfda78dc9eeea4b5790708ebf4f1addee7 AS runtime
 
+LABEL org.opencontainers.image.title="ComicForge" \
+      org.opencontainers.image.description="Self-hosted, filesystem-first digital comic library management suite" \
+      org.opencontainers.image.source="https://github.com/thef4tdaddy/comicforge-suite" \
+      org.opencontainers.image.licenses="PolyForm-Noncommercial-1.0.0"
+
 ARG COMICFORGE_DEFAULT_LOG_LEVEL=INFO
 ARG COMICFORGE_BUILD_REVISION
 ARG COMICFORGE_BUILD_CHANNEL=local
@@ -36,9 +41,12 @@ RUN apt-get update \
     && chown comicforge:comicforge /config
 
 WORKDIR /app
-COPY --from=build /wheels /wheels
-RUN python -m pip install --no-cache-dir --no-index --find-links=/wheels "comicforge-suite[conversion]" \
-    && rm -rf /wheels
+RUN --mount=type=bind,from=build,source=/wheels,target=/wheels \
+    python -m pip install --no-cache-dir --no-index --find-links=/wheels "comicforge-suite[conversion]" \
+    && python -m pip uninstall -y pip setuptools \
+    && rm -rf /usr/local/lib/python3.13/site-packages/pip* \
+              /usr/local/lib/python3.13/site-packages/setuptools* \
+              /usr/local/bin/pip*
 COPY --from=frontend-build /build/frontend/build /app/frontend
 
 USER 10001:10001
