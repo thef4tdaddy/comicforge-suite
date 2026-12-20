@@ -8,7 +8,7 @@ import struct
 import time
 import zipfile
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -90,6 +90,8 @@ def plan(
     root: Path,
     *,
     now: float | None = None,
+    stopping: Callable[[], bool] | None = None,
+    on_file_progress: Callable[[int, int], None] | None = None,
 ) -> list[FilePlan]:
     """Build read-only per-file plans from normalized volume/issue/file mappings.
 
@@ -111,40 +113,61 @@ def plan(
     timestamp = time.time() if now is None else now
     if not math.isfinite(timestamp):
         raise ValueError("Invalid planning timestamp")
+    ordered = sorted(associations.items(), key=lambda item: str(item[0]))
+    total_files = len(ordered)
     results: list[FilePlan] = []
-    for path, matches in sorted(associations.items(), key=lambda item: str(item[0])):
+    for index, (path, matches) in enumerate(ordered, start=1):
+        if stopping is not None and stopping():
+            raise archive.InspectionCancelled("Metadata planning cancelled")
         if len(matches) != 1:
             results.append(
                 FilePlan(path, "review", reason="File maps to multiple issues or volumes")
             )
+            if on_file_progress is not None:
+                on_file_progress(index, total_files)
             continue
         volume, issue, has_multiple_files = matches[0]
         if has_multiple_files:
             results.append(FilePlan(path, "review", reason="Issue maps to multiple files"))
+            if on_file_progress is not None:
+                on_file_progress(index, total_files)
             continue
         if path.suffix.casefold() != ".cbz":
             results.append(
                 FilePlan(path, "review", reason="Only CBZ metadata planning is supported")
             )
+            if on_file_progress is not None:
+                on_file_progress(index, total_files)
             continue
         try:
             if path.is_symlink() or not path.resolve(strict=True).is_relative_to(library_root):
                 raise ValueError("Path outside library root or symlink")
             if timestamp - path.stat().st_mtime < _SETTLING_SECONDS:
                 raise ValueError("Recently changed file; retry later")
-            source = archive.inspect_archive(path, library_root)
+            source = archive.inspect_archive(
+                path,
+                library_root,
+                stopping=stopping,
+                on_bytes_read=(
+                    (lambda _bytes, i=index, t=total_files: on_file_progress(i - 1, t))
+                    if on_file_progress is not None
+                    else None
+                ),
+            )
             if any(source.tags.get(field) for field in _OVERRIDE_FIELDS):
                 raise ValueError("Grouping override tag present; manual review required")
             fields = desired_tags(volume, issue)
-            metadata_plan = archive.plan_metadata(path, library_root, fields)
-            if metadata_plan.source != source.source:
-                raise ValueError("Source changed during metadata planning")
+            metadata_plan = archive.plan_metadata(path, library_root, fields, snapshot=source)
             status: Literal["proposed", "unchanged"] = (
                 "proposed" if metadata_plan.changes else "unchanged"
             )
             results.append(FilePlan(path, status, metadata_plan))
+        except archive.InspectionCancelled:
+            raise
         except _REVIEW_ERRORS as exc:
             results.append(FilePlan(path, "review", reason=str(exc)))
+        if on_file_progress is not None:
+            on_file_progress(index, total_files)
     return results
 
 
