@@ -6,7 +6,7 @@
     active,
     onLock,
   }: {
-    active: 'dashboard' | 'diagnostics' | 'settings';
+    active: 'dashboard' | 'diagnostics' | 'settings' | null;
     onLock?: () => void;
   } = $props();
 </script>
@@ -43,8 +43,6 @@
 
 <style>
   header {
-    width: min(100% - 2.5rem, 72rem);
-    margin-inline: auto;
     min-height: 4.75rem;
     display: flex;
     align-items: center;

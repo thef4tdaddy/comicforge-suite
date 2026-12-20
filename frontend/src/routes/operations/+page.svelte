@@ -1,8 +1,6 @@
 <script lang="ts">
-  import AppHeader from '../../lib/AppHeader.svelte';
   import { onDestroy, onMount } from 'svelte';
   import {
-    clearAdminToken,
     dashboardPollIntervalMs,
     getAdminToken,
     getAuthGeneration,
@@ -232,288 +230,256 @@
       busy = false;
     }
   }
-
-  function lock() {
-    stopPolling();
-    clearAdminToken();
-    token = '';
-    dashboard = null;
-    jobs = [];
-    deliveries = [];
-    retention = null;
-    reportJson = '';
-    notice = '';
-  }
 </script>
 
 <svelte:head><title>Diagnostics · ComicForge</title></svelte:head>
 
-<AppHeader active="diagnostics" onLock={dashboard ? lock : undefined} />
-<main>
-  <h1>Diagnostics</h1>
-  {#if dashboard}
-    <div class="actions">
-      <a href="#jobs-title">Jobs &amp; review</a>
-      <a href="#del-title">Deliveries</a>
-      <a href="#rep-title">Reports</a>
-      <button disabled={busy} onclick={refreshAll}>Refresh</button>
-    </div>
-  {/if}
+{#if dashboard}
+  <div class="actions">
+    <a href="#jobs-title">Jobs &amp; review</a>
+    <a href="#del-title">Deliveries</a>
+    <a href="#rep-title">Reports</a>
+    <button disabled={busy} onclick={refreshAll}>Refresh</button>
+  </div>
+{/if}
 
-  {#if !dashboard}
-    <section>
-      <h2>Unlock diagnostics</h2>
-      <p>
-        Enter the local administrator token from the state directory. It is kept
-        in memory only.
-      </p>
+{#if !dashboard}
+  <section class="surface">
+    <h2>Unlock diagnostics</h2>
+    <p>
+      Enter the local administrator token from the state directory. It is kept
+      in memory only.
+    </p>
+    <label>
+      Admin token
+      <input type="password" bind:value={token} autocomplete="off" />
+    </label>
+    <button class="primary" disabled={busy || !token} onclick={refreshAll}>
+      Unlock
+    </button>
+  </section>
+{:else}
+  <section class="surface" aria-labelledby="jobs-title">
+    <h2 id="jobs-title">Jobs &amp; review queue</h2>
+    <div class="filters">
       <label>
-        Admin token
-        <input type="password" bind:value={token} autocomplete="off" />
+        Library
+        <input bind:value={filterLibrary} placeholder="All libraries" />
       </label>
-      <button class="primary" disabled={busy || !token} onclick={refreshAll}>
-        Unlock
-      </button>
-    </section>
-  {:else}
-    <section aria-labelledby="jobs-title">
-      <h2 id="jobs-title">Jobs &amp; review queue</h2>
-      <div class="filters">
-        <label>
-          Library
-          <input bind:value={filterLibrary} placeholder="All libraries" />
-        </label>
-        <label>
-          Status
-          <select bind:value={filterStatus}>
-            <option value="">All</option>
-            <option value="review">Review</option>
-            <option value="failed">Failed</option>
-            <option value="queued">Queued</option>
-            <option value="running">Running</option>
-            <option value="completed">Completed</option>
-            <option value="cancelled">Cancelled</option>
-          </select>
-        </label>
-        <label>
-          Search
-          <input bind:value={search} placeholder="Filename or job kind" />
-        </label>
-        <button disabled={busy} onclick={refreshAll}>Apply filters</button>
-      </div>
-      {#if jobs.length === 0}
-        <p>No jobs match the current filter.</p>
-      {:else}
-        <div class="table-wrap">
-          <table>
-            <thead>
+      <label>
+        Status
+        <select bind:value={filterStatus}>
+          <option value="">All</option>
+          <option value="review">Review</option>
+          <option value="failed">Failed</option>
+          <option value="queued">Queued</option>
+          <option value="running">Running</option>
+          <option value="completed">Completed</option>
+          <option value="cancelled">Cancelled</option>
+        </select>
+      </label>
+      <label>
+        Search
+        <input bind:value={search} placeholder="Filename or job kind" />
+      </label>
+      <button disabled={busy} onclick={refreshAll}>Apply filters</button>
+    </div>
+    {#if jobs.length === 0}
+      <p>No jobs match the current filter.</p>
+    {:else}
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Library / File</th>
+              <th>Kind / Mode</th>
+              <th>Status</th>
+              <th>Error / Outcome</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each jobs as job (job.id)}
               <tr>
-                <th>Library / File</th>
-                <th>Kind / Mode</th>
-                <th>Status</th>
-                <th>Error / Outcome</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {#each jobs as job (job.id)}
-                <tr>
-                  <td><code>{job.library_id}/{job.relative_path}</code></td>
-                  <td>
-                    {job.kind} ({job.mode}{#if job.settings_revision != null},
-                      rev {job.settings_revision}{/if})
-                  </td>
-                  <td><strong>{job.status}</strong></td>
-                  <td>
-                    {job.error ??
-                      (job.result?.action ? String(job.result.action) : '—')}
-                    {#if job.result?.backup_sha256}
-                      <br /><small>
-                        backup: {String(job.result.backup_sha256).slice(0, 12)}
-                      </small>
-                    {/if}
-                  </td>
-                  <td class="actions">
-                    {#if job.status === 'queued' || job.status === 'running'}
-                      <button disabled={busy} onclick={() => cancelJob(job.id)}>
+                <td><code>{job.library_id}/{job.relative_path}</code></td>
+                <td>
+                  {job.kind} ({job.mode}{#if job.settings_revision != null}, rev {job.settings_revision}{/if})
+                </td>
+                <td><strong>{job.status}</strong></td>
+                <td>
+                  {job.error ??
+                    (job.result?.action ? String(job.result.action) : '—')}
+                  {#if job.result?.backup_sha256}
+                    <br /><small>
+                      backup: {String(job.result.backup_sha256).slice(0, 12)}
+                    </small>
+                  {/if}
+                </td>
+                <td class="actions">
+                  {#if job.status === 'queued' || job.status === 'running'}
+                    <button disabled={busy} onclick={() => cancelJob(job.id)}>
+                      Cancel
+                    </button>
+                  {/if}
+                  {#if job.retry_eligible}
+                    <button disabled={busy} onclick={() => retryJob(job.id)}>
+                      Retry / Reconcile
+                    </button>
+                  {/if}
+                  {#if job.status === 'review'}
+                    <button
+                      disabled={busy}
+                      onclick={() => acknowledgeJob(job.id)}
+                    >
+                      Acknowledge (mark failed)
+                    </button>
+                  {/if}
+                  {#if job.rollback_eligible}
+                    {#if pendingRollbackId === job.id}
+                      <button
+                        class="primary"
+                        disabled={busy}
+                        onclick={() => confirmRollback(job.id)}
+                      >
+                        Confirm metadata-only rollback
+                      </button>
+                      <button
+                        disabled={busy}
+                        onclick={() => (pendingRollbackId = null)}
+                      >
                         Cancel
                       </button>
-                    {/if}
-                    {#if job.retry_eligible}
-                      <button disabled={busy} onclick={() => retryJob(job.id)}>
-                        Retry / Reconcile
-                      </button>
-                    {/if}
-                    {#if job.status === 'review'}
+                    {:else}
                       <button
                         disabled={busy}
-                        onclick={() => acknowledgeJob(job.id)}
+                        onclick={() => (pendingRollbackId = job.id)}
                       >
-                        Acknowledge (mark failed)
+                        Rollback metadata
                       </button>
                     {/if}
-                    {#if job.rollback_eligible}
-                      {#if pendingRollbackId === job.id}
-                        <button
-                          class="primary"
-                          disabled={busy}
-                          onclick={() => confirmRollback(job.id)}
-                        >
-                          Confirm metadata-only rollback
-                        </button>
-                        <button
-                          disabled={busy}
-                          onclick={() => (pendingRollbackId = null)}
-                        >
-                          Cancel
-                        </button>
-                      {:else}
-                        <button
-                          disabled={busy}
-                          onclick={() => (pendingRollbackId = job.id)}
-                        >
-                          Rollback metadata
-                        </button>
-                      {/if}
-                    {/if}
-                  </td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
-      {/if}
-    </section>
-
-    <section aria-labelledby="del-title">
-      <h2 id="del-title">External refreshes &amp; scans</h2>
-      <p>
-        An <code>accepted</code> status means the remote API accepted the request;
-        import completion is not confirmed by HTTP acceptance.
-      </p>
-      {#if deliveries.length === 0}
-        <p>No external refresh or scan deliveries recorded.</p>
-      {:else}
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Adapter</th>
-                <th>Target</th>
-                <th>State</th>
-                <th>Attempts</th>
-                <th>Error</th>
-                <th>Actions</th>
+                  {/if}
+                </td>
               </tr>
-            </thead>
-            <tbody>
-              {#each deliveries as del (del.id)}
-                <tr>
-                  <td>{del.adapter}</td>
-                  <td><code>{del.library_id}:{del.target_key}</code></td>
-                  <td><strong>{del.state}</strong></td>
-                  <td>{del.attempts}/{del.max_attempts}</td>
-                  <td>{del.last_error ?? '—'}</td>
-                  <td class="actions">
-                    {#if del.state === 'failed' || del.state === 'review'}
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    {/if}
+  </section>
+
+  <section class="surface" aria-labelledby="del-title">
+    <h2 id="del-title">External refreshes &amp; scans</h2>
+    <p>
+      An <code>accepted</code> status means the remote API accepted the request; import
+      completion is not confirmed by HTTP acceptance.
+    </p>
+    {#if deliveries.length === 0}
+      <p>No external refresh or scan deliveries recorded.</p>
+    {:else}
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Adapter</th>
+              <th>Target</th>
+              <th>State</th>
+              <th>Attempts</th>
+              <th>Error</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each deliveries as del (del.id)}
+              <tr>
+                <td>{del.adapter}</td>
+                <td><code>{del.library_id}:{del.target_key}</code></td>
+                <td><strong>{del.state}</strong></td>
+                <td>{del.attempts}/{del.max_attempts}</td>
+                <td>{del.last_error ?? '—'}</td>
+                <td class="actions">
+                  {#if del.state === 'failed' || del.state === 'review'}
+                    <button
+                      disabled={busy}
+                      onclick={() => retryDelivery(del.id, false)}
+                    >
+                      Retry
+                    </button>
+                    {#if del.state === 'review'}
                       <button
                         disabled={busy}
-                        onclick={() => retryDelivery(del.id, false)}
+                        onclick={() => retryDelivery(del.id, true)}
                       >
-                        Retry
+                        Rebind &amp; retry
                       </button>
-                      {#if del.state === 'review'}
-                        <button
-                          disabled={busy}
-                          onclick={() => retryDelivery(del.id, true)}
-                        >
-                          Rebind &amp; retry
-                        </button>
-                      {/if}
                     {/if}
-                  </td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
-      {/if}
-    </section>
-
-    {#if retention}
-      <section aria-labelledby="ret-title">
-        <h2 id="ret-title">Retention status</h2>
-        <p>
-          Mode: <strong>{retention.mode}</strong> · Minimum age:
-          {retention.minimum_age_days} days · History records:
-          {retention.history_records}
-        </p>
-        {#if retention.candidates.length === 0}
-          <p>No active retention candidates.</p>
-        {:else}
-          <ul>
-            {#each retention.candidates as item (item.candidate_key)}
-              <li>
-                <code>{item.library_id}/{item.relative_path}</code> —
-                <strong>{item.status}</strong> (due {formatTimestamp(
-                  item.due_at,
-                )})
-                {#if item.reason}· {item.reason}{/if}
-              </li>
+                  {/if}
+                </td>
+              </tr>
             {/each}
-          </ul>
-        {/if}
-      </section>
-    {/if}
-
-    <section aria-labelledby="rep-title">
-      <div class="row-between">
-        <h2 id="rep-title">Sanitized JSON report</h2>
-        <button disabled={busy} onclick={exportReport}>Export report</button>
+          </tbody>
+        </table>
       </div>
-      {#if reportJson}
-        <textarea rows="10" readonly value={reportJson}></textarea>
-      {/if}
-    </section>
+    {/if}
+  </section>
 
-    <section aria-labelledby="mon-title">
-      <h2 id="mon-title">Monitoring endpoints (Uptime Kuma)</h2>
+  {#if retention}
+    <section class="surface" aria-labelledby="ret-title">
+      <h2 id="ret-title">Retention status</h2>
       <p>
-        Public, unauthenticated endpoints that expose no credentials, paths, or
-        library details. Point Uptime Kuma at <code>/api/health/ready</code>
-        (HTTP 200 when ready, HTTP 503 when unhealthy or stalled).
+        Mode: <strong>{retention.mode}</strong> · Minimum age:
+        {retention.minimum_age_days} days · History records:
+        {retention.history_records}
       </p>
-      <ul>
-        {#each monitorPaths as item (item.path)}
-          <li class="monitor-row">
-            <span>{item.label}: <code>{item.path}</code></span>
-            <button onclick={() => copyMonitorUrl(item.path)}>Copy URL</button>
-          </li>
-        {/each}
-      </ul>
+      {#if retention.candidates.length === 0}
+        <p>No active retention candidates.</p>
+      {:else}
+        <ul>
+          {#each retention.candidates as item (item.candidate_key)}
+            <li>
+              <code>{item.library_id}/{item.relative_path}</code> —
+              <strong>{item.status}</strong> (due {formatTimestamp(
+                item.due_at,
+              )})
+              {#if item.reason}· {item.reason}{/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
     </section>
   {/if}
 
-  <p role="status">{notice}</p>
-</main>
+  <section class="surface" aria-labelledby="rep-title">
+    <div class="row-between">
+      <h2 id="rep-title">Sanitized JSON report</h2>
+      <button disabled={busy} onclick={exportReport}>Export report</button>
+    </div>
+    {#if reportJson}
+      <textarea rows="10" readonly value={reportJson}></textarea>
+    {/if}
+  </section>
+
+  <section class="surface" aria-labelledby="mon-title">
+    <h2 id="mon-title">Monitoring endpoints (Uptime Kuma)</h2>
+    <p>
+      Public, unauthenticated endpoints that expose no credentials, paths, or
+      library details. Point Uptime Kuma at <code>/api/health/ready</code>
+      (HTTP 200 when ready, HTTP 503 when unhealthy or stalled).
+    </p>
+    <ul>
+      {#each monitorPaths as item (item.path)}
+        <li class="monitor-row">
+          <span>{item.label}: <code>{item.path}</code></span>
+          <button onclick={() => copyMonitorUrl(item.path)}>Copy URL</button>
+        </li>
+      {/each}
+    </ul>
+  </section>
+{/if}
+
+<p role="status">{notice}</p>
 
 <style>
-  :global(body) {
-    margin: 0;
-    background: #101222;
-    color: #f7f3eb;
-    font-family: system-ui, sans-serif;
-  }
-  main {
-    max-width: 72rem;
-    margin: 0 auto;
-    padding: 1.5rem 1.25rem 4rem;
-  }
   section {
-    background: #191c31;
-    border: 1px solid #373a55;
-    border-radius: 0.8rem;
-    padding: 1.25rem;
     margin: 1rem 0;
   }
   h2 {
