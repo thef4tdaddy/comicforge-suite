@@ -120,6 +120,8 @@ class RuntimeLifecycle:
         self._owner_id: str | None = None
         self._wake_reason: str | None = None
         self._started_once = False
+        self._logged_settings_revision: int | None = None
+        self._reported_stalled_cycle: float | None = None
         self._started_at: float | None = None
         self._cycle_progress: dict[str, Any] = {
             "phase": "idle",
@@ -196,11 +198,11 @@ class RuntimeLifecycle:
             self._thread = threading.Thread(
                 target=self._loop, name="comicforge-lifecycle", daemon=True
             )
-            self._thread.start()
             logger.info(
-                "Lifecycle scheduler started: recovered_interrupted_jobs=%d",
+                "ComicForge scheduler starting (recovered interrupted jobs: %d)",
                 recovered,
             )
+            self._thread.start()
             return True
 
     def stop(self, *, timeout: float = 5.0) -> None:
@@ -439,6 +441,13 @@ class RuntimeLifecycle:
             and (last_heartbeat is None or (now - last_heartbeat) > self._stale_seconds)
         )
         if stale:
+            if self._reported_stalled_cycle != (last_cycle_started or 0.0):
+                self._reported_stalled_cycle = last_cycle_started or 0.0
+                logger.warning(
+                    "Scheduler stalled: cycle=%s phase=%s; no recent progress heartbeat",
+                    last_status,
+                    self._cycle_progress.get("phase", "unknown"),
+                )
             return (
                 503,
                 {
@@ -450,6 +459,7 @@ class RuntimeLifecycle:
                 },
             )
 
+        self._reported_stalled_cycle = None
         scheduler_state = (
             "disabled"
             if last_status == "disabled"
@@ -493,6 +503,20 @@ class RuntimeLifecycle:
             try:
                 cycle = self.settings.cycle_snapshot()
                 config = cycle.settings
+                if self._logged_settings_revision != cycle.revision:
+                    logger.info(
+                        "Runtime configuration: mode=%s libraries=%d polling=%ss "
+                        "ForgeTag=%s retention=%s Kapowarr=%s Kavita=%s Discord=%s",
+                        config["processing_mode"],
+                        len(config["libraries"]),
+                        config["poll_seconds"],
+                        "enabled" if config["modules"]["forgetag"] else "off",
+                        config["retention"]["mode"],
+                        "enabled" if config["kapowarr"]["enabled"] else "off",
+                        "enabled" if config["kavita"]["enabled"] else "off",
+                        "enabled" if config["discord_enabled"] else "off",
+                    )
+                    self._logged_settings_revision = cycle.revision
                 poll = float(config["poll_seconds"])
                 settle = float(config["settle_seconds"])
                 reconcile = (
@@ -503,6 +527,10 @@ class RuntimeLifecycle:
                 kapowarr = config["kapowarr"]
                 forgetag_enabled = bool(config["modules"]["forgetag"])
                 if not forgetag_enabled or not kapowarr["enabled"] or not kapowarr["url"]:
+                    logger.warning(
+                        "Processing paused: enable ForgeTag and configure an enabled Kapowarr "
+                        "connection in Settings"
+                    )
                     return self._finish_cycle(
                         status="disabled",
                         delay_seconds=None,
@@ -512,6 +540,7 @@ class RuntimeLifecycle:
                 api_key_secret = cycle.credentials.get("kapowarr_api_key")
                 api_key = api_key_secret.get_secret_value() if api_key_secret else None
                 if not api_key:
+                    logger.warning("Processing paused: add the Kapowarr API key in Settings")
                     return self._finish_cycle(
                         status="disabled",
                         delay_seconds=None,
@@ -655,12 +684,14 @@ class RuntimeLifecycle:
                         delivery_report.accepted
                         or delivery_report.retried
                         or delivery_report.failed
+                        or delivery_report.review
                     ):
                         logger.info(
-                            "External delivery batch: accepted=%d retried=%d failed=%d",
+                            "External deliveries: accepted=%d retrying=%d failed=%d review=%d",
                             len(delivery_report.accepted),
                             len(delivery_report.retried),
                             len(delivery_report.failed),
+                            len(delivery_report.review),
                         )
 
                 # Opt-in retention (off by default; preview cannot delete; write uses #81 guards).
