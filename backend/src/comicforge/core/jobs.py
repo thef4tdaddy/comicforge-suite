@@ -219,7 +219,12 @@ class JobStore:
         return root
 
     def scan_library(
-        self, library_id: str, *, settle: float = 300, inspect: bool = False
+        self,
+        library_id: str,
+        *,
+        settle: float = 300,
+        inspect: bool = False,
+        return_items: bool = True,
     ) -> list[InventoryItem]:
         """Read-only files, persistent observations; no implicit jobs or mutations."""
         if not math.isfinite(settle) or settle < 0:
@@ -321,7 +326,36 @@ class JobStore:
                 WHERE library_id=? AND relative_path=?""",
                 [(library_id, relative) for relative in prior.keys() - seen],
             )
-        return self.inventory(library_id)
+        return self.inventory(library_id) if return_items else []
+
+    def inventory_batch(
+        self, library_id: str, relative_paths: list[str] | set[str] | tuple[str, ...]
+    ) -> dict[str, InventoryItem]:
+        """Load only a bounded batch of inventory rows for one library from SQLite."""
+        paths = list(dict.fromkeys(relative_paths))
+        if not paths:
+            return {}
+        result: dict[str, InventoryItem] = {}
+        with self._connect() as db:
+            for start in range(0, len(paths), 200):
+                chunk = paths[start : start + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = db.execute(
+                    f"SELECT * FROM inventory WHERE library_id=? "
+                    f"AND relative_path IN ({placeholders})",
+                    [library_id, *chunk],
+                ).fetchall()
+                for row in rows:
+                    item = InventoryItem(
+                        row["library_id"],
+                        row["relative_path"],
+                        row["status"],
+                        _fp(row["fingerprint"]) if row["fingerprint"] else None,
+                        row["digest"],
+                        row["reason"],
+                    )
+                    result[item.relative_path] = item
+        return result
 
     def inventory(self, library_id: str) -> list[InventoryItem]:
         with self._connect() as db:

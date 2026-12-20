@@ -233,7 +233,9 @@ def test_1200_volumes_and_12000_files_reconcile_in_bounded_batches(tmp_path: Pat
     assert first.status == "completed"
     assert len(first.volume_ids) == 1_200
     assert first.batches_processed == 24  # 1200 / 50
-    assert len(first.outcomes) == 12_000
+    assert first.outcomes_truncated is True
+    assert len(first.outcomes) == 500
+    assert sum(first.outcome_counts.values()) == 12_000
     assert progress[0] == (0, 1_200)
     assert progress[-1] == (1_200, 1_200)
     assert len(progress) == 25  # initial (0, 1200) + 24 batches
@@ -405,6 +407,7 @@ def test_shared_file_ids_and_duplicate_issue_ids_isolated_without_blocking_clean
     jobs = JobStore(tmp_path / "state")
     settings = SettingsStore(jobs)
     _configure(settings, root)
+    jobs.scan_library("comics", settle=0, inspect=False)
     reconciler = KapowarrReconciler(jobs, settings, client)
 
     # First pass settles clean files; second pass queues clean files while holding ambiguous ones.
@@ -485,3 +488,157 @@ def test_retention_resolve_mappings_scales_past_100_volumes_and_10000_files(
     assert cancelled.status == "failed"
     assert cancelled.error == "kapowarr_snapshot_cancelled"
     assert cancelled.mappings == ()
+
+
+def test_bounded_outcomes_and_sqlite_staging_preserve_durable_reviews_and_cross_batch_isolation(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "state"
+    root = tmp_path / "library"
+    root.mkdir()
+    now = [time.time() + 10]
+    jobs = JobStore(state, clock=lambda: now[0])
+    settings = SettingsStore(jobs)
+    _configure(settings, root)
+
+    # 80 normal issues + 1 same-volume TPB (2 issues sharing file_id 9001)
+    # + 1 cross-volume conflict (vol 1 and vol 82 sharing file_id 9002 across batches).
+    volumes: list[dict] = []
+    for vid in range(1, 81):
+        cbz = _make_cbz(root / f"Series {vid:03d}" / "Issue 001.cbz")
+        volumes.append(
+            {
+                "id": vid,
+                "title": f"Series {vid:03d}",
+                "year": 2024,
+                "comicvine_id": 10_000 + vid,
+                "issues": [
+                    {
+                        "id": 1000 + vid,
+                        "issue_number": "1",
+                        "files": [{"id": 2000 + vid, "filepath": str(cbz)}],
+                    }
+                ],
+            }
+        )
+    tpb_path = _make_cbz(root / "Collected" / "TPB Vol 1.cbz")
+    volumes.append(
+        {
+            "id": 81,
+            "title": "Collected",
+            "year": 2024,
+            "comicvine_id": 10_081,
+            "issues": [
+                {
+                    "id": 8101,
+                    "issue_number": "1",
+                    "files": [{"id": 9001, "filepath": str(tpb_path)}],
+                },
+                {
+                    "id": 8102,
+                    "issue_number": "2",
+                    "files": [{"id": 9001, "filepath": str(tpb_path)}],
+                },
+            ],
+        }
+    )
+    conflict_path = _make_cbz(root / "Conflict" / "Shared.cbz")
+    volumes[0]["issues"].append(
+        {"id": 8201, "issue_number": "99", "files": [{"id": 9002, "filepath": str(conflict_path)}]}
+    )
+    volumes.append(
+        {
+            "id": 82,
+            "title": "Other Volume",
+            "year": 2024,
+            "comicvine_id": 10_082,
+            "issues": [
+                {
+                    "id": 8202,
+                    "issue_number": "1",
+                    "files": [{"id": 9002, "filepath": str(conflict_path)}],
+                }
+            ],
+        }
+    )
+
+    jobs.scan_library("comics", settle=0, inspect=False)
+    reconciler = KapowarrReconciler(
+        jobs,
+        settings,
+        ScaleKapowarr(volumes),
+        batch_size=15,
+        max_report_outcomes=25,
+        sleep=lambda _d: None,
+    )
+    report = reconciler.reconcile()
+
+    assert report.status == "completed"
+    # Diagnostic outcomes sample is strictly capped while aggregate counts remain exact.
+    assert report.outcomes_truncated is True
+    assert len(report.outcomes) == 25
+    assert report.outcome_counts["queued"] == 80
+    assert report.outcome_counts["review"] == 4  # 2 TPB + 2 cross-volume conflict
+
+    # Every durable review record is preserved in SQLite even though report.outcomes was capped.
+    with jobs._connect() as db:
+        stage_rows = db.execute("SELECT COUNT(*) FROM forgetag_snapshot_stage").fetchone()[0]
+        stage_ids = db.execute("SELECT COUNT(*) FROM forgetag_stage_ids").fetchone()[0]
+        stage_paths = db.execute("SELECT COUNT(*) FROM forgetag_stage_paths").fetchone()[0]
+        review_rows = db.execute(
+            "SELECT result FROM forgetag_reconciliation WHERE status='review'"
+        ).fetchall()
+    assert stage_rows == 0
+    assert stage_ids == 0
+    assert stage_paths == 0
+    reasons = sorted(r["result"] for r in review_rows)
+    assert sum("collected_edition_shared_file" in r for r in reasons) == 2
+    assert sum("ambiguous_shared_file_id" in r for r in reasons) == 2
+
+
+def test_retention_resolve_mappings_stages_in_sqlite_and_caps_review_samples(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "state"
+    root = tmp_path / "library"
+    root.mkdir()
+    now = [time.time() + 10]
+    jobs = JobStore(state, clock=lambda: now[0])
+    settings = SettingsStore(jobs)
+    _configure(settings, root, kavita_enabled=True)
+
+    volumes = [
+        {
+            "id": vid,
+            "title": f"Unmapped {vid}",
+            "year": 2024,
+            "comicvine_id": 50_000 + vid,
+            "issues": [
+                {
+                    "id": 60_000 + vid,
+                    "comicvine_id": 70_000 + vid,
+                    "issue_number": "1",
+                    "files": [{"id": 80_000 + vid, "filepath": str(root / f"vol{vid}" / "01.cbz")}],
+                }
+            ],
+        }
+        for vid in range(1, 51)
+    ]
+
+    retention = RetentionService(
+        jobs,
+        settings,
+        kapowarr_factory=lambda _u, _k: ScaleKapowarr(volumes),
+        kavita_factory=lambda _u, _k: ScaleKavita([]),
+        batch_size=10,
+        max_review_samples=12,
+        sleep=lambda _d: None,
+    )
+    res = retention.resolve_mappings()
+
+    assert res.status == "completed"
+    assert len(res.review) == 12
+    assert res.review_total == 50
+    with jobs._connect() as db:
+        staged = db.execute("SELECT COUNT(*) FROM retention_snapshot_stage").fetchone()[0]
+    assert staged == 0

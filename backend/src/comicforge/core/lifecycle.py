@@ -792,6 +792,7 @@ class RuntimeLifecycle:
                 retention_failed = retention_status == "failed"
                 failed = (
                     report.status == "failed"
+                    or report.outcome_counts.get("failed", 0) > 0
                     or any(outcome.status == "failed" for outcome in report.outcomes)
                     or retention_failed
                 )
@@ -866,7 +867,9 @@ class RuntimeLifecycle:
 
                 if not webhook_seen:
                     reason = "fallback_poll"
-                elif any(outcome.status == "settling" for outcome in report.outcomes):
+                elif report.outcome_counts.get("settling", 0) > 0 or any(
+                    outcome.status == "settling" for outcome in report.outcomes
+                ):
                     reason = "settling"
                 elif mode == "write" and (pending_work.refresh_keys or pending_work.folders):
                     reason = "delivery_retry"

@@ -7,8 +7,8 @@ import json
 import os
 import time
 import zipfile
-from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -23,6 +23,8 @@ JOB_KIND = "forgetag.preview"
 DEFAULT_BATCH_SIZE = 50
 DEFAULT_FETCH_RETRIES = 2
 DEFAULT_RETRY_BACKOFF_SECONDS = 0.25
+DEFAULT_MAX_REPORT_OUTCOMES = 500
+DEFAULT_MAX_REPORT_FOLDERS = 500
 _SCHEMA_VERSION = 1
 
 
@@ -53,6 +55,8 @@ class ReconciliationReport:
     affected_folders: tuple[str, ...] = ()
     volume_ids: tuple[int, ...] = ()
     batches_processed: int = 0
+    outcome_counts: Mapping[str, int] = field(default_factory=dict)
+    outcomes_truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -126,6 +130,7 @@ class KapowarrReconciler:
         batch_size: int = DEFAULT_BATCH_SIZE,
         fetch_retries: int = DEFAULT_FETCH_RETRIES,
         retry_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS,
+        max_report_outcomes: int = DEFAULT_MAX_REPORT_OUTCOMES,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         if settings.jobs.path != jobs.path:
@@ -135,6 +140,8 @@ class KapowarrReconciler:
             or (max_files is not None and (type(max_files) is not int or max_files < 1))
             or type(batch_size) is not int
             or batch_size < 1
+            or type(max_report_outcomes) is not int
+            or max_report_outcomes < 1
             or type(fetch_retries) is not int
             or fetch_retries < 0
             or isinstance(retry_backoff_seconds, bool)
@@ -148,6 +155,7 @@ class KapowarrReconciler:
         self.max_volumes = max_volumes
         self.max_files = max_files
         self.batch_size = batch_size
+        self.max_report_outcomes = max_report_outcomes
         self.fetch_retries = fetch_retries
         self.retry_backoff_seconds = float(retry_backoff_seconds)
         self._sleep = sleep
@@ -181,6 +189,24 @@ class KapowarrReconciler:
                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
                     volume_id INTEGER NOT NULL,
                     payload TEXT NOT NULL
+                )"""
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS forgetag_stage_ids (
+                    kind TEXT NOT NULL,
+                    item_id INTEGER NOT NULL,
+                    cnt INTEGER NOT NULL,
+                    first_vol INTEGER,
+                    multi_vol INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (kind, item_id)
+                )"""
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS forgetag_stage_paths (
+                    library_id TEXT NOT NULL,
+                    relative_path TEXT NOT NULL,
+                    cnt INTEGER NOT NULL,
+                    PRIMARY KEY (library_id, relative_path)
                 )"""
             )
             db.execute(
@@ -304,8 +330,10 @@ class KapowarrReconciler:
     def _clear_stage(self) -> None:
         with self.jobs._connect() as db:
             db.execute("DELETE FROM forgetag_snapshot_stage")
+            db.execute("DELETE FROM forgetag_stage_ids")
+            db.execute("DELETE FROM forgetag_stage_paths")
 
-    def _iter_staged_volumes(self):
+    def _iter_staged_batches(self):
         """Stream staged volumes in bounded batches from SQLite (O(batch_size) peak RAM)."""
         last_seq = 0
         while True:
@@ -317,9 +345,12 @@ class KapowarrReconciler:
                 ).fetchall()
             if not rows:
                 break
-            for row in rows:
-                last_seq = row["seq"]
-                yield json.loads(row["payload"])
+            last_seq = rows[-1]["seq"]
+            yield [json.loads(row["payload"]) for row in rows]
+
+    def _iter_staged_volumes(self):
+        for batch in self._iter_staged_batches():
+            yield from batch
 
     def _stage_snapshot(
         self,
@@ -608,7 +639,7 @@ class KapowarrReconciler:
             return self._process_snapshot_body(
                 snapshot,
                 config,
-                self._iter_staged_volumes,
+                self._iter_staged_batches,
                 volume_ids,
                 libraries,
                 batches_processed=batches_processed,
@@ -625,12 +656,16 @@ class KapowarrReconciler:
         *,
         batches_processed: int = 0,
     ) -> ReconciliationReport:
+        def _chunked():
+            for i in range(0, len(volumes), self.batch_size):
+                yield volumes[i : i + self.batch_size]
+
         self._record_buffer = []
         try:
             return self._process_snapshot_body(
                 snapshot,
                 config,
-                lambda: iter(volumes),
+                _chunked,
                 [v["id"] for v in volumes],
                 libraries,
                 batches_processed=batches_processed,
@@ -638,105 +673,250 @@ class KapowarrReconciler:
         finally:
             self._record_buffer = None
 
+    def _stage_index_pass(
+        self,
+        volume_batches: Callable[[], Any],
+        libraries: list[_Library],
+    ) -> None:
+        """Pass 1 (O(batch_size) RAM): index file_id, issue_id, and path multiplicity in SQLite."""
+        with self.jobs._connect() as db:
+            db.execute("DELETE FROM forgetag_stage_ids")
+            db.execute("DELETE FROM forgetag_stage_paths")
+
+        for batch in volume_batches():
+            id_rows: list[tuple[str, int, int]] = []
+            path_rows: list[tuple[str, str]] = []
+            for volume in batch:
+                vid = volume["id"]
+                for issue in volume["issues"]:
+                    iid = issue["id"]
+                    if iid is not None:
+                        id_rows.append(("issue", iid, vid))
+                    files = issue["files"]
+                    for file in files:
+                        fid = file["id"]
+                        if fid is not None:
+                            id_rows.append(("file", fid, vid))
+                    if len(files) == 1 and iid is not None and files[0]["id"] is not None:
+                        lib, rel, err = self._resolve_path(
+                            files[0]["filepath"], libraries, volume_id=vid
+                        )
+                        if not err and lib is not None and rel is not None:
+                            path_rows.append((lib.id, rel))
+            if id_rows or path_rows:
+                with self.jobs._connect() as db:
+                    if id_rows:
+                        db.executemany(
+                            """INSERT INTO forgetag_stage_ids(
+                                kind, item_id, cnt, first_vol, multi_vol
+                            ) VALUES (?,?,1,?,0)
+                            ON CONFLICT(kind, item_id) DO UPDATE SET
+                                cnt = cnt + 1,
+                                multi_vol = CASE
+                                    WHEN first_vol IS NOT NULL AND first_vol != excluded.first_vol
+                                    THEN 1 ELSE multi_vol END""",
+                            id_rows,
+                        )
+                    if path_rows:
+                        db.executemany(
+                            """INSERT INTO forgetag_stage_paths(library_id, relative_path, cnt)
+                            VALUES (?,?,1)
+                            ON CONFLICT(library_id, relative_path) DO UPDATE SET cnt = cnt + 1""",
+                            path_rows,
+                        )
+
+    def _load_batch_stage_counts(
+        self, batch: list[dict[str, Any]]
+    ) -> tuple[dict[int, tuple[int, bool]], dict[int, int]]:
+        file_ids: set[int] = set()
+        issue_ids: set[int] = set()
+        for volume in batch:
+            for issue in volume["issues"]:
+                if issue["id"] is not None:
+                    issue_ids.add(issue["id"])
+                for file in issue["files"]:
+                    if file["id"] is not None:
+                        file_ids.add(file["id"])
+        file_stats: dict[int, tuple[int, bool]] = {}
+        issue_counts: dict[int, int] = {}
+        with self.jobs._connect() as db:
+            fids = list(file_ids)
+            for start in range(0, len(fids), 200):
+                chunk = fids[start : start + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = db.execute(
+                    f"""SELECT item_id, cnt, multi_vol FROM forgetag_stage_ids
+                    WHERE kind='file' AND item_id IN ({placeholders})""",
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    file_stats[r["item_id"]] = (r["cnt"], bool(r["multi_vol"]))
+            iids = list(issue_ids)
+            for start in range(0, len(iids), 200):
+                chunk = iids[start : start + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = db.execute(
+                    f"""SELECT item_id, cnt FROM forgetag_stage_ids
+                    WHERE kind='issue' AND item_id IN ({placeholders})""",
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    issue_counts[r["item_id"]] = r["cnt"]
+        return file_stats, issue_counts
+
+    def _load_batch_path_counts(self, candidates: list[_Candidate]) -> dict[tuple[str, str], int]:
+        by_lib: dict[str, set[str]] = {}
+        for candidate in candidates:
+            by_lib.setdefault(candidate.library.id, set()).add(candidate.relative_path)
+        counts: dict[tuple[str, str], int] = {}
+        with self.jobs._connect() as db:
+            for lib_id, paths_set in by_lib.items():
+                paths = list(paths_set)
+                for start in range(0, len(paths), 200):
+                    chunk = paths[start : start + 200]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = db.execute(
+                        f"""SELECT relative_path, cnt FROM forgetag_stage_paths
+                        WHERE library_id=? AND relative_path IN ({placeholders})""",
+                        [lib_id, *chunk],
+                    ).fetchall()
+                    for r in rows:
+                        counts[(lib_id, r["relative_path"])] = r["cnt"]
+        return counts
+
     def _process_snapshot_body(
         self,
         snapshot: dict[str, Any],
         config: dict[str, Any],
-        volume_stream: Callable[[], Any],
+        volume_batches: Callable[[], Any],
         volume_ids: list[int],
         libraries: list[_Library],
         *,
         batches_processed: int = 0,
     ) -> ReconciliationReport:
-        inventory = {
-            library.id: {
-                item.relative_path: item
-                for item in self.jobs.scan_library(
-                    library.id, settle=config["settle_seconds"], inspect=False
-                )
-            }
-            for library in libraries
-        }
+        # Refresh Core SQLite inventory without materializing full library lists in Python RAM.
+        for library in libraries:
+            self.jobs.scan_library(
+                library.id, settle=config["settle_seconds"], inspect=False, return_items=False
+            )
+
+        # Pass 1 (streamed to SQLite): compute global ID & path multiplicity in O(batch_size) RAM.
+        self._stage_index_pass(volume_batches, libraries)
+
         outcomes: list[ReconciliationOutcome] = []
-        candidates: list[_Candidate] = []
+        outcome_counts: dict[str, int] = {}
+        outcomes_truncated = False
         folders: set[str] = set()
-        path_mapping_counts: dict[tuple[str, str], int] = {}
 
-        # Pass 1 (streamed): count file_id, file_id->volumes, and issue_id across complete snapshot.
-        file_id_counts: dict[int, int] = {}
-        file_id_volumes: dict[int, set[int]] = {}
-        issue_id_counts: dict[int, int] = {}
-        for volume in volume_stream():
-            vid = volume["id"]
-            for issue in volume["issues"]:
-                iid = issue["id"]
-                if iid is not None:
-                    issue_id_counts[iid] = issue_id_counts.get(iid, 0) + 1
-                for file in issue["files"]:
-                    fid = file["id"]
-                    if fid is not None:
-                        file_id_counts[fid] = file_id_counts.get(fid, 0) + 1
-                        file_id_volumes.setdefault(fid, set()).add(vid)
+        def _append_outcome(outcome: ReconciliationOutcome) -> None:
+            nonlocal outcomes_truncated
+            outcome_counts[outcome.status] = outcome_counts.get(outcome.status, 0) + 1
+            if len(outcomes) < self.max_report_outcomes or (
+                outcome.status == "failed" and len(outcomes) < self.max_report_outcomes + 50
+            ):
+                outcomes.append(outcome)
+            else:
+                outcomes_truncated = True
 
-        # Pass 2 (streamed): evaluate each volume in bounded memory.
-        for volume in volume_stream():
-            for issue_index, issue in enumerate(volume["issues"]):
-                issue_id = issue["id"]
-                if not issue["files"]:
-                    identity = {"volume_id": volume["id"], "issue_id": issue_id}
-                    self._record(
-                        _mapping_key(identity, issue_index),
-                        None,
-                        None,
-                        identity,
-                        None,
-                        None,
-                        "review",
-                        None,
-                        {"reason": "issue_has_no_files"},
-                    )
-                    outcomes.append(
-                        ReconciliationOutcome(
-                            "review", volume["id"], issue_id, reason="issue_has_no_files"
-                        )
-                    )
-                    continue
-                resolved = []
-                for file_index, file in enumerate(issue["files"]):
-                    library, relative, error = self._resolve_path(
-                        file["filepath"], libraries, volume_id=volume["id"]
-                    )
-                    identity = {
-                        "volume_id": volume["id"],
-                        "issue_id": issue_id,
-                        "file_id": file["id"],
-                    }
-                    is_duplicate_id = (
-                        file["id"] is not None and file_id_counts.get(file["id"], 0) > 1
-                    ) or (issue_id is not None and issue_id_counts.get(issue_id, 0) > 1)
-                    key = _mapping_key(
-                        identity,
-                        (volume["id"], issue_index, file_index)
-                        if (file["id"] is None or is_duplicate_id)
-                        else None,
-                    )
-                    if error:
+        # Pass 2 (streamed per batch): evaluate, plan, enqueue, and flush in O(batch_size) RAM.
+        for batch in volume_batches():
+            file_stats, issue_id_counts = self._load_batch_stage_counts(batch)
+            batch_candidates: list[_Candidate] = []
+
+            for volume in batch:
+                for issue_index, issue in enumerate(volume["issues"]):
+                    issue_id = issue["id"]
+                    if not issue["files"]:
+                        identity = {"volume_id": volume["id"], "issue_id": issue_id}
                         self._record(
-                            key, None, None, identity, None, None, "review", None, {"reason": error}
+                            _mapping_key(identity, issue_index),
+                            None,
+                            None,
+                            identity,
+                            None,
+                            None,
+                            "review",
+                            None,
+                            {"reason": "issue_has_no_files"},
                         )
-                        outcomes.append(
+                        _append_outcome(
                             ReconciliationOutcome(
-                                "review",
-                                volume["id"],
-                                issue_id,
-                                file["id"],
-                                reason=error,
+                                "review", volume["id"], issue_id, reason="issue_has_no_files"
                             )
                         )
-                    elif library is not None and relative is not None:
-                        resolved.append((library, relative, file, identity, key))
-                if len(issue["files"]) != 1:
-                    for library, relative, file, identity, key in resolved:
+                        continue
+                    resolved = []
+                    for file_index, file in enumerate(issue["files"]):
+                        library, relative, error = self._resolve_path(
+                            file["filepath"], libraries, volume_id=volume["id"]
+                        )
+                        identity = {
+                            "volume_id": volume["id"],
+                            "issue_id": issue_id,
+                            "file_id": file["id"],
+                        }
+                        f_cnt = file_stats.get(file["id"], (0, False))[0] if file["id"] else 0
+                        i_cnt = issue_id_counts.get(issue_id, 0) if issue_id else 0
+                        is_duplicate_id = f_cnt > 1 or i_cnt > 1
+                        key = _mapping_key(
+                            identity,
+                            (volume["id"], issue_index, file_index)
+                            if (file["id"] is None or is_duplicate_id)
+                            else None,
+                        )
+                        if error:
+                            self._record(
+                                key,
+                                None,
+                                None,
+                                identity,
+                                None,
+                                None,
+                                "review",
+                                None,
+                                {"reason": error},
+                            )
+                            _append_outcome(
+                                ReconciliationOutcome(
+                                    "review",
+                                    volume["id"],
+                                    issue_id,
+                                    file["id"],
+                                    reason=error,
+                                )
+                            )
+                        elif library is not None and relative is not None:
+                            resolved.append((library, relative, file, identity, key))
+                    if len(issue["files"]) != 1:
+                        for library, relative, file, identity, key in resolved:
+                            self._record(
+                                key,
+                                library.id,
+                                relative,
+                                identity,
+                                None,
+                                None,
+                                "review",
+                                None,
+                                {"reason": "issue_maps_to_multiple_files"},
+                            )
+                            _append_outcome(
+                                ReconciliationOutcome(
+                                    "review",
+                                    volume["id"],
+                                    issue_id,
+                                    file["id"],
+                                    library.id,
+                                    relative,
+                                    reason="issue_maps_to_multiple_files",
+                                )
+                            )
+                        continue
+                    if not resolved:
+                        continue
+                    library, relative, file, identity, key = resolved[0]
+                    if issue_id is None or file["id"] is None:
+                        reason = "missing_confirmed_identity"
                         self._record(
                             key,
                             library.id,
@@ -746,9 +926,9 @@ class KapowarrReconciler:
                             None,
                             "review",
                             None,
-                            {"reason": "issue_maps_to_multiple_files"},
+                            {"reason": reason},
                         )
-                        outcomes.append(
+                        _append_outcome(
                             ReconciliationOutcome(
                                 "review",
                                 volume["id"],
@@ -756,221 +936,220 @@ class KapowarrReconciler:
                                 file["id"],
                                 library.id,
                                 relative,
-                                reason="issue_maps_to_multiple_files",
+                                reason=reason,
                             )
                         )
-                    continue
-                if not resolved:
-                    continue
-                library, relative, file, identity, key = resolved[0]
-                if issue_id is None or file["id"] is None:
-                    reason = "missing_confirmed_identity"
-                    self._record(
-                        key,
-                        library.id,
-                        relative,
-                        identity,
-                        None,
-                        None,
-                        "review",
-                        None,
-                        {"reason": reason},
-                    )
-                    outcomes.append(
-                        ReconciliationOutcome(
-                            "review",
-                            volume["id"],
-                            issue_id,
-                            file["id"],
+                        continue
+                    f_cnt, f_multi_vol = file_stats.get(file["id"], (0, False))
+                    i_cnt = issue_id_counts.get(issue_id, 0)
+                    if f_cnt > 1 or i_cnt > 1:
+                        if f_cnt > 1:
+                            # Distinguish legitimate same-volume collected editions (TPBs/omnibuses)
+                            # from conflicting cross-volume file identities.
+                            reason = (
+                                "ambiguous_shared_file_id"
+                                if f_multi_vol
+                                else "collected_edition_shared_file"
+                            )
+                        else:
+                            reason = "ambiguous_kapowarr_mapping"
+                        self._record(
+                            key,
                             library.id,
                             relative,
-                            reason=reason,
-                        )
-                    )
-                    continue
-                if file_id_counts.get(file["id"], 0) > 1 or issue_id_counts.get(issue_id, 0) > 1:
-                    if file_id_counts.get(file["id"], 0) > 1:
-                        # Distinguish legitimate same-volume collected editions (TPBs/omnibuses)
-                        # from conflicting cross-volume file identities.
-                        reason = (
-                            "collected_edition_shared_file"
-                            if len(file_id_volumes.get(file["id"], set())) == 1
-                            else "ambiguous_shared_file_id"
-                        )
-                    else:
-                        reason = "ambiguous_kapowarr_mapping"
-                    path_key = (library.id, relative)
-                    path_mapping_counts[path_key] = path_mapping_counts.get(path_key, 0) + 1
-                    self._record(
-                        key,
-                        library.id,
-                        relative,
-                        identity,
-                        None,
-                        None,
-                        "review",
-                        None,
-                        {"reason": reason},
-                    )
-                    outcomes.append(
-                        ReconciliationOutcome(
+                            identity,
+                            None,
+                            None,
                             "review",
-                            volume["id"],
-                            issue_id,
-                            file["id"],
-                            library.id,
-                            relative,
-                            reason=reason,
+                            None,
+                            {"reason": reason},
                         )
+                        _append_outcome(
+                            ReconciliationOutcome(
+                                "review",
+                                volume["id"],
+                                issue_id,
+                                file["id"],
+                                library.id,
+                                relative,
+                                reason=reason,
+                            )
+                        )
+                        continue
+                    candidate = _Candidate(
+                        library,
+                        relative,
+                        volume,
+                        issue,
+                        file,
+                        identity,
+                        key,
                     )
-                    continue
-                candidate = _Candidate(
-                    library,
-                    relative,
-                    volume,
-                    issue,
-                    file,
-                    identity,
-                    key,
-                )
-                candidates.append(candidate)
-                path_key = (library.id, relative)
-                path_mapping_counts[path_key] = path_mapping_counts.get(path_key, 0) + 1
-                folders.add(str(candidate.path.parent))
+                    batch_candidates.append(candidate)
+                    if len(folders) < DEFAULT_MAX_REPORT_FOLDERS:
+                        folders.add(str(candidate.path.parent))
 
-        plan_inputs: dict[str, list[dict[str, Any]]] = {}
-        for candidate in candidates:
-            if candidate.path.suffix.casefold() != ".cbz":
+            if not batch_candidates:
+                self._flush_records()
                 continue
-            item = inventory[candidate.library.id].get(candidate.relative_path)
-            if item is None or item.status not in ("ready", "verified") or item.fingerprint is None:
-                continue
-            volume = {
-                "id": candidate.volume["id"],
-                "title": candidate.volume["title"],
-                "year": candidate.volume["year"],
-                "comicvine_id": candidate.volume["comicvine_id"],
-                "issues": [
-                    {
-                        "issue_number": candidate.issue["issue_number"],
-                        "files": [{"filepath": str(candidate.path)}],
+
+            # Load ONLY this batch's inventory rows and global path counts from SQLite.
+            batch_path_counts = self._load_batch_path_counts(batch_candidates)
+            batch_inventory: dict[str, dict[str, Any]] = {}
+            paths_by_lib: dict[str, set[str]] = {}
+            for candidate in batch_candidates:
+                paths_by_lib.setdefault(candidate.library.id, set()).add(candidate.relative_path)
+            for lib_id, rel_paths in paths_by_lib.items():
+                batch_inventory[lib_id] = self.jobs.inventory_batch(lib_id, rel_paths)
+
+            plan_inputs: dict[str, list[dict[str, Any]]] = {}
+            for candidate in batch_candidates:
+                if candidate.path.suffix.casefold() != ".cbz":
+                    continue
+                item = batch_inventory.get(candidate.library.id, {}).get(candidate.relative_path)
+                if (
+                    item is None
+                    or item.status not in ("ready", "verified")
+                    or item.fingerprint is None
+                ):
+                    continue
+                volume_doc = {
+                    "id": candidate.volume["id"],
+                    "title": candidate.volume["title"],
+                    "year": candidate.volume["year"],
+                    "comicvine_id": candidate.volume["comicvine_id"],
+                    "issues": [
+                        {
+                            "issue_number": candidate.issue["issue_number"],
+                            "files": [{"filepath": str(candidate.path)}],
+                        }
+                    ],
+                }
+                plan_inputs.setdefault(candidate.library.id, []).append(volume_doc)
+
+            plans = {}
+            for library in libraries:
+                if plan_inputs.get(library.id):
+                    plans[library.id] = {
+                        str(item.path): item
+                        for item in plan(
+                            plan_inputs[library.id], library.root, now=self.jobs.clock()
+                        )
                     }
-                ],
-            }
-            plan_inputs.setdefault(candidate.library.id, []).append(volume)
 
-        plans = {}
-        for library in libraries:
-            if plan_inputs.get(library.id):
-                plans[library.id] = {
-                    str(item.path): item
-                    for item in plan(plan_inputs[library.id], library.root, now=self.jobs.clock())
-                }
-
-        for candidate in candidates:
-            item = inventory[candidate.library.id].get(candidate.relative_path)
-            if item is None:
-                self._outcome(candidate, "review", "missing_from_inventory")
-                outcomes.append(
-                    self._candidate_outcome(candidate, "review", "missing_from_inventory")
-                )
-                continue
-            if item.status == "settling":
-                self._outcome(candidate, "settling", "file_not_settled", item.fingerprint)
-                outcomes.append(self._candidate_outcome(candidate, "settling", "file_not_settled"))
-                continue
-            if item.status not in ("ready", "verified") or item.fingerprint is None:
-                reason = item.reason or "inventory_review"
-                self._outcome(candidate, "review", reason, item.fingerprint)
-                outcomes.append(self._candidate_outcome(candidate, "review", reason))
-                continue
-            if path_mapping_counts[(candidate.library.id, candidate.relative_path)] > 1:
-                self._outcome(candidate, "review", "ambiguous_file_mapping", item.fingerprint)
-                outcomes.append(
-                    self._candidate_outcome(candidate, "review", "ambiguous_file_mapping")
-                )
-                continue
-            desired, signature = self._desired(candidate)
-            if desired is None or signature is None:
-                self._outcome(candidate, "review", "invalid_confirmed_mapping", item.fingerprint)
-                outcomes.append(
-                    self._candidate_outcome(candidate, "review", "invalid_confirmed_mapping")
-                )
-                continue
-
-            if candidate.path.suffix.casefold() == ".cbz":
-                proposal = plans.get(candidate.library.id, {}).get(str(candidate.path))
-                if proposal is None or proposal.status == "review":
-                    reason = _planner_reason(proposal.reason if proposal else None)
-                    self._outcome(candidate, "review", reason, item.fingerprint, signature)
-                    outcomes.append(self._candidate_outcome(candidate, "review", reason))
-                    continue
-                if proposal.status == "unchanged":
-                    result = {"action": "unchanged"}
-                    self._outcome(
-                        candidate, "no_op", None, item.fingerprint, signature, result=result
+            for candidate in batch_candidates:
+                item = batch_inventory.get(candidate.library.id, {}).get(candidate.relative_path)
+                if item is None:
+                    self._outcome(candidate, "review", "missing_from_inventory")
+                    _append_outcome(
+                        self._candidate_outcome(candidate, "review", "missing_from_inventory")
                     )
-                    outcomes.append(self._candidate_outcome(candidate, "no_op"))
                     continue
-            else:
+                if item.status == "settling":
+                    self._outcome(candidate, "settling", "file_not_settled", item.fingerprint)
+                    _append_outcome(
+                        self._candidate_outcome(candidate, "settling", "file_not_settled")
+                    )
+                    continue
+                if item.status not in ("ready", "verified") or item.fingerprint is None:
+                    reason = item.reason or "inventory_review"
+                    self._outcome(candidate, "review", reason, item.fingerprint)
+                    _append_outcome(self._candidate_outcome(candidate, "review", reason))
+                    continue
+                if batch_path_counts.get((candidate.library.id, candidate.relative_path), 0) > 1:
+                    self._outcome(candidate, "review", "ambiguous_file_mapping", item.fingerprint)
+                    _append_outcome(
+                        self._candidate_outcome(candidate, "review", "ambiguous_file_mapping")
+                    )
+                    continue
+                desired, signature = self._desired(candidate)
+                if desired is None or signature is None:
+                    self._outcome(
+                        candidate, "review", "invalid_confirmed_mapping", item.fingerprint
+                    )
+                    _append_outcome(
+                        self._candidate_outcome(candidate, "review", "invalid_confirmed_mapping")
+                    )
+                    continue
+
+                if candidate.path.suffix.casefold() == ".cbz":
+                    proposal = plans.get(candidate.library.id, {}).get(str(candidate.path))
+                    if proposal is None or proposal.status == "review":
+                        reason = _planner_reason(proposal.reason if proposal else None)
+                        self._outcome(candidate, "review", reason, item.fingerprint, signature)
+                        _append_outcome(self._candidate_outcome(candidate, "review", reason))
+                        continue
+                    if proposal.status == "unchanged":
+                        result = {"action": "unchanged"}
+                        self._outcome(
+                            candidate, "no_op", None, item.fingerprint, signature, result=result
+                        )
+                        _append_outcome(self._candidate_outcome(candidate, "no_op"))
+                        continue
+                else:
+                    try:
+                        plan_conversion(candidate.path, candidate.library.root)
+                    except Exception as error:
+                        reason = _safe_reason(error)
+                        self._outcome(candidate, "review", reason, item.fingerprint, signature)
+                        _append_outcome(self._candidate_outcome(candidate, "review", reason))
+                        continue
+
+                payload = self._job_payload(snapshot, config, candidate, desired, signature)
+                idempotency_key = _digest(
+                    {
+                        "mapping": candidate.identity,
+                        "signature": signature,
+                        "fingerprint": asdict(item.fingerprint),
+                        "settings_revision": snapshot["revision"],
+                    }
+                )
                 try:
-                    plan_conversion(candidate.path, candidate.library.root)
-                except Exception as error:
-                    reason = _safe_reason(error)
-                    self._outcome(candidate, "review", reason, item.fingerprint, signature)
-                    outcomes.append(self._candidate_outcome(candidate, "review", reason))
+                    job = self.jobs.enqueue(
+                        candidate.library.id,
+                        candidate.relative_path,
+                        JOB_KIND,
+                        payload,
+                        mode="preview",
+                        idempotency_key=idempotency_key,
+                    )
+                except (OSError, ValueError):
+                    self._outcome(
+                        candidate,
+                        "settling",
+                        "source_changed_before_queue",
+                        item.fingerprint,
+                        signature,
+                    )
+                    _append_outcome(
+                        self._candidate_outcome(
+                            candidate, "settling", "source_changed_before_queue"
+                        )
+                    )
                     continue
-
-            payload = self._job_payload(snapshot, config, candidate, desired, signature)
-            idempotency_key = _digest(
-                {
-                    "mapping": candidate.identity,
-                    "signature": signature,
-                    "fingerprint": asdict(item.fingerprint),
-                    "settings_revision": snapshot["revision"],
-                }
-            )
-            try:
-                job = self.jobs.enqueue(
-                    candidate.library.id,
-                    candidate.relative_path,
-                    JOB_KIND,
-                    payload,
-                    mode="preview",
-                    idempotency_key=idempotency_key,
-                )
-            except (OSError, ValueError):
+                if job.expected != item.fingerprint:
+                    self.jobs.cancel(job.id)
+                    self._outcome(
+                        candidate,
+                        "settling",
+                        "source_changed_before_queue",
+                        item.fingerprint,
+                        signature,
+                    )
+                    _append_outcome(
+                        self._candidate_outcome(
+                            candidate, "settling", "source_changed_before_queue"
+                        )
+                    )
+                    continue
+                status, reason = self._job_status(job)
                 self._outcome(
-                    candidate,
-                    "settling",
-                    "source_changed_before_queue",
-                    item.fingerprint,
-                    signature,
+                    candidate, status, reason, item.fingerprint, signature, job.id, job.result
                 )
-                outcomes.append(
-                    self._candidate_outcome(candidate, "settling", "source_changed_before_queue")
-                )
-                continue
-            if job.expected != item.fingerprint:
-                self.jobs.cancel(job.id)
-                self._outcome(
-                    candidate,
-                    "settling",
-                    "source_changed_before_queue",
-                    item.fingerprint,
-                    signature,
-                )
-                outcomes.append(
-                    self._candidate_outcome(candidate, "settling", "source_changed_before_queue")
-                )
-                continue
-            status, reason = self._job_status(job)
-            self._outcome(
-                candidate, status, reason, item.fingerprint, signature, job.id, job.result
-            )
-            outcomes.append(self._candidate_outcome(candidate, status, reason, job.id))
+                _append_outcome(self._candidate_outcome(candidate, status, reason, job.id))
 
-        self._flush_records()
+            self._flush_records()
+
         self._record_run("completed", None)
         return ReconciliationReport(
             "completed",
@@ -978,6 +1157,8 @@ class KapowarrReconciler:
             tuple(sorted(folders)),
             tuple(volume_ids),
             batches_processed=batches_processed,
+            outcome_counts=outcome_counts,
+            outcomes_truncated=outcomes_truncated,
         )
 
     def _desired(self, candidate: _Candidate) -> tuple[dict[str, str] | None, str | None]:
