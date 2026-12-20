@@ -11,7 +11,7 @@ from comicforge.core.config import Settings
 
 _QUIET_PROBE_RE = re.compile(
     r'"GET (?:/api/(?:health(?:/live|/ready)?|version|'
-    r'ops/(?:dashboard|jobs|deliveries|retention))|/_app/version\.json)'
+    r"ops/(?:dashboard|jobs|deliveries|retention))|/_app/version\.json)"
     r'(?:\?[^"]*)? HTTP/[^"]*" (?:2\d\d|3\d\d)\b'
 )
 
