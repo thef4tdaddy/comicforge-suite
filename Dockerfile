@@ -35,9 +35,8 @@ RUN apt-get update \
     && chown comicforge:comicforge /config
 
 WORKDIR /app
-COPY --from=build /wheels /wheels
-RUN python -m pip install --no-cache-dir --no-index --find-links=/wheels "comicforge-suite[conversion]" \
-    && rm -rf /wheels
+RUN --mount=type=bind,from=build,source=/wheels,target=/wheels \
+    python -m pip install --no-cache-dir --no-index --find-links=/wheels "comicforge-suite[conversion]"
 COPY --from=frontend-build /build/frontend/build /app/frontend
 
 USER 10001:10001

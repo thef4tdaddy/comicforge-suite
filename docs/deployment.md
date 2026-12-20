@@ -100,48 +100,59 @@ using [.dockerignore](../.dockerignore):
 - **Tests run in CI, never in the runtime image or on startup:** backend pytest/Ruff checks and
   frontend type/lint/format/Vitest/build checks run in dedicated CI jobs.
 
-### Gated build, smoke validation, and digest-preserving publication
+### Gated build, dual-architecture validation, and digest-preserving publication
 
-Every container workflow builds a single multi-architecture (`linux/amd64`, `linux/arm64`) OCI
-image layout once and validates it before any tag is published:
+All three container workflows (`container-validation.yml`, `container-preview.yml`, and
+`container-release.yml`) share a single validation action
+(`.github/actions/validate-container/action.yml`) to prevent drift:
 
-1. **Required code checks:** `container-preview.yml` (pushes to `develop`) and
-   `container-release.yml` (published GitHub Releases on `main`) call `backend.yml` and
-   `frontend.yml` first. Failed checks stop the workflow before building or publishing.
-2. **Single multi-arch OCI build:** `docker/build-push-action` exports an OCI layout tarball
-   (`outputs: type=oci,dest=/tmp/comicforge-oci.tar`) with `push: false`.
-   `.github/scripts/oci_digest.py` verifies both `linux/amd64` and `linux/arm64` manifests and
-   records the canonical OCI image index digest.
-3. **Isolated external smoke tests & hygiene check:** `skopeo` loads the `linux/amd64` image from
-   that exact OCI layout into the runner's Docker daemon and
-   `.github/scripts/verify_container_image.sh` verifies:
+1. **Required code & security checks:** Branch protection gates PR merges into `develop` and
+   `main` on `Backend CI`, `Frontend CI`, `CodeQL`, `Dependency Review` (when enabled), and
+   `Container build validation` for the final PR commit. On trusted `develop` pushes and
+   owner-published GitHub Releases, `container-preview.yml` and `container-release.yml` also
+   invoke `backend.yml` and `frontend.yml` on the exact triggering commit (`git rev-parse HEAD`)
+   before building or publishing. Stable releases remain explicitly owner-approved via GitHub
+   Releases on `main` (never auto-published on every `main` push).
+2. **Single multi-arch OCI build:** `docker/build-push-action` exports a single multi-arch
+   (`linux/amd64`, `linux/arm64`) OCI layout tarball (`outputs: type=oci,dest=/tmp/comicforge-oci.tar`)
+   with `push: false`. `.github/scripts/oci_digest.py` verifies the root index, rejects duplicate
+   platforms, and verifies SHA-256 hashes and byte sizes of every platform manifest, config blob,
+   and layer blob.
+3. **Dual-architecture pinned Trivy vulnerability scan:** `.github/scripts/scan_oci_images.sh`
+   downloads Trivy `v0.77.0`, verifies its SHA-256 checksum, confirms `trivy --version` executes,
+   and scans **both** exact per-platform OCI archives (`linux/amd64` and `linux/arm64`). Unfixed
+   `HIGH`/`CRITICAL` findings are printed separately for visibility, while fixable `HIGH`/`CRITICAL`
+   OS or library vulnerabilities fail the build closed (`--ignore-unfixed --exit-code 1`).
+4. **Dual-architecture isolated smoke tests & hygiene checks:** `skopeo` loads both `linux/amd64`
+   and `linux/arm64` (tested under QEMU) into Docker, verifies each loaded image's `.Id` matches
+   the exact OCI config digest, and runs `.github/scripts/verify_container_image.sh` to check:
+   - No `/wheels` layer in image history (wheels are installed via `RUN --mount=type=bind`).
    - Excluded binaries (`node`, `npm`, `git`, `pytest`, `ruff`) and dev Python packages are absent.
    - Required runtime packages (`comicforge`, `fastapi`, `uvicorn`, `libarchive`) and static UI
      assets are present.
-   - Startup, `/api/health/live`, `/api/health/ready`, `/api/health`, `/api/version`, static UI
-     routes (`/`, `/settings`), and unauthenticated/authenticated API endpoints (`/api/settings`,
-     `/api/settings/export` using the generated `/config/core/admin-token`) succeed against
-     isolated temporary `/config` and read-only `/library` mounts.
-   - Custom `--user <UID>:<GID>` execution works cleanly with matching volume ownership.
-   - Uncompressed `linux/amd64` image size is logged to the workflow summary on every run.
-4. **Vulnerability scanning:** Trivy scans the tested runtime image for fixable `HIGH` and
-   `CRITICAL` OS and library vulnerabilities (`ignore-unfixed: true`, `exit-code: "1"`).
-5. **Digest-preserving publication:** Pull requests never log in to GHCR or publish packages. On
-   trusted `develop` and `release` workflows, after all checks and scans pass, `skopeo copy --all
-   --preserve-digests` publishes the **exact tested multi-arch OCI layout** to GHCR without
-   rebuilding, and `docker buildx imagetools inspect` verifies that every published tag resolves to
-   the tested OCI index digest.
+   - Startup, `/api/health/live` (`200` `ok`), `/api/health/ready` (`200` `ready:true`, allowing
+     `ok` or idle/unconfigured `degraded`), `/api/version`, static UI (`/`, `/settings`), API 404
+     handling, unauthenticated `401` + authenticated `/api/settings` & `/api/settings/export` via
+     `/config/core/admin-token`, Docker `HEALTHCHECK`, custom `--user <UID>:<GID>` volume
+     compatibility, and fail-closed `503` readiness when `/config` is read-only.
+5. **Immutable-first digest-preserving publication:** Pull requests never log in to GHCR or
+   publish packages. On trusted `develop` and `release` workflows, `.github/scripts/publish_oci_tags.py`
+   publishes all immutable tags (`preview-sha-<commit>`, `<version>`, `sha-<commit>`) **before**
+   moving mutable channel tags (`preview`, `latest`) using `skopeo copy --all --preserve-digests`
+   and post-push `docker buildx imagetools inspect` verification. Conflicting immutable digests fail
+   closed; exact-digest reruns safely resume partial publications. `container-release.yml`
+   serializes stable channel updates under a single `container-release` concurrency group.
 
 ### Image size and tradeoffs
 
+- Baseline observed `linux/amd64` runtime image size on GitHub Actions before bind-mounting
+  `/wheels` was **67.2 MiB**; switching to `RUN --mount=type=bind` eliminates the transient
+  wheel copy layer, and CI logs exact per-architecture sizes and config digests in every run's
+  job summary.
 - Choosing `python:3.13-slim-bookworm` plus `libarchive13` and pre-built static Svelte assets
-  avoids shipping Node.js, build toolchains, or test runners in production while keeping native
-  archive extraction and standard Python healthchecks available out of the box.
-- Because `python:3.13-slim-bookworm` includes standard Debian slim system libraries and Python's
-  stdlib, the uncompressed `linux/amd64` image is larger than a distroless or Alpine build, which
-  is an intentional tradeoff for glibc wheel compatibility (`libarchive-c`, `pydantic-core`),
-  predictable NAS/ARM64 behavior, and debuggability. The exact uncompressed image size is recorded
-  in each CI run's job summary by `.github/scripts/verify_container_image.sh`.
+  avoids shipping Node.js, build toolchains, or test runners in production while preserving glibc
+  wheel compatibility (`libarchive-c`, `pydantic-core`), predictable NAS/ARM64 behavior, and
+  standard Python healthchecks.
 
 ## Release workflow
 

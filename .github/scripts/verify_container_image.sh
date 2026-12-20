@@ -1,46 +1,64 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [ "$#" -ne 1 ]; then
-  echo "usage: $0 IMAGE_REF" >&2
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+  echo "usage: $0 IMAGE_REF PLATFORM [EXPECTED_CONFIG_DIGEST]" >&2
   exit 1
 fi
 
 IMAGE="$1"
+PLATFORM="$2"
+EXPECTED_CONFIG="${3:-}"
+ARCH_LABEL="${PLATFORM//\//-}"
 WORK_DIR="$(mktemp -d)"
-DEFAULT_CONTAINER="comicforge-smoke-default-$$"
-CUSTOM_CONTAINER="comicforge-smoke-custom-$$"
+DEFAULT_CONTAINER="comicforge-smoke-${ARCH_LABEL}-default-$$"
+CUSTOM_CONTAINER="comicforge-smoke-${ARCH_LABEL}-custom-$$"
+UNHEALTHY_CONTAINER="comicforge-smoke-${ARCH_LABEL}-unhealthy-$$"
 DEFAULT_PORT=18000
 CUSTOM_PORT=18001
+UNHEALTHY_PORT=18002
 
 cleanup() {
   local status=$?
   if [ "$status" -ne 0 ]; then
-    echo "=== Smoke test failed; container logs ===" >&2
+    echo "=== Smoke test failed (${PLATFORM}); container logs ===" >&2
     docker logs "$DEFAULT_CONTAINER" 2>&1 || true
     docker logs "$CUSTOM_CONTAINER" 2>&1 || true
+    docker logs "$UNHEALTHY_CONTAINER" 2>&1 || true
   fi
   docker rm --force "$DEFAULT_CONTAINER" >/dev/null 2>&1 || true
   docker rm --force "$CUSTOM_CONTAINER" >/dev/null 2>&1 || true
+  docker rm --force "$UNHEALTHY_CONTAINER" >/dev/null 2>&1 || true
   rm -rf "$WORK_DIR" || true
   exit "$status"
 }
 trap cleanup EXIT
 
-echo "=== Recording runtime image size ==="
+echo "=== Verifying loaded image identity and size (${PLATFORM}) ==="
+LOADED_CONFIG="$(docker image inspect --format '{{.Id}}' "$IMAGE")"
+if [ -n "$EXPECTED_CONFIG" ]; then
+  test "$LOADED_CONFIG" = "$EXPECTED_CONFIG"
+fi
+
 IMAGE_SIZE_BYTES="$(docker image inspect --format '{{.Size}}' "$IMAGE")"
 IMAGE_SIZE_MIB="$(python3 -c "print(f'{int(${IMAGE_SIZE_BYTES}) / (1024 * 1024):.1f}')")"
-echo "Runtime image size (${IMAGE}): ${IMAGE_SIZE_MIB} MiB (${IMAGE_SIZE_BYTES} bytes)"
+echo "Runtime image (${PLATFORM}): ${IMAGE_SIZE_MIB} MiB (${IMAGE_SIZE_BYTES} bytes), config=${LOADED_CONFIG}"
+
+# Verify no /wheels layer was committed in image history.
+if docker history --no-trunc --format '{{.CreatedBy}}' "$IMAGE" \
+    | grep --fixed-strings --quiet 'COPY /wheels /wheels'; then
+  echo "Forbidden /wheels COPY layer present in runtime image history" >&2
+  exit 1
+fi
+
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
-    echo "### Runtime Container Validation"
-    echo "- Image: \`${IMAGE}\`"
-    echo "- Uncompressed size (linux/amd64): **${IMAGE_SIZE_MIB} MiB** (\`${IMAGE_SIZE_BYTES}\` bytes)"
+    echo "- **${PLATFORM}** (\`${IMAGE}\`): **${IMAGE_SIZE_MIB} MiB** (\`${IMAGE_SIZE_BYTES}\` bytes), config \`${LOADED_CONFIG}\`"
   } >> "$GITHUB_STEP_SUMMARY"
 fi
 
-echo "=== Verifying runtime-only composition and excluded tooling ==="
-docker run --rm --entrypoint /bin/sh "$IMAGE" -eu -c '
+echo "=== Verifying runtime-only composition and excluded tooling (${PLATFORM}) ==="
+docker run --rm --platform "$PLATFORM" --entrypoint /bin/sh "$IMAGE" -eu -c '
   test "$(id -u)" = "10001"
   test "$(id -g)" = "10001"
   test -s /app/frontend/index.html
@@ -85,12 +103,12 @@ print(\"Runtime Python environment verified.\")
 "
 '
 
-echo "=== Starting isolated container with default UID/GID (10001:10001) ==="
+echo "=== Starting isolated container with default UID/GID 10001:10001 (${PLATFORM}) ==="
 mkdir -p "$WORK_DIR/config-default" "$WORK_DIR/library"
 chmod 0777 "$WORK_DIR/config-default"
 chmod 0755 "$WORK_DIR/library"
 
-docker run --detach --name "$DEFAULT_CONTAINER" \
+docker run --detach --platform "$PLATFORM" --name "$DEFAULT_CONTAINER" \
   --publish "127.0.0.1:${DEFAULT_PORT}:8000" \
   --volume "$WORK_DIR/config-default:/config" \
   --volume "$WORK_DIR/library:/library:ro" \
@@ -98,7 +116,7 @@ docker run --detach --name "$DEFAULT_CONTAINER" \
 
 wait_for_live() {
   local port="$1"
-  for _ in $(seq 1 30); do
+  for _ in $(seq 1 45); do
     if curl --fail --silent "http://127.0.0.1:${port}/api/health/live" \
         | grep --fixed-strings --quiet '"status":"ok"'; then
       return 0
@@ -111,13 +129,19 @@ wait_for_live() {
 
 wait_for_live "$DEFAULT_PORT"
 
-echo "=== Checking health, readiness, version, and static UI ==="
+echo "=== Checking health/readiness contract, version, and static UI (${PLATFORM}) ==="
 curl --fail --silent "http://127.0.0.1:${DEFAULT_PORT}/api/health/live" \
   | grep --fixed-strings --quiet '"status":"ok"'
-curl --fail --silent "http://127.0.0.1:${DEFAULT_PORT}/api/health/ready" \
-  | grep --fixed-strings --quiet '"ready":true'
-curl --fail --silent "http://127.0.0.1:${DEFAULT_PORT}/api/health" \
-  | grep --fixed-strings --quiet '"status":"ok"'
+
+# Readiness must be HTTP 200 with ready:true (status may be ok or degraded when idle/unconfigured).
+READY_BODY="$(curl --fail --silent --write-out '\n%{http_code}' "http://127.0.0.1:${DEFAULT_PORT}/api/health/ready")"
+READY_CODE="$(echo "$READY_BODY" | tail -n1)"
+test "$READY_CODE" = "200"
+echo "$READY_BODY" | grep --fixed-strings --quiet '"ready":true'
+
+HEALTH_CODE="$(curl --silent --output /dev/null --write-out '%{http_code}' "http://127.0.0.1:${DEFAULT_PORT}/api/health")"
+test "$HEALTH_CODE" = "200"
+
 curl --fail --silent "http://127.0.0.1:${DEFAULT_PORT}/api/version" \
   | grep --fixed-strings --quiet '"name":"ComicForge"'
 curl --fail --silent "http://127.0.0.1:${DEFAULT_PORT}/" \
@@ -129,7 +153,7 @@ NOT_FOUND_CODE="$(curl --silent --output /dev/null --write-out '%{http_code}' \
   "http://127.0.0.1:${DEFAULT_PORT}/api/nonexistent-smoke-route")"
 test "$NOT_FOUND_CODE" = "404"
 
-echo "=== Checking authenticated API behavior ==="
+echo "=== Checking authenticated API behavior (${PLATFORM}) ==="
 UNAUTH_CODE="$(curl --silent --output /dev/null --write-out '%{http_code}' \
   "http://127.0.0.1:${DEFAULT_PORT}/api/settings")"
 test "$UNAUTH_CODE" = "401"
@@ -147,7 +171,7 @@ curl --fail --silent \
   "http://127.0.0.1:${DEFAULT_PORT}/api/settings/export" \
   | grep --fixed-strings --quiet '"schema_version":1'
 
-echo "=== Waiting for Docker HEALTHCHECK ==="
+echo "=== Waiting for Docker HEALTHCHECK (${PLATFORM}) ==="
 for _ in $(seq 1 30); do
   if [ "$(docker inspect --format '{{.State.Health.Status}}' "$DEFAULT_CONTAINER")" = "healthy" ]; then
     break
@@ -156,13 +180,13 @@ for _ in $(seq 1 30); do
 done
 test "$(docker inspect --format '{{.State.Health.Status}}' "$DEFAULT_CONTAINER")" = "healthy"
 
-echo "=== Verifying custom UID/GID and volume compatibility ==="
+echo "=== Verifying custom UID/GID and volume compatibility (${PLATFORM}) ==="
 CUSTOM_UID="$(id -u)"
 CUSTOM_GID="$(id -g)"
 mkdir -p "$WORK_DIR/config-custom"
 chmod 0700 "$WORK_DIR/config-custom"
 
-docker run --detach --name "$CUSTOM_CONTAINER" \
+docker run --detach --platform "$PLATFORM" --name "$CUSTOM_CONTAINER" \
   --user "${CUSTOM_UID}:${CUSTOM_GID}" \
   --publish "127.0.0.1:${CUSTOM_PORT}:8000" \
   --volume "$WORK_DIR/config-custom:/config" \
@@ -188,4 +212,18 @@ curl --fail --silent \
   "http://127.0.0.1:${CUSTOM_PORT}/api/settings" \
   | grep --fixed-strings --quiet '"revision"'
 
-echo "=== All container runtime smoke checks passed ==="
+echo "=== Verifying readiness returns HTTP 503 when state storage is unavailable (${PLATFORM}) ==="
+mkdir -p "$WORK_DIR/config-ro"
+chmod 0555 "$WORK_DIR/config-ro"
+docker run --detach --platform "$PLATFORM" --name "$UNHEALTHY_CONTAINER" \
+  --publish "127.0.0.1:${UNHEALTHY_PORT}:8000" \
+  --volume "$WORK_DIR/config-ro:/config:ro" \
+  --volume "$WORK_DIR/library:/library:ro" \
+  "$IMAGE" >/dev/null
+
+wait_for_live "$UNHEALTHY_PORT"
+UNHEALTHY_CODE="$(curl --silent --output /dev/null --write-out '%{http_code}' \
+  "http://127.0.0.1:${UNHEALTHY_PORT}/api/health/ready")"
+test "$UNHEALTHY_CODE" = "503"
+
+echo "=== All container runtime smoke checks passed (${PLATFORM}) ==="

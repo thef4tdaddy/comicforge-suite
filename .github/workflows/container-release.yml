@@ -8,8 +8,9 @@ on:
 permissions:
   contents: read
 
+# Serialize stable channel writes across releases so concurrent releases cannot race on latest.
 concurrency:
-  group: container-release-${{ github.event.release.tag_name }}
+  group: container-release
   cancel-in-progress: false
 
 jobs:
@@ -57,79 +58,32 @@ jobs:
             echo "Release commit is not reachable from main; refusing publication." >&2
             exit 1
           fi
-      - name: Test container and release policy
-        run: |
-          python -m pip install "pytest>=8.4,<9"
-          python -m pytest tests/test_container_release_tags.py
-      - name: Validate Compose configuration
-        run: docker compose config --quiet
-      - uses: docker/setup-qemu-action@49b3bc8e6bdd4a60e6116a5414239cba5943d3cf # v3.2.0
-      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
-      - name: Install Skopeo
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends skopeo
-      - name: Build multi-architecture OCI layout once
-        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: false
-          outputs: type=oci,dest=/tmp/comicforge-oci.tar
-      - name: Verify multi-architecture OCI layout and digest
-        id: oci
-        run: |
-          mkdir -p /tmp/comicforge-oci
-          tar -xf /tmp/comicforge-oci.tar -C /tmp/comicforge-oci
-          python .github/scripts/oci_digest.py /tmp/comicforge-oci "$GITHUB_OUTPUT"
-      - name: Load tested linux/amd64 image into local Docker daemon
-        run: |
-          skopeo copy \
-            --override-arch amd64 \
-            --override-os linux \
-            oci:/tmp/comicforge-oci \
-            docker-daemon:comicforge:smoke
-      - name: Verify runtime composition and run isolated smoke tests
-        run: .github/scripts/verify_container_image.sh comicforge:smoke
-      - name: Scan tested runtime image for vulnerabilities
-        uses: aquasecurity/trivy-action@475ab18123c21804f6ef7a5d0f5c80d7f136cc78 # trivy v0.77.0
-        with:
-          image-ref: comicforge:smoke
-          format: table
-          exit-code: "1"
-          ignore-unfixed: true
-          vuln-type: os,library
-          severity: CRITICAL,HIGH
+      - name: Build, verify, scan, and smoke-test both architectures
+        id: validate
+        uses: ./.github/actions/validate-container
       - name: Log in to GHCR
         uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Refuse to overwrite immutable release tags
+      - name: Publish exact tested digest (immutable version/commit tags first, then eligible stable tags)
         env:
-          IMAGE: ghcr.io/${{ github.repository }}
-          IMMUTABLE_TAGS: ${{ steps.release.outputs.immutable_tags }}
+          EXPECTED_DIGEST: ${{ steps.validate.outputs.digest }}
+          OCI_DIR: ${{ steps.validate.outputs.oci_dir }}
+          IMMUTABLE_DOCKER_TAGS: ${{ steps.release.outputs.immutable_docker_tags }}
+          MUTABLE_DOCKER_TAGS: ${{ steps.release.outputs.mutable_docker_tags }}
         run: |
-          while IFS= read -r tag; do
-            if docker buildx imagetools inspect "$IMAGE:$tag" >/dev/null 2>&1; then
-              echo "Refusing to overwrite immutable tag $IMAGE:$tag" >&2
-              exit 1
-            fi
-          done <<< "$IMMUTABLE_TAGS"
-      - name: Publish exact tested digest to version, commit, and eligible stable channel tags
-        env:
-          EXPECTED_DIGEST: ${{ steps.oci.outputs.digest }}
-          TAGS: ${{ steps.release.outputs.tags }}
-        run: |
+          args=(
+            --oci-dir "$OCI_DIR"
+            --expected-digest "$EXPECTED_DIGEST"
+          )
           while IFS= read -r tag; do
             [ -n "$tag" ] || continue
-            skopeo copy \
-              --all \
-              --preserve-digests \
-              --dest-authfile "$HOME/.docker/config.json" \
-              oci:/tmp/comicforge-oci \
-              "docker://${tag}"
-            published="$(docker buildx imagetools inspect "$tag" --format '{{.Manifest.Digest}}')"
-            test "$published" = "$EXPECTED_DIGEST"
-          done <<< "$TAGS"
+            args+=(--immutable-tag "$tag")
+          done <<< "$IMMUTABLE_DOCKER_TAGS"
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            args+=(--mutable-tag "$tag")
+          done <<< "$MUTABLE_DOCKER_TAGS"
+          python .github/scripts/publish_oci_tags.py "${args[@]}"
