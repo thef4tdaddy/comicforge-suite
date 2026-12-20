@@ -16,6 +16,11 @@ RUN python -m pip wheel --no-cache-dir --wheel-dir /wheels ".[conversion]"
 
 FROM python:3.13-slim-bookworm@sha256:e7eb637a371cde6969075753238611dfda78dc9eeea4b5790708ebf4f1addee7 AS runtime
 
+LABEL org.opencontainers.image.title="ComicForge" \
+      org.opencontainers.image.description="Self-hosted, filesystem-first digital comic library management suite" \
+      org.opencontainers.image.source="https://github.com/thef4tdaddy/comicforge-suite" \
+      org.opencontainers.image.licenses="PolyForm-Noncommercial-1.0.0"
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     COMICFORGE_STATE_DIR=/config/core

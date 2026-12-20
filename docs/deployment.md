@@ -84,6 +84,65 @@ never assume that an older binary can safely read a newer schema. Backing up
 configuration/state does not back up comic-library files. Verify the library
 separately, and do not roll back while a writer is active.
 
+## Production image policy and CI/CD validation
+
+ComicForge builds a multi-stage, runtime-only production image from [Dockerfile](../Dockerfile)
+using [.dockerignore](../.dockerignore):
+
+- **Included in the final `runtime` stage:** Python 3.13 slim base, `comicforge-suite[conversion]`
+  runtime Python dependencies, SQLite schema migrations bundled inside `comicforge`, native
+  `libarchive13` for CBR conversion, the compiled static Svelte frontend (`/app/frontend`),
+  non-root default user `10001:10001`, and the `/api/health/live` container healthcheck.
+- **Excluded from the build context and final image:** test suites and fixtures (`tests/`,
+  `backend/tests/`, `frontend/src/**/*.test.*`), `pytest`, `coverage`, `ruff`, `httpx`, frontend
+  dev dependencies, Node.js/npm runtime binaries, `.git`, `.github`, virtualenvs, and `.env`
+  files.
+- **Tests run in CI, never in the runtime image or on startup:** backend pytest/Ruff checks and
+  frontend type/lint/format/Vitest/build checks run in dedicated CI jobs.
+
+### Gated build, smoke validation, and digest-preserving publication
+
+Every container workflow builds a single multi-architecture (`linux/amd64`, `linux/arm64`) OCI
+image layout once and validates it before any tag is published:
+
+1. **Required code checks:** `container-preview.yml` (pushes to `develop`) and
+   `container-release.yml` (published GitHub Releases on `main`) call `backend.yml` and
+   `frontend.yml` first. Failed checks stop the workflow before building or publishing.
+2. **Single multi-arch OCI build:** `docker/build-push-action` exports an OCI layout tarball
+   (`outputs: type=oci,dest=/tmp/comicforge-oci.tar`) with `push: false`.
+   `.github/scripts/oci_digest.py` verifies both `linux/amd64` and `linux/arm64` manifests and
+   records the canonical OCI image index digest.
+3. **Isolated external smoke tests & hygiene check:** `skopeo` loads the `linux/amd64` image from
+   that exact OCI layout into the runner's Docker daemon and
+   `.github/scripts/verify_container_image.sh` verifies:
+   - Excluded binaries (`node`, `npm`, `git`, `pytest`, `ruff`) and dev Python packages are absent.
+   - Required runtime packages (`comicforge`, `fastapi`, `uvicorn`, `libarchive`) and static UI
+     assets are present.
+   - Startup, `/api/health/live`, `/api/health/ready`, `/api/health`, `/api/version`, static UI
+     routes (`/`, `/settings`), and unauthenticated/authenticated API endpoints (`/api/settings`,
+     `/api/settings/export` using the generated `/config/core/admin-token`) succeed against
+     isolated temporary `/config` and read-only `/library` mounts.
+   - Custom `--user <UID>:<GID>` execution works cleanly with matching volume ownership.
+   - Uncompressed `linux/amd64` image size is logged to the workflow summary on every run.
+4. **Vulnerability scanning:** Trivy scans the tested runtime image for fixable `HIGH` and
+   `CRITICAL` OS and library vulnerabilities (`ignore-unfixed: true`, `exit-code: "1"`).
+5. **Digest-preserving publication:** Pull requests never log in to GHCR or publish packages. On
+   trusted `develop` and `release` workflows, after all checks and scans pass, `skopeo copy --all
+   --preserve-digests` publishes the **exact tested multi-arch OCI layout** to GHCR without
+   rebuilding, and `docker buildx imagetools inspect` verifies that every published tag resolves to
+   the tested OCI index digest.
+
+### Image size and tradeoffs
+
+- Choosing `python:3.13-slim-bookworm` plus `libarchive13` and pre-built static Svelte assets
+  avoids shipping Node.js, build toolchains, or test runners in production while keeping native
+  archive extraction and standard Python healthchecks available out of the box.
+- Because `python:3.13-slim-bookworm` includes standard Debian slim system libraries and Python's
+  stdlib, the uncompressed `linux/amd64` image is larger than a distroless or Alpine build, which
+  is an intentional tradeoff for glibc wheel compatibility (`libarchive-c`, `pydantic-core`),
+  predictable NAS/ARM64 behavior, and debuggability. The exact uncompressed image size is recorded
+  in each CI run's job summary by `.github/scripts/verify_container_image.sh`.
+
 ## Release workflow
 
 1. Prepare and review a semantic-version tag on `main`.
