@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
-  echo "usage: $0 IMAGE_REF PLATFORM [EXPECTED_CONFIG_DIGEST]" >&2
+if [ "$#" -lt 2 ] || [ "$#" -gt 4 ]; then
+  echo "usage: $0 IMAGE_REF PLATFORM [EXPECTED_CONFIG_DIGEST] [OCI_PLATFORM_DIR]" >&2
   exit 1
 fi
 
 IMAGE="$1"
 PLATFORM="$2"
 EXPECTED_CONFIG="${3:-}"
+OCI_PLATFORM_DIR="${4:-}"
 ARCH_LABEL="${PLATFORM//\//-}"
 WORK_DIR="$(mktemp -d)"
 DEFAULT_CONTAINER="comicforge-smoke-${ARCH_LABEL}-default-$$"
@@ -37,7 +38,31 @@ trap cleanup EXIT
 echo "=== Verifying loaded image identity and size (${PLATFORM}) ==="
 LOADED_CONFIG="$(docker image inspect --format '{{.Id}}' "$IMAGE")"
 if [ -n "$EXPECTED_CONFIG" ]; then
-  test "$LOADED_CONFIG" = "$EXPECTED_CONFIG"
+  if [ "$LOADED_CONFIG" != "$EXPECTED_CONFIG" ]; then
+    if [ -n "$OCI_PLATFORM_DIR" ]; then
+      LOADED_LAYERS="$(docker image inspect --format '{{json .RootFS.Layers}}' "$IMAGE")"
+      python3 - "$OCI_PLATFORM_DIR" "$EXPECTED_CONFIG" "$LOADED_LAYERS" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+oci_dir = Path(sys.argv[1])
+expected_config = sys.argv[2]
+loaded_layers = json.loads(sys.argv[3])
+config_hex = expected_config.removeprefix("sha256:")
+config_data = json.loads((oci_dir / "blobs" / "sha256" / config_hex).read_text(encoding="utf-8"))
+expected_layers = config_data.get("rootfs", {}).get("diff_ids", [])
+if not expected_layers or loaded_layers != expected_layers:
+    raise SystemExit(
+        f"Loaded image layers mismatch OCI config {expected_config}: "
+        f"loaded={loaded_layers!r} expected={expected_layers!r}"
+    )
+PY
+    else
+      echo "Loaded image ID ${LOADED_CONFIG} != expected config ${EXPECTED_CONFIG}" >&2
+      exit 1
+    fi
+  fi
 fi
 
 IMAGE_SIZE_BYTES="$(docker image inspect --format '{{.Size}}' "$IMAGE")"

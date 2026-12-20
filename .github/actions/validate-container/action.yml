@@ -85,5 +85,5 @@ runs:
         if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
           echo "### Runtime Container Validation" >> "$GITHUB_STEP_SUMMARY"
         fi
-        .github/scripts/verify_container_image.sh comicforge:smoke-amd64 linux/amd64 "$AMD64_CONFIG"
-        .github/scripts/verify_container_image.sh comicforge:smoke-arm64 linux/arm64 "$ARM64_CONFIG"
+        .github/scripts/verify_container_image.sh comicforge:smoke-amd64 linux/amd64 "$AMD64_CONFIG" /tmp/comicforge-oci-amd64
+        .github/scripts/verify_container_image.sh comicforge:smoke-arm64 linux/arm64 "$ARM64_CONFIG" /tmp/comicforge-oci-arm64
