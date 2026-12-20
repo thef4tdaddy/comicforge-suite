@@ -1,5 +1,13 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
+  import { onMount } from 'svelte';
+  import {
+    DEFAULT_DOCKER_WEBHOOK_BASE,
+    buildWebhookEndpoint,
+    clearAdminToken,
+    getAdminToken,
+    setAdminToken,
+  } from '../../lib/auth';
   import {
     confirmDetectedIdentity,
     formatDiscordTestResult,
@@ -85,7 +93,7 @@
     forgelists: 'ForgeLists — Reading orders & CBL (planned)',
     forgesync: 'ForgeSync — Extended reader sync (planned)',
   };
-  let token = $state('');
+  let token = $state(getAdminToken());
   let data = $state<Snapshot | null>(null);
   let savedSettings = $state('');
   let pending = $state<Partial<Record<Credential, string | null>>>({});
@@ -102,6 +110,7 @@
   let confirmDestructive = $state(false);
   let webhookStatus = $state<WebhookStatus | null>(null);
   let revealedWebhookToken = $state<string | null>(null);
+  let webhookBaseUrl = $state(DEFAULT_DOCKER_WEBHOOK_BASE);
   let webhookNotice = $state('');
   let confirmRotateWebhook = $state(false);
   let modalCredential = $state<Credential | null>(null);
@@ -173,10 +182,12 @@
         token: string;
       };
       revealedWebhookToken = body.token;
+      if (data) {
+        data.credentials.webhook_token = 'configured';
+      }
       await loadWebhookStatus();
-      await load();
       webhookNotice = body.generated
-        ? 'Generated new inbound webhook token.'
+        ? 'Generated new inbound webhook token. Unsaved settings were preserved.'
         : 'Existing webhook token preserved.';
     } catch {
       webhookNotice = 'Could not generate webhook token.';
@@ -216,9 +227,7 @@
         return;
       }
     }
-    const text = fullEndpoint
-      ? `${typeof window !== 'undefined' ? window.location.origin : ''}/hooks/${tok}`
-      : tok;
+    const text = fullEndpoint ? buildWebhookEndpoint(webhookBaseUrl, tok) : tok;
     try {
       await navigator.clipboard.writeText(text);
       webhookNotice = fullEndpoint
@@ -273,12 +282,14 @@
   }
 
   async function load() {
+    if (!token.trim()) return;
     busy = true;
     notice = '';
     discordNotice = '';
     try {
       const response = await request();
       if (!response.ok) throw new Error('Could not unlock settings.');
+      setAdminToken(token);
       data = (await response.json()) as Snapshot;
       savedSettings = JSON.stringify(data.settings);
       pending = {};
@@ -295,6 +306,12 @@
       busy = false;
     }
   }
+
+  onMount(() => {
+    if (token) {
+      void load();
+    }
+  });
 
   function addLibrary() {
     if (!data || !libraryId.trim() || !libraryRoot.trim()) return;
@@ -508,9 +525,11 @@
   }
 
   function lock() {
+    clearAdminToken();
     data = null;
     savedSettings = '';
     token = '';
+    revealedWebhookToken = null;
     pending = {};
     volumeIds = {};
     connectionResults = {};
@@ -918,6 +937,22 @@
               {revealedWebhookToken ?? webhookStatus.masked_token}
             </code>
           </p>
+          <label>
+            Webhook base URL (reachable from Kapowarr, e.g. Docker network)
+            <input
+              bind:value={webhookBaseUrl}
+              placeholder={DEFAULT_DOCKER_WEBHOOK_BASE}
+            />
+          </label>
+          <p class="hint">
+            Endpoint:
+            <code>
+              {buildWebhookEndpoint(
+                webhookBaseUrl,
+                revealedWebhookToken ?? '<token>',
+              )}
+            </code>
+          </p>
           <div class="actions">
             <button disabled={busy} onclick={toggleRevealWebhook}>
               {revealedWebhookToken ? 'Hide token' : 'Reveal token'}
@@ -928,6 +963,20 @@
             <button disabled={busy} onclick={() => copyWebhook(true)}>
               Copy full endpoint URL
             </button>
+            <button
+              type="button"
+              onclick={() => (webhookBaseUrl = DEFAULT_DOCKER_WEBHOOK_BASE)}
+            >
+              Use Docker default
+            </button>
+            {#if typeof window !== 'undefined'}
+              <button
+                type="button"
+                onclick={() => (webhookBaseUrl = window.location.origin)}
+              >
+                Use browser origin
+              </button>
+            {/if}
             {#if webhookStatus.source !== 'external'}
               {#if confirmRotateWebhook}
                 <button

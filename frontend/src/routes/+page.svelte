@@ -1,13 +1,20 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import logo from '../../../assets/comicforge.svg';
+  import {
+    clearAdminToken,
+    dashboardPollIntervalMs,
+    getAdminToken,
+    setAdminToken,
+  } from '../lib/auth';
   import {
     BackendConnectionError,
     fetchBackendStatus,
     type BackendReadiness,
     type BackendStatus,
   } from '../lib/backend';
+  import { formatTimestamp, opsRequest, type DashboardData } from '../lib/ops';
 
   type ConnectionState =
     'checking' | 'connected' | 'degraded' | 'not_ready' | 'unavailable';
@@ -16,14 +23,40 @@
   let backend = $state<BackendStatus | null>(null);
   let failedReadiness = $state<BackendReadiness | null>(null);
 
-  async function refreshBackend() {
-    connectionState = 'checking';
-    backend = null;
-    failedReadiness = null;
+  let token = $state(getAdminToken());
+  let dashboard = $state<DashboardData | null>(null);
+  let busy = $state(false);
+  let notice = $state('');
+  let pollTimer: ReturnType<typeof setTimeout> | null = null;
+  let destroyed = false;
+
+  function stopPolling() {
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function schedulePoll() {
+    stopPolling();
+    if (destroyed || !token || !dashboard) return;
+    const delay = dashboardPollIntervalMs(dashboard.lifecycle.last_status);
+    pollTimer = setTimeout(() => {
+      void Promise.all([refreshBackend(true), refreshDashboard(true)]);
+    }, delay);
+  }
+
+  async function refreshBackend(silent = false) {
+    if (!silent) {
+      connectionState = 'checking';
+      backend = null;
+      failedReadiness = null;
+    }
 
     try {
       const status = await fetchBackendStatus();
       backend = status;
+      failedReadiness = null;
       connectionState = status.status === 'degraded' ? 'degraded' : 'connected';
     } catch (error) {
       if (
@@ -38,13 +71,75 @@
     }
   }
 
+  async function refreshDashboard(silent = false) {
+    if (!token.trim()) return;
+    if (!silent) {
+      busy = true;
+      notice = '';
+    }
+    try {
+      const dash = await opsRequest<DashboardData>(token, '/dashboard');
+      setAdminToken(token);
+      dashboard = dash;
+      schedulePoll();
+    } catch {
+      if (!silent) {
+        dashboard = null;
+        notice =
+          'Could not unlock dashboard. Check the local admin token and backend.';
+      } else {
+        schedulePoll();
+      }
+    } finally {
+      if (!silent) {
+        busy = false;
+      }
+    }
+  }
+
+  async function triggerReconcile() {
+    if (!token.trim()) return;
+    busy = true;
+    notice = '';
+    try {
+      const res = await opsRequest<{
+        accepted: boolean;
+        already_pending: boolean;
+      }>(token, '/reconcile', 'POST');
+      notice = res.already_pending
+        ? 'Reconciliation cycle was already queued.'
+        : 'Reconciliation cycle requested.';
+      await Promise.all([refreshBackend(true), refreshDashboard(true)]);
+    } catch {
+      notice = 'Could not request reconciliation cycle.';
+    } finally {
+      busy = false;
+    }
+  }
+
+  function lock() {
+    stopPolling();
+    clearAdminToken();
+    token = '';
+    dashboard = null;
+    notice = '';
+  }
+
   onMount(() => {
     void refreshBackend();
+    if (token) {
+      void refreshDashboard();
+    }
+  });
+
+  onDestroy(() => {
+    destroyed = true;
+    stopPolling();
   });
 </script>
 
 <svelte:head>
-  <title>ComicForge — Your library, in good order</title>
+  <title>ComicForge — Operational Dashboard</title>
   <meta
     name="description"
     content="ComicForge is a self-hosted toolkit for managing digital comic libraries."
@@ -58,26 +153,33 @@
       <span>ComicForge</span>
     </a>
     <nav class="topbar-nav" aria-label="Primary">
+      <a class="topbar-label active" href={resolve('/')}>Dashboard</a>
       <a class="topbar-label" href={resolve('/operations')}>Operations</a>
       <a class="topbar-label" href={resolve('/settings')}>Settings</a>
+      {#if dashboard}
+        <button class="lock-button" onclick={lock}>Lock</button>
+      {/if}
     </nav>
   </header>
 
   <main>
-    <section class="welcome" aria-labelledby="welcome-title">
-      <p class="eyebrow">ENGINEERED FOR COMIC COLLECTORS</p>
-      <h1 id="welcome-title">Your library, <span>in good order.</span></h1>
-      <p class="intro">
-        A thoughtful home for keeping your digital comic collection organized,
-        healthy, and yours.
-      </p>
-    </section>
-
-    <section class="status-card" aria-labelledby="status-title">
+    <section class="status-banner" aria-labelledby="status-title">
       <div class="card-heading">
         <div>
           <p class="eyebrow">SYSTEM STATUS</p>
-          <h2 id="status-title">Backend connection</h2>
+          <h1 id="status-title">
+            {#if connectionState === 'checking'}
+              Checking backend connection…
+            {:else if connectionState === 'connected' && backend}
+              Connected · {backend.name} {backend.version}
+            {:else if connectionState === 'degraded' && backend}
+              Connected (attention needed) · {backend.name} {backend.version}
+            {:else if connectionState === 'not_ready'}
+              Backend not ready
+            {:else}
+              Backend unavailable
+            {/if}
+          </h1>
         </div>
         <span
           class={[
@@ -94,70 +196,329 @@
         ></span>
       </div>
 
-      <div class="status-content" aria-live="polite">
-        {#if connectionState === 'checking'}
-          <p class="status-title">Checking connection…</p>
-          <p class="status-detail">Contacting your ComicForge backend.</p>
-        {:else if connectionState === 'connected' && backend}
-          <p class="status-title">Connected</p>
-          <p class="status-detail">
-            {backend.name} · version {backend.version}
-          </p>
-        {:else if connectionState === 'degraded' && backend}
-          <p class="status-title">Connected (attention needed)</p>
-          <p class="status-detail">
-            {backend.name} · version {backend.version}
-          </p>
+      <div class="status-meta" aria-live="polite">
+        {#if connectionState === 'degraded' && backend}
           <p class="status-warning">
             {#if backend.scheduler === 'disabled'}
               Scheduler is currently disabled. Open Settings to finish setup or
               review Operations for held items.
             {:else}
-              Backend is ready, with operational items awaiting review in
-              Operations.
+              Backend is ready, with operational items awaiting review or a
+              recent cycle error. Diagnostics remain accessible below.
             {/if}
           </p>
         {:else if connectionState === 'not_ready'}
-          <p class="status-title">Backend not ready</p>
-          <p class="status-detail">
+          <p class="status-warning">
             {#if failedReadiness}
-              The backend responded but is not ready (storage:
-              {failedReadiness.storage}, scheduler:
-              {failedReadiness.scheduler}, cycle:
-              {failedReadiness.cycleStatus}).
+              Readiness reported storage: {failedReadiness.storage}, scheduler:
+              {failedReadiness.scheduler}, cycle: {failedReadiness.cycleStatus}.
+              You can still unlock diagnostics below.
             {:else}
-              The backend responded with a readiness failure. Check Operations
-              or container logs, then try again.
+              The backend responded with a readiness failure. Check diagnostics
+              below or container logs.
             {/if}
           </p>
-        {:else}
-          <p class="status-title">Backend unavailable</p>
+        {:else if connectionState === 'unavailable'}
           <p class="status-detail">
-            We couldn’t reach your backend. Check that it’s running, then try
-            again.
+            Could not reach the backend. Check that the container is running,
+            then retry.
           </p>
         {/if}
       </div>
 
       <div class="card-actions">
-        {#if connectionState === 'connected' || connectionState === 'degraded'}
-          <a class="action-link" href={resolve('/settings')}>Open Settings</a>
-          <a class="action-link" href={resolve('/operations')}>Operations</a>
-        {/if}
-        {#if connectionState === 'unavailable' || connectionState === 'not_ready' || connectionState === 'degraded'}
-          <button class="retry-button" onclick={refreshBackend}>
-            {connectionState === 'degraded'
-              ? 'Refresh status'
-              : 'Retry connection'}
-          </button>
-        {/if}
+        <button
+          class="action-button"
+          disabled={busy}
+          onclick={() => {
+            void refreshBackend();
+            if (dashboard) void refreshDashboard();
+          }}
+        >
+          Refresh status
+        </button>
+        <a class="action-link" href={resolve('/operations')}>Full Operations</a>
+        <a class="action-link" href={resolve('/settings')}>Settings</a>
       </div>
     </section>
+
+    {#if !dashboard}
+      <section class="panel" aria-labelledby="unlock-title">
+        <p class="eyebrow">OPERATIONAL DASHBOARD</p>
+        <h2 id="unlock-title">Unlock live operational status</h2>
+        <p class="status-detail">
+          Enter the local administrator token from
+          <code>/config/core/admin-token</code>. It is shared in memory across
+          Dashboard, Operations, and Settings during this tab session and never
+          stored on disk or in browser storage.
+        </p>
+        <form
+          class="unlock-form"
+          onsubmit={(event) => {
+            event.preventDefault();
+            void refreshDashboard();
+          }}
+        >
+          <label class="token-label">
+            <span>Admin token</span>
+            <input
+              type="password"
+              bind:value={token}
+              autocomplete="off"
+              placeholder="Paste local admin token"
+            />
+          </label>
+          <button
+            class="primary-button"
+            type="submit"
+            disabled={busy || !token.trim()}
+          >
+            {busy ? 'Unlocking…' : 'Unlock dashboard'}
+          </button>
+        </form>
+        {#if notice}
+          <p class="notice" role="status">{notice}</p>
+        {/if}
+      </section>
+    {:else}
+      {#if notice}
+        <p class="notice" role="status">{notice}</p>
+      {/if}
+
+      {#if dashboard.disabled_reasons && dashboard.disabled_reasons.length > 0}
+        <section class="panel warning-panel" aria-label="Processing disabled">
+          <h2>Automated processing is disabled</h2>
+          <ul>
+            {#each dashboard.disabled_reasons as reason (reason)}
+              <li>{reason}</li>
+            {/each}
+          </ul>
+          <a class="action-link" href={resolve('/settings')}>
+            Configure in Settings
+          </a>
+        </section>
+      {/if}
+
+      <div class="grid">
+        <section class="panel" aria-labelledby="scheduler-heading">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">SCHEDULER &amp; CYCLES</p>
+              <h2 id="scheduler-heading">
+                Cycle: {dashboard.lifecycle.last_status}
+              </h2>
+            </div>
+            <button
+              class="primary-button"
+              disabled={busy}
+              onclick={triggerReconcile}
+            >
+              Run cycle now
+            </button>
+          </div>
+
+          <dl class="metrics">
+            <div>
+              <dt>Scheduler</dt>
+              <dd>{dashboard.lifecycle.running ? 'Running' : 'Stopped'}</dd>
+            </div>
+            <div>
+              <dt>Mode</dt>
+              <dd>{dashboard.mode}</dd>
+            </div>
+            <div>
+              <dt>Next run</dt>
+              <dd>
+                {#if dashboard.lifecycle.next_run_seconds != null}
+                  in {Math.max(
+                    0,
+                    Math.round(dashboard.lifecycle.next_run_seconds),
+                  )}s
+                {:else}
+                  {dashboard.lifecycle.delay_reason ?? 'Manual / idle'}
+                {/if}
+              </dd>
+            </div>
+            <div>
+              <dt>Last success</dt>
+              <dd>{formatTimestamp(dashboard.lifecycle.last_success_at)}</dd>
+            </div>
+            <div>
+              <dt>Last failed</dt>
+              <dd>
+                {formatTimestamp(dashboard.lifecycle.last_failed_at ?? null)}
+              </dd>
+            </div>
+            <div>
+              <dt>Auto-refresh</dt>
+              <dd>
+                Every
+                {dashboardPollIntervalMs(dashboard.lifecycle.last_status) /
+                  1000}s
+              </dd>
+            </div>
+          </dl>
+
+          {#if dashboard.lifecycle.cycle_progress && dashboard.lifecycle.cycle_progress.phase !== 'idle'}
+            <p class="progress-box">
+              Progress ({dashboard.lifecycle.cycle_progress.phase}):
+              <strong>
+                {dashboard.lifecycle.cycle_progress.volumes_processed}
+                {#if dashboard.lifecycle.cycle_progress.volumes_total > 0}
+                  / {dashboard.lifecycle.cycle_progress.volumes_total}
+                {/if}
+              </strong>
+              volumes ·
+              {dashboard.lifecycle.cycle_progress.batches_processed} batches
+            </p>
+          {/if}
+
+          {#if dashboard.lifecycle.last_failed_error || dashboard.lifecycle.last_error}
+            <p class="error-box" role="alert">
+              Last failure reason:
+              <code>
+                {dashboard.lifecycle.last_failed_error ??
+                  dashboard.lifecycle.last_error}
+              </code>
+            </p>
+          {/if}
+        </section>
+
+        <section class="panel" aria-labelledby="queue-heading">
+          <p class="eyebrow">QUEUE &amp; DELIVERIES</p>
+          <h2 id="queue-heading">Job totals</h2>
+          <dl class="metrics">
+            <div>
+              <dt>Queued</dt>
+              <dd>{dashboard.queue_counts.queued ?? 0}</dd>
+            </div>
+            <div>
+              <dt>Running</dt>
+              <dd>{dashboard.queue_counts.running ?? 0}</dd>
+            </div>
+            <div>
+              <dt>Review</dt>
+              <dd>{dashboard.queue_counts.review ?? 0}</dd>
+            </div>
+            <div>
+              <dt>Failed</dt>
+              <dd>{dashboard.queue_counts.failed ?? 0}</dd>
+            </div>
+            <div>
+              <dt>Completed</dt>
+              <dd>{dashboard.queue_counts.completed ?? 0}</dd>
+            </div>
+            <div>
+              <dt>Pending deliveries</dt>
+              <dd>{dashboard.pending_deliveries.length}</dd>
+            </div>
+          </dl>
+          <div class="card-actions">
+            <a class="action-link" href={resolve('/operations')}>
+              Inspect jobs &amp; review queue
+            </a>
+          </div>
+        </section>
+      </div>
+
+      <div class="grid">
+        <section class="panel" aria-labelledby="integrations-heading">
+          <p class="eyebrow">INTEGRATIONS</p>
+          <h2 id="integrations-heading">Configured vs verified</h2>
+          <div class="badge-list">
+            {#if dashboard.integrations}
+              {#each ['kapowarr', 'kavita', 'discord'] as const as svc (svc)}
+                <div class="integration-row">
+                  <strong>{svc}</strong>
+                  <span class="pill">
+                    {dashboard.integrations[svc].configured
+                      ? 'Configured'
+                      : 'Not configured'}
+                  </span>
+                  <span
+                    class={[
+                      'pill',
+                      {
+                        ok: dashboard.integrations[svc].verified,
+                        warn:
+                          !dashboard.integrations[svc].verified &&
+                          dashboard.integrations[svc].configured,
+                      },
+                    ]}
+                  >
+                    {dashboard.integrations[svc].identity_status === 'mismatch'
+                      ? 'Identity mismatch'
+                      : dashboard.integrations[svc].verified
+                        ? 'Verified'
+                        : 'Unverified'}
+                  </span>
+                </div>
+              {/each}
+            {/if}
+            <div class="integration-row">
+              <strong>webhook</strong>
+              <span class="pill">
+                {dashboard.lifecycle.webhook_verified
+                  ? 'Verified'
+                  : 'Polling fallback'}
+              </span>
+              {#if dashboard.lifecycle.webhook_last_received}
+                <span class="muted">
+                  Last: {formatTimestamp(
+                    dashboard.lifecycle.webhook_last_received,
+                  )}
+                </span>
+              {/if}
+            </div>
+          </div>
+        </section>
+
+        <section class="panel" aria-labelledby="modules-heading">
+          <p class="eyebrow">MODULES</p>
+          <h2 id="modules-heading">Active capabilities</h2>
+          {#if dashboard.modules}
+            <div class="badge-list">
+              {#each Object.entries(dashboard.modules) as [name, mod] (name)}
+                <div class="integration-row">
+                  <strong>{name}</strong>
+                  <span
+                    class={['pill', { ok: mod.enabled && mod.implemented }]}
+                  >
+                    {mod.status}
+                  </span>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </section>
+      </div>
+
+      <section class="panel" aria-labelledby="activity-heading">
+        <p class="eyebrow">RECENT ACTIVITY</p>
+        <h2 id="activity-heading">Latest jobs</h2>
+        {#if dashboard.recent_jobs.length === 0}
+          <p class="status-detail">No jobs recorded yet.</p>
+        {:else}
+          <ul class="activity-list">
+            {#each dashboard.recent_jobs.slice(0, 8) as job (job.id)}
+              <li>
+                <span class="pill">{job.status}</span>
+                <code>{job.relative_path}</code>
+                <span class="muted">{job.kind} ({job.mode})</span>
+                {#if job.error}
+                  <span class="muted">· {job.error}</span>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </section>
+    {/if}
   </main>
 
   <footer>
     <span>ComicForge</span>
-    <span>Built for the collection you care about.</span>
+    <span>Self-hosted digital comic library management.</span>
   </footer>
 </div>
 
@@ -182,7 +543,8 @@
   }
 
   :global(button),
-  :global(a) {
+  :global(a),
+  :global(input) {
     font: inherit;
   }
 
@@ -192,9 +554,9 @@
     flex-direction: column;
     background:
       radial-gradient(
-        ellipse at 50% 24%,
-        rgb(71 77 129 / 25%),
-        transparent 48%
+        ellipse at 50% 18%,
+        rgb(71 77 129 / 22%),
+        transparent 52%
       ),
       #101222;
   }
@@ -202,13 +564,13 @@
   .topbar,
   main,
   footer {
-    width: min(100% - 3rem, 68rem);
+    width: min(100% - 2.5rem, 72rem);
     margin-inline: auto;
   }
 
   .topbar {
     display: flex;
-    min-height: 5.5rem;
+    min-height: 4.75rem;
     align-items: center;
     justify-content: space-between;
     border-bottom: 1px solid #2d3048;
@@ -217,23 +579,22 @@
   .brand {
     display: inline-flex;
     align-items: center;
-    gap: 0.7rem;
+    gap: 0.65rem;
     color: inherit;
     font-size: 1.15rem;
     font-weight: 750;
-    letter-spacing: -0.035em;
     text-decoration: none;
   }
 
   .brand img {
-    width: 2rem;
-    height: 2rem;
+    width: 1.9rem;
+    height: 1.9rem;
   }
 
   .topbar-nav {
     display: inline-flex;
     align-items: center;
-    gap: 1.25rem;
+    gap: 1.15rem;
   }
 
   .topbar-label,
@@ -242,190 +603,258 @@
     font-size: 0.7rem;
     font-weight: 700;
     letter-spacing: 0.14em;
+    text-decoration: none;
+    text-transform: uppercase;
   }
 
-  main {
-    flex: 1;
-    padding-block: clamp(4.5rem, 13vh, 8rem) 4rem;
-  }
-
-  .welcome {
-    max-width: 46rem;
-    margin-bottom: 3.5rem;
-  }
-
-  .eyebrow {
-    margin: 0 0 1rem;
-  }
-
-  h1 {
-    max-width: 11ch;
-    margin: 0;
-    font-size: clamp(2.9rem, 8vw, 5.7rem);
-    font-weight: 750;
-    letter-spacing: -0.075em;
-    line-height: 0.98;
-  }
-
-  h1 span {
+  .topbar-label.active {
     color: #ffd477;
   }
 
-  .intro {
-    max-width: 35rem;
-    margin: 1.5rem 0 0;
-    color: #c1c3d2;
-    font-size: clamp(1rem, 2vw, 1.15rem);
-    line-height: 1.7;
+  .lock-button {
+    padding: 0.35rem 0.7rem;
+    border: 1px solid #555978;
+    border-radius: 0.45rem;
+    background: #232741;
+    color: #f7f3eb;
+    cursor: pointer;
+    font-size: 0.8rem;
   }
 
-  .status-card {
-    max-width: 42rem;
-    padding: clamp(1.25rem, 4vw, 2rem);
+  main {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    gap: 1.25rem;
+    padding-block: 1.75rem 3rem;
+  }
+
+  .status-banner,
+  .panel {
+    padding: 1.35rem 1.5rem;
     border: 1px solid #373a55;
-    border-radius: 1.1rem;
-    background: rgb(25 28 49 / 88%);
-    box-shadow: 0 1.5rem 4rem rgb(0 0 0 / 16%);
+    border-radius: 1rem;
+    background: rgb(25 28 49 / 90%);
   }
 
-  .card-heading {
+  .warning-panel {
+    border-color: rgb(255 212 119 / 45%);
+    background: rgb(255 212 119 / 8%);
+  }
+
+  .card-heading,
+  .panel-header {
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
     gap: 1rem;
   }
 
+  .eyebrow {
+    margin: 0 0 0.4rem;
+  }
+
+  h1 {
+    margin: 0;
+    font-size: 1.35rem;
+    letter-spacing: -0.02em;
+  }
+
   h2 {
     margin: 0;
-    font-size: 1.25rem;
-    letter-spacing: -0.025em;
+    font-size: 1.1rem;
+    letter-spacing: -0.015em;
   }
 
   .status-indicator {
-    width: 0.7rem;
-    height: 0.7rem;
+    width: 0.75rem;
+    height: 0.75rem;
     margin-top: 0.3rem;
     border-radius: 50%;
     background: #ffd477;
-    box-shadow: 0 0 1rem rgb(255 212 119 / 50%);
   }
 
   .status-indicator.connected {
     background: #76d9a5;
-    box-shadow: 0 0 1rem rgb(118 217 165 / 45%);
   }
 
   .status-indicator.degraded {
     background: #ffd477;
-    box-shadow: 0 0 1rem rgb(255 212 119 / 50%);
   }
 
   .status-indicator.unavailable {
     background: #ff887b;
-    box-shadow: 0 0 1rem rgb(255 136 123 / 45%);
   }
 
-  .status-content {
-    min-height: 4.5rem;
-    padding-top: 1.5rem;
-  }
-
-  .status-title {
-    margin: 0;
-    font-weight: 700;
-  }
-
-  .status-detail {
-    margin: 0.45rem 0 0;
+  .status-detail,
+  .muted {
     color: #b6b8cb;
-    font-size: 0.92rem;
-    line-height: 1.6;
+    font-size: 0.9rem;
+    line-height: 1.55;
   }
 
-  .status-warning {
-    margin: 0.7rem 0 0;
+  .status-warning,
+  .progress-box {
+    margin: 0.75rem 0 0;
     padding: 0.65rem 0.85rem;
     border: 1px solid rgb(255 212 119 / 35%);
     border-radius: 0.55rem;
     background: rgb(255 212 119 / 8%);
     color: #ffe3a3;
     font-size: 0.88rem;
-    line-height: 1.5;
+  }
+
+  .error-box {
+    margin: 0.75rem 0 0;
+    padding: 0.65rem 0.85rem;
+    border: 1px solid rgb(255 136 123 / 45%);
+    border-radius: 0.55rem;
+    background: rgb(255 136 123 / 10%);
+    color: #ffc2bb;
+    font-size: 0.88rem;
+  }
+
+  .notice {
+    margin: 0.75rem 0 0;
+    color: #ffd477;
+    font-size: 0.9rem;
   }
 
   .card-actions {
     display: flex;
     flex-wrap: wrap;
-    gap: 0.65rem;
+    gap: 0.6rem;
     margin-top: 0.9rem;
   }
 
   .action-link,
-  .retry-button {
-    padding: 0.65rem 0.9rem;
+  .action-button,
+  .primary-button {
+    padding: 0.55rem 0.9rem;
     border: 1px solid #555978;
-    border-radius: 0.55rem;
+    border-radius: 0.5rem;
     background: #292d49;
     color: #f7f3eb;
     cursor: pointer;
-    font-weight: 650;
+    font-size: 0.9rem;
+    font-weight: 600;
     text-decoration: none;
   }
 
-  .action-link:hover,
-  .retry-button:hover {
+  .primary-button {
     border-color: #ffd477;
+    background: #ffd477;
+    color: #101222;
   }
 
-  .action-link:focus-visible,
-  .retry-button:focus-visible,
-  .brand:focus-visible {
-    outline: 2px solid #ffd477;
-    outline-offset: 4px;
+  .unlock-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 0.75rem;
+    margin-top: 0.9rem;
+  }
+
+  .token-label {
+    display: flex;
+    min-width: 18rem;
+    flex: 1;
+    flex-direction: column;
+    gap: 0.35rem;
+    font-size: 0.85rem;
+  }
+
+  .token-label input {
+    padding: 0.55rem 0.75rem;
+    border: 1px solid #4d5170;
+    border-radius: 0.5rem;
+    background: #14172b;
+    color: #f7f3eb;
+  }
+
+  .grid {
+    display: grid;
+    gap: 1.25rem;
+    grid-template-columns: repeat(auto-fit, minmax(21rem, 1fr));
+  }
+
+  .metrics {
+    display: grid;
+    gap: 0.8rem;
+    grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
+    margin: 1rem 0 0;
+  }
+
+  .metrics dt {
+    color: #9da0b7;
+    font-size: 0.75rem;
+    text-transform: uppercase;
+  }
+
+  .metrics dd {
+    margin: 0.2rem 0 0;
+    font-size: 0.95rem;
+    font-weight: 650;
+  }
+
+  .badge-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    margin-top: 0.85rem;
+  }
+
+  .integration-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    text-transform: capitalize;
+  }
+
+  .pill {
+    padding: 0.18rem 0.55rem;
+    border: 1px solid #4d5170;
+    border-radius: 999px;
+    background: #1c2038;
+    color: #d3d4df;
+    font-size: 0.78rem;
+  }
+
+  .pill.ok {
+    border-color: rgb(118 217 165 / 50%);
+    color: #76d9a5;
+  }
+
+  .pill.warn {
+    border-color: rgb(255 212 119 / 50%);
+    color: #ffd477;
+  }
+
+  .activity-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    padding: 0;
+    margin: 0.85rem 0 0;
+    list-style: none;
+  }
+
+  .activity-list li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.88rem;
   }
 
   footer {
     display: flex;
     justify-content: space-between;
     gap: 1rem;
-    padding-block: 1.5rem;
+    padding-block: 1.25rem;
     border-top: 1px solid #2d3048;
     color: #9da0b7;
     font-size: 0.82rem;
-  }
-
-  footer span:first-child {
-    color: #d3d4df;
-    font-weight: 650;
-  }
-
-  @media (max-width: 36rem) {
-    .topbar,
-    main,
-    footer {
-      width: min(100% - 2rem, 68rem);
-    }
-
-    .topbar {
-      min-height: 4.75rem;
-    }
-
-    .topbar-label {
-      font-size: 0.58rem;
-      letter-spacing: 0.09em;
-    }
-
-    main {
-      padding-block: 4.5rem 3rem;
-    }
-
-    .welcome {
-      margin-bottom: 2.5rem;
-    }
-
-    footer {
-      flex-direction: column;
-      gap: 0.4rem;
-    }
   }
 </style>

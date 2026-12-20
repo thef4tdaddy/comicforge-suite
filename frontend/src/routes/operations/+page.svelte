@@ -1,5 +1,12 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
+  import { onDestroy, onMount } from 'svelte';
+  import {
+    clearAdminToken,
+    dashboardPollIntervalMs,
+    getAdminToken,
+    setAdminToken,
+  } from '../../lib/auth';
   import {
     formatTimestamp,
     opsRequest,
@@ -9,7 +16,7 @@
     type RetentionReport,
   } from '../../lib/ops';
 
-  let token = $state('');
+  let token = $state(getAdminToken());
   let dashboard = $state<DashboardData | null>(null);
   let jobs = $state<OpsJob[]>([]);
   let deliveries = $state<OpsDelivery[]>([]);
@@ -21,6 +28,24 @@
   let busy = $state(false);
   let notice = $state('');
   let pendingRollbackId = $state<string | null>(null);
+  let pollTimer: ReturnType<typeof setTimeout> | null = null;
+  let destroyed = false;
+
+  function stopPolling() {
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function schedulePoll() {
+    stopPolling();
+    if (destroyed || !token || !dashboard) return;
+    const delay = dashboardPollIntervalMs(dashboard.lifecycle.last_status);
+    pollTimer = setTimeout(() => {
+      void fetchOperations(true);
+    }, delay);
+  }
 
   const monitorPaths = [
     {
@@ -45,10 +70,12 @@
     }
   }
 
-  async function refreshAll() {
-    if (!token) return;
-    busy = true;
-    notice = '';
+  async function fetchOperations(silent = false) {
+    if (!token.trim()) return;
+    if (!silent) {
+      busy = true;
+      notice = '';
+    }
     try {
       const parts: string[] = [];
       if (filterLibrary)
@@ -65,18 +92,41 @@
         opsRequest<{ deliveries: OpsDelivery[] }>(token, '/deliveries'),
         opsRequest<RetentionReport>(token, '/retention'),
       ]);
+      setAdminToken(token);
       dashboard = dash;
       jobs = jobRes.jobs;
       deliveries = delRes.deliveries;
       retention = retRes;
+      schedulePoll();
     } catch {
-      dashboard = null;
-      notice =
-        'Could not unlock operations. Check the local admin token and backend.';
+      if (!silent) {
+        dashboard = null;
+        notice =
+          'Could not unlock operations. Check the local admin token and backend.';
+      } else {
+        schedulePoll();
+      }
     } finally {
-      busy = false;
+      if (!silent) {
+        busy = false;
+      }
     }
   }
+
+  async function refreshAll() {
+    await fetchOperations(false);
+  }
+
+  onMount(() => {
+    if (token) {
+      void refreshAll();
+    }
+  });
+
+  onDestroy(() => {
+    destroyed = true;
+    stopPolling();
+  });
 
   async function triggerReconcile() {
     busy = true;
@@ -183,6 +233,8 @@
   }
 
   function lock() {
+    stopPolling();
+    clearAdminToken();
     token = '';
     dashboard = null;
     jobs = [];
