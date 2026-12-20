@@ -235,12 +235,12 @@
 <svelte:head><title>Diagnostics · ComicForge</title></svelte:head>
 
 {#if dashboard}
-  <div class="actions">
-    <a href="#jobs-title">Jobs &amp; review</a>
-    <a href="#del-title">Deliveries</a>
-    <a href="#rep-title">Reports</a>
+  <nav class="actions section-nav" aria-label="Diagnostics sections">
+    <a class="section-link" href="#jobs-title">Jobs &amp; review</a>
+    <a class="section-link" href="#del-title">Deliveries</a>
+    <a class="section-link" href="#rep-title">Reports</a>
     <button disabled={busy} onclick={refreshAll}>Refresh</button>
-  </div>
+  </nav>
 {/if}
 
 {#if !dashboard}
@@ -538,8 +538,32 @@
   }
   .actions {
     display: flex;
+    align-items: center;
     gap: 0.5rem;
     flex-wrap: wrap;
+  }
+  .section-link,
+  .section-link:visited {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.55rem 0.85rem;
+    border: 1px solid #555978;
+    border-radius: 0.4rem;
+    background: #292d49;
+    color: #f7f3eb;
+    font: inherit;
+    font-weight: 600;
+    text-decoration: none;
+  }
+  .section-link:hover {
+    border-color: #ffd477;
+    background: #33385a;
+    color: #ffedcb;
+  }
+  .section-link:focus-visible {
+    border-color: #ffd477;
+    outline: 2px solid #ffd477;
+    outline-offset: 2px;
   }
   .table-wrap {
     overflow-x: auto;
