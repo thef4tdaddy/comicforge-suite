@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import logging
 import os
+import secrets as py_secrets
 from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
@@ -13,6 +16,14 @@ from pydantic import ValidationError
 
 from comicforge.core.jobs import JobStore
 from comicforge.core.settings import SettingsConflict, SettingsStore, SettingsUpdate, token_matches
+
+logger = logging.getLogger("comicforge.settings")
+
+
+def _mask_token(token: str) -> str:
+    if len(token) <= 8:
+        return "••••••••"
+    return f"{token[:4]}••••{token[-4:]}"
 
 
 def settings_router(
@@ -79,12 +90,117 @@ def settings_router(
         snapshot = authorize(request).snapshot()
         return response({"schema_version": 1, "settings": snapshot["settings"]})
 
+    @router.get("/webhook")
+    def get_webhook_status(request: Request):
+        registry = authorize(request)
+        source = registry.credential_source("webhook_token")
+        token = registry.credential("webhook_token")
+        verified = False
+        last_received_at = None
+        with registry.jobs._connect() as db:
+            has_table = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_lifecycle'"
+            ).fetchone()
+            if has_table is not None:
+                row = db.execute(
+                    """SELECT webhook_token_hash, webhook_verified_at
+                    FROM runtime_lifecycle WHERE singleton=1"""
+                ).fetchone()
+                if row is not None and token and len(token) >= 24:
+                    expected = hashlib.sha256(token.encode("utf-8")).hexdigest()
+                    if row["webhook_token_hash"] == expected:
+                        verified = True
+                        last_received_at = row["webhook_verified_at"]
+        return response(
+            {
+                "configured": bool(token),
+                "source": source,
+                "masked_token": _mask_token(token) if token else None,
+                "verified": verified,
+                "last_received_at": last_received_at,
+                "endpoint_path_template": "/hooks/<webhook-token>",
+            }
+        )
+
+    @router.post("/webhook/reveal")
+    def reveal_webhook_token(request: Request):
+        registry = authorize(request)
+        token = registry.credential("webhook_token")
+        if not token:
+            raise HTTPException(404, "Webhook token is not configured")
+        return response(
+            {
+                "token": token,
+                "masked_token": _mask_token(token),
+                "endpoint_path": f"/hooks/{token}",
+            }
+        )
+
+    @router.post("/webhook/generate")
+    def generate_webhook_token(request: Request):
+        registry = authorize(request)
+        if registry.credential_source("webhook_token") == "external":
+            raise HTTPException(409, "Webhook token is managed externally")
+        existing = registry.credential("webhook_token")
+        if existing:
+            return response(
+                {
+                    "generated": False,
+                    "token": existing,
+                    "masked_token": _mask_token(existing),
+                    "endpoint_path": f"/hooks/{existing}",
+                }
+            )
+        token = py_secrets.token_urlsafe(32)
+        registry.set_secret("webhook_token", token)
+        logger.info("Generated new inbound webhook token")
+        if on_settings_changed is not None:
+            on_settings_changed()
+        return response(
+            {
+                "generated": True,
+                "token": token,
+                "masked_token": _mask_token(token),
+                "endpoint_path": f"/hooks/{token}",
+            }
+        )
+
+    @router.post("/webhook/rotate")
+    def rotate_webhook_token(request: Request):
+        registry = authorize(request)
+        if registry.credential_source("webhook_token") == "external":
+            raise HTTPException(409, "Webhook token is managed externally")
+        token = py_secrets.token_urlsafe(32)
+        registry.set_secret("webhook_token", token)
+        with registry.jobs._connect() as db:
+            has_table = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_lifecycle'"
+            ).fetchone()
+            if has_table is not None:
+                db.execute(
+                    """UPDATE runtime_lifecycle
+                    SET webhook_token_hash=NULL, webhook_verified_at=NULL
+                    WHERE singleton=1"""
+                )
+        logger.info("Rotated inbound webhook token")
+        if on_settings_changed is not None:
+            on_settings_changed()
+        return response(
+            {
+                "rotated": True,
+                "token": token,
+                "masked_token": _mask_token(token),
+                "endpoint_path": f"/hooks/{token}",
+            }
+        )
+
     @router.post("/test/discord")
     def test_discord(request: Request):
         registry = authorize(request)
         try:
             webhook_url = registry.credential("discord_webhook")
         except (ValueError, OSError):
+            registry.record_integration_verification("discord", verified=False)
             return response({"status": "unavailable", "reason": "discord_delivery_failed"})
         if not webhook_url:
             raise HTTPException(422, "Save Discord webhook URL first")
@@ -94,12 +210,17 @@ def settings_router(
             sent = DiscordNotifier(registry.jobs.directory, webhook_url).send(
                 "ComicForge test notification: Discord webhook delivery is working."
             )
+            registry.record_integration_verification("discord", verified=bool(sent))
             if sent:
+                logger.info("Discord test notification delivered")
                 return response({"status": "sent"})
+            logger.warning("Discord test notification delivery failed")
             return response({"status": "unavailable", "reason": "discord_delivery_failed"})
         except Exception as exc:
             if hasattr(exc, "close"):
                 exc.close()
+            registry.record_integration_verification("discord", verified=False)
+            logger.warning("Discord test notification failed (%s)", type(exc).__name__)
             return response({"status": "unavailable", "reason": "discord_delivery_failed"})
 
     @router.post("/test/{integration}")
@@ -133,6 +254,7 @@ def settings_router(
                 client = KavitaClient(config["url"], key, timeout=5)
                 result = client.check_connection()
                 if result["status"] != "connected":
+                    registry.record_integration_verification("kavita", verified=False)
                     return response({"status": "unavailable"})
                 libs = result.get("accessible_libraries")
                 accessible_libraries = libs if type(libs) is int else None
@@ -151,6 +273,17 @@ def settings_router(
                 identity_status = "matched"
             else:
                 identity_status = "mismatch"
+            registry.record_integration_verification(
+                integration,
+                verified=True,
+                detected_identity=detected_identity,
+                identity_status=identity_status,
+            )
+            logger.info(
+                "Integration connection verified: integration=%s identity_status=%s",
+                integration,
+                identity_status,
+            )
             return response(
                 {
                     "status": "connected",
@@ -163,6 +296,8 @@ def settings_router(
         except HTTPException:
             raise
         except (ValueError, OSError, RuntimeError):
+            registry.record_integration_verification(integration, verified=False)
+            logger.warning("Integration connection check unavailable: integration=%s", integration)
             return response({"status": "unavailable"})
 
     return router

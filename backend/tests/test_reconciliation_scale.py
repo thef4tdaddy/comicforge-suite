@@ -380,6 +380,25 @@ def test_shared_file_ids_and_duplicate_issue_ids_isolated_without_blocking_clean
                 {"id": 40, "issue_number": "1", "files": [{"id": 504, "filepath": str(clean_b)}]}
             ],
         },
+        # Conflicting cross-volume shared file_id=555 across volumes 5 and 6.
+        {
+            "id": 5,
+            "title": "Conflict A",
+            "year": 2024,
+            "comicvine_id": 1005,
+            "issues": [
+                {"id": 50, "issue_number": "1", "files": [{"id": 555, "filepath": str(tpb)}]}
+            ],
+        },
+        {
+            "id": 6,
+            "title": "Conflict B",
+            "year": 2024,
+            "comicvine_id": 1006,
+            "issues": [
+                {"id": 60, "issue_number": "1", "files": [{"id": 555, "filepath": str(tpb)}]}
+            ],
+        },
     ]
 
     client = ScaleKapowarr(volumes)
@@ -396,7 +415,12 @@ def test_shared_file_ids_and_duplicate_issue_ids_isolated_without_blocking_clean
     shared_outcomes = [o for o in report.outcomes if o.volume_id == 1]
     assert len(shared_outcomes) == 3
     assert all(o.status == "review" for o in shared_outcomes)
-    assert all(o.reason == "ambiguous_shared_file_id" for o in shared_outcomes)
+    assert all(o.reason == "collected_edition_shared_file" for o in shared_outcomes)
+
+    conflict_outcomes = [o for o in report.outcomes if o.volume_id in (5, 6)]
+    assert len(conflict_outcomes) == 2
+    assert all(o.status == "review" for o in conflict_outcomes)
+    assert all(o.reason == "ambiguous_shared_file_id" for o in conflict_outcomes)
 
     dup_issue_outcomes = [o for o in report.outcomes if o.volume_id == 3]
     assert len(dup_issue_outcomes) == 2
@@ -407,6 +431,8 @@ def test_shared_file_ids_and_duplicate_issue_ids_isolated_without_blocking_clean
     assert [o.status for o in clean_outcomes] == ["queued", "queued"]
     queued_paths = {job.relative_path for job in jobs.list_jobs()}
     assert queued_paths == {"Clean A/issue1.cbz", "Clean B/issue1.cbz"}
+    with jobs._connect() as db:
+        assert db.execute("SELECT COUNT(*) FROM forgetag_snapshot_stage").fetchone()[0] == 0
 
 
 def test_retention_resolve_mappings_scales_past_100_volumes_and_10000_files(

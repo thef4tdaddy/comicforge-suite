@@ -60,6 +60,7 @@ class _Library:
     id: str
     root: Path
     kapowarr_root: Path | None = None
+    kapowarr_volume_ids: frozenset[int] | None = None
 
 
 @dataclass(frozen=True)
@@ -176,6 +177,13 @@ class KapowarrReconciler:
                 )"""
             )
             db.execute(
+                """CREATE TABLE IF NOT EXISTS forgetag_snapshot_stage (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    volume_id INTEGER NOT NULL,
+                    payload TEXT NOT NULL
+                )"""
+            )
+            db.execute(
                 """CREATE TABLE IF NOT EXISTS forgetag_reconciliation_schema (
                     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                     version INTEGER NOT NULL
@@ -214,15 +222,17 @@ class KapowarrReconciler:
             client = KapowarrClient(kapowarr["url"], key)
 
         try:
-            volumes, batches_processed = self._fetch_snapshot(
+            volume_ids, batches_processed = self._stage_snapshot(
                 client, stopping=stopping, on_progress=on_progress
             )
         except _SnapshotError as error:
+            self._clear_stage()
             self._record_run("failed", error.reason)
             return ReconciliationReport(
                 "failed", (ReconciliationOutcome("failed", reason=error.reason),)
             )
         except Exception:
+            self._clear_stage()
             self._record_run("failed", "kapowarr_snapshot_failed")
             return ReconciliationReport(
                 "failed", (ReconciliationOutcome("failed", reason="kapowarr_snapshot_failed"),)
@@ -231,19 +241,20 @@ class KapowarrReconciler:
         try:
             libraries = self._libraries(config["libraries"])
         except (OSError, ValueError, KeyError, TypeError):
+            self._clear_stage()
             self._record_run("failed", "library_configuration_invalid")
             return ReconciliationReport(
                 "failed",
                 (ReconciliationOutcome("failed", reason="library_configuration_invalid"),),
-                volume_ids=tuple(volume["id"] for volume in volumes),
+                volume_ids=tuple(volume_ids),
                 batches_processed=batches_processed,
             )
 
         try:
-            return self._process_snapshot(
+            return self._process_staged_snapshot(
                 settings_snapshot,
                 config,
-                volumes,
+                volume_ids,
                 libraries,
                 batches_processed=batches_processed,
             )
@@ -252,9 +263,11 @@ class KapowarrReconciler:
             return ReconciliationReport(
                 "failed",
                 (ReconciliationOutcome("failed", reason="reconciliation_failed"),),
-                volume_ids=tuple(volume["id"] for volume in volumes),
+                volume_ids=tuple(volume_ids),
                 batches_processed=batches_processed,
             )
+        finally:
+            self._clear_stage()
 
     def run_one(self) -> Job | None:
         """Run only this module's job type; queued flow jobs remain untouched."""
@@ -287,6 +300,132 @@ class KapowarrReconciler:
                     self._sleep(delay)
                 if stopping is not None and stopping():
                     raise _SnapshotError("kapowarr_snapshot_cancelled")
+
+    def _clear_stage(self) -> None:
+        with self.jobs._connect() as db:
+            db.execute("DELETE FROM forgetag_snapshot_stage")
+
+    def _iter_staged_volumes(self):
+        """Stream staged volumes in bounded batches from SQLite (O(batch_size) peak RAM)."""
+        last_seq = 0
+        while True:
+            with self.jobs._connect() as db:
+                rows = db.execute(
+                    """SELECT seq, payload FROM forgetag_snapshot_stage
+                    WHERE seq > ? ORDER BY seq LIMIT ?""",
+                    (last_seq, self.batch_size),
+                ).fetchall()
+            if not rows:
+                break
+            for row in rows:
+                last_seq = row["seq"]
+                yield json.loads(row["payload"])
+
+    def _stage_snapshot(
+        self,
+        client: KapowarrClient,
+        *,
+        stopping: Callable[[], bool] | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> tuple[list[int], int]:
+        """Fetch Kapowarr volumes in bounded batches and flush each batch to SQLite staging."""
+        identifiers = self._fetch_with_retry(
+            client.list_volumes,
+            stopping=stopping,
+            failure_reason="kapowarr_volume_fetch_failed",
+        )
+        if not isinstance(identifiers, list):
+            raise _SnapshotError("kapowarr_snapshot_invalid")
+        if self.max_volumes is not None and len(identifiers) > self.max_volumes:
+            raise _SnapshotError("kapowarr_snapshot_limit_exceeded")
+        volume_ids: list[int] = []
+        seen_volume_ids: set[int] = set()
+        for item in identifiers:
+            volume_id = _positive_id(item.get("id")) if isinstance(item, dict) else None
+            if volume_id is None or volume_id in seen_volume_ids:
+                raise _SnapshotError("kapowarr_snapshot_invalid")
+            seen_volume_ids.add(volume_id)
+            volume_ids.append(volume_id)
+
+        self._clear_stage()
+        total_volumes = len(volume_ids)
+        file_count = 0
+        processed_volumes = 0
+        batches_processed = 0
+        if on_progress is not None:
+            on_progress(0, total_volumes)
+
+        for batch_start in range(0, total_volumes, self.batch_size):
+            if stopping is not None and stopping():
+                raise _SnapshotError("kapowarr_snapshot_cancelled")
+            batch = volume_ids[batch_start : batch_start + self.batch_size]
+            staged_rows: list[tuple[int, str]] = []
+            for volume_id in batch:
+                if stopping is not None and stopping():
+                    raise _SnapshotError("kapowarr_snapshot_cancelled")
+                volume = self._fetch_with_retry(
+                    lambda vid=volume_id: client.get_volume(vid),
+                    stopping=stopping,
+                    failure_reason="kapowarr_volume_fetch_failed",
+                )
+                if (
+                    not isinstance(volume, dict)
+                    or _positive_id(volume.get("id")) != volume_id
+                    or not isinstance(volume.get("issues"), list)
+                ):
+                    raise _SnapshotError("kapowarr_snapshot_invalid")
+                issues = []
+                for issue in volume["issues"]:
+                    if not isinstance(issue, dict) or "issue_number" not in issue:
+                        raise _SnapshotError("kapowarr_snapshot_invalid")
+                    if not isinstance(issue.get("files"), list):
+                        raise _SnapshotError("kapowarr_snapshot_invalid")
+                    issue_id = _positive_id(issue.get("id"))
+                    files = []
+                    for file in issue["files"]:
+                        file_count += 1
+                        if self.max_files is not None and file_count > self.max_files:
+                            raise _SnapshotError("kapowarr_snapshot_limit_exceeded")
+                        if (
+                            not isinstance(file, dict)
+                            or not isinstance(file.get("filepath"), str)
+                            or not file["filepath"].strip()
+                        ):
+                            raise _SnapshotError("kapowarr_snapshot_invalid")
+                        file_id = _positive_id(file.get("id"))
+                        files.append({"id": file_id, "filepath": file["filepath"]})
+                    issues.append(
+                        {
+                            "id": issue_id,
+                            "issue_number": issue["issue_number"],
+                            "files": files,
+                        }
+                    )
+                staged_rows.append(
+                    (
+                        volume_id,
+                        _encoded(
+                            {
+                                "id": volume_id,
+                                "title": volume.get("title"),
+                                "year": volume.get("year"),
+                                "comicvine_id": volume.get("comicvine_id"),
+                                "issues": issues,
+                            }
+                        ),
+                    )
+                )
+                processed_volumes += 1
+            with self.jobs._connect() as db:
+                db.executemany(
+                    "INSERT INTO forgetag_snapshot_stage(volume_id, payload) VALUES (?,?)",
+                    staged_rows,
+                )
+            batches_processed += 1
+            if on_progress is not None:
+                on_progress(processed_volumes, total_volumes)
+
+        return volume_ids, batches_processed
 
     def _fetch_snapshot(
         self,
@@ -402,11 +541,13 @@ class KapowarrReconciler:
                 if not kapowarr_path.is_absolute() or ".." in kapowarr_path.parts:
                     raise ValueError("Invalid Kapowarr root configuration")
                 kapowarr_root = kapowarr_path
-            result.append(_Library(item["id"], registered, kapowarr_root))
+            vol_ids_raw = item.get("kapowarr_volume_ids")
+            vol_ids = frozenset(vol_ids_raw) if isinstance(vol_ids_raw, list) else None
+            result.append(_Library(item["id"], registered, kapowarr_root, vol_ids))
         return result
 
     def _resolve_path(
-        self, value: str, libraries: list[_Library]
+        self, value: str, libraries: list[_Library], *, volume_id: int | None = None
     ) -> tuple[_Library | None, str | None, str | None]:
         if not value.strip() or "\x00" in value or "\\" in value:
             return None, None, "unsafe_path"
@@ -417,6 +558,12 @@ class KapowarrReconciler:
             path = Path(os.path.abspath(requested))
             matches: list[tuple[_Library, Path]] = []
             for library in libraries:
+                if (
+                    volume_id is not None
+                    and library.kapowarr_volume_ids is not None
+                    and volume_id not in library.kapowarr_volume_ids
+                ):
+                    continue
                 source_root = library.kapowarr_root or library.root
                 if path.is_relative_to(source_root):
                     relative_path = path.relative_to(source_root)
@@ -428,6 +575,12 @@ class KapowarrReconciler:
             if len(libraries) != 1:
                 return None, None, "ambiguous_relative_path"
             library = libraries[0]
+            if (
+                volume_id is not None
+                and library.kapowarr_volume_ids is not None
+                and volume_id not in library.kapowarr_volume_ids
+            ):
+                return None, None, "out_of_library"
             path = library.root / requested
         relative = path.relative_to(library.root).as_posix()
         if Path(relative).suffix.casefold() not in (".cbz", ".cbr"):
@@ -440,6 +593,28 @@ class KapowarrReconciler:
         if not path.is_relative_to(library.root):
             return None, None, "out_of_library"
         return library, relative, None
+
+    def _process_staged_snapshot(
+        self,
+        snapshot: dict[str, Any],
+        config: dict[str, Any],
+        volume_ids: list[int],
+        libraries: list[_Library],
+        *,
+        batches_processed: int = 0,
+    ) -> ReconciliationReport:
+        self._record_buffer = []
+        try:
+            return self._process_snapshot_body(
+                snapshot,
+                config,
+                self._iter_staged_volumes,
+                volume_ids,
+                libraries,
+                batches_processed=batches_processed,
+            )
+        finally:
+            self._record_buffer = None
 
     def _process_snapshot(
         self,
@@ -455,7 +630,8 @@ class KapowarrReconciler:
             return self._process_snapshot_body(
                 snapshot,
                 config,
-                volumes,
+                lambda: iter(volumes),
+                [v["id"] for v in volumes],
                 libraries,
                 batches_processed=batches_processed,
             )
@@ -466,7 +642,8 @@ class KapowarrReconciler:
         self,
         snapshot: dict[str, Any],
         config: dict[str, Any],
-        volumes: list[dict[str, Any]],
+        volume_stream: Callable[[], Any],
+        volume_ids: list[int],
         libraries: list[_Library],
         *,
         batches_processed: int = 0,
@@ -485,12 +662,12 @@ class KapowarrReconciler:
         folders: set[str] = set()
         path_mapping_counts: dict[tuple[str, str], int] = {}
 
-        # Count file_id and issue_id occurrences across the entire snapshot so
-        # shared file IDs (e.g. collected editions/TPBs) and duplicate issue IDs
-        # are isolated into review without failing unrelated volumes.
+        # Pass 1 (streamed): count file_id, file_id->volumes, and issue_id across complete snapshot.
         file_id_counts: dict[int, int] = {}
+        file_id_volumes: dict[int, set[int]] = {}
         issue_id_counts: dict[int, int] = {}
-        for volume in volumes:
+        for volume in volume_stream():
+            vid = volume["id"]
             for issue in volume["issues"]:
                 iid = issue["id"]
                 if iid is not None:
@@ -499,8 +676,10 @@ class KapowarrReconciler:
                     fid = file["id"]
                     if fid is not None:
                         file_id_counts[fid] = file_id_counts.get(fid, 0) + 1
+                        file_id_volumes.setdefault(fid, set()).add(vid)
 
-        for volume in volumes:
+        # Pass 2 (streamed): evaluate each volume in bounded memory.
+        for volume in volume_stream():
             for issue_index, issue in enumerate(volume["issues"]):
                 issue_id = issue["id"]
                 if not issue["files"]:
@@ -524,7 +703,9 @@ class KapowarrReconciler:
                     continue
                 resolved = []
                 for file_index, file in enumerate(issue["files"]):
-                    library, relative, error = self._resolve_path(file["filepath"], libraries)
+                    library, relative, error = self._resolve_path(
+                        file["filepath"], libraries, volume_id=volume["id"]
+                    )
                     identity = {
                         "volume_id": volume["id"],
                         "issue_id": issue_id,
@@ -608,11 +789,16 @@ class KapowarrReconciler:
                     )
                     continue
                 if file_id_counts.get(file["id"], 0) > 1 or issue_id_counts.get(issue_id, 0) > 1:
-                    reason = (
-                        "ambiguous_shared_file_id"
-                        if file_id_counts.get(file["id"], 0) > 1
-                        else "ambiguous_kapowarr_mapping"
-                    )
+                    if file_id_counts.get(file["id"], 0) > 1:
+                        # Distinguish legitimate same-volume collected editions (TPBs/omnibuses)
+                        # from conflicting cross-volume file identities.
+                        reason = (
+                            "collected_edition_shared_file"
+                            if len(file_id_volumes.get(file["id"], set())) == 1
+                            else "ambiguous_shared_file_id"
+                        )
+                    else:
+                        reason = "ambiguous_kapowarr_mapping"
                     path_key = (library.id, relative)
                     path_mapping_counts[path_key] = path_mapping_counts.get(path_key, 0) + 1
                     self._record(
@@ -790,7 +976,7 @@ class KapowarrReconciler:
             "completed",
             tuple(outcomes),
             tuple(sorted(folders)),
-            tuple(volume["id"] for volume in volumes),
+            tuple(volume_ids),
             batches_processed=batches_processed,
         )
 

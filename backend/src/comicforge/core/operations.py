@@ -232,6 +232,72 @@ class OperationsService:
     def dashboard(self) -> dict[str, Any]:
         snap = self.settings.snapshot()
         cfg = snap["settings"]
+        creds = snap["credentials"]
+        verifications = self.settings.integration_verifications()
+        adapters = self.deliveries.connection_status()
+
+        integrations: dict[str, dict[str, Any]] = {}
+        for name in ("kapowarr", "kavita"):
+            icfg = cfg[name]
+            cred_status = creds.get(f"{name}_api_key", "missing")
+            configured = bool(icfg["enabled"] and icfg["url"] and cred_status != "missing")
+            ver = verifications.get(name, {})
+            integrations[name] = {
+                "enabled": bool(icfg["enabled"]),
+                "configured": configured,
+                "credential": cred_status,
+                "confirmed_identity": icfg.get("confirmed_identity"),
+                "verified": bool(ver.get("verified", False)),
+                "detected_identity": ver.get("detected_identity"),
+                "identity_status": ver.get("identity_status"),
+                "last_tested_at": ver.get("last_tested_at"),
+            }
+        disc_cred = creds.get("discord_webhook", "missing")
+        disc_ver = verifications.get("discord", {})
+        integrations["discord"] = {
+            "enabled": bool(cfg["discord_enabled"]),
+            "configured": bool(cfg["discord_enabled"] and disc_cred != "missing"),
+            "credential": disc_cred,
+            "verified": bool(disc_ver.get("verified", False)),
+            "last_tested_at": disc_ver.get("last_tested_at"),
+        }
+
+        modules_cfg = cfg["modules"]
+        modules = {
+            "forgetag": {
+                "enabled": bool(modules_cfg["forgetag"]),
+                "implemented": True,
+                "status": "active"
+                if modules_cfg["forgetag"] and not snap.get("disabled_reasons")
+                else ("disabled" if not modules_cfg["forgetag"] else "waiting_setup"),
+            },
+            "forgeaudit": {
+                "enabled": bool(modules_cfg["forgeaudit"]),
+                "implemented": True,
+                "status": f"retention:{cfg['retention']['mode']}",
+            },
+            "forgeoptimize": {
+                "enabled": bool(modules_cfg["forgeoptimize"]),
+                "implemented": False,
+                "status": "planned",
+            },
+            "forgelists": {
+                "enabled": bool(modules_cfg["forgelists"]),
+                "implemented": False,
+                "status": "planned",
+            },
+            "forgesync": {
+                "enabled": bool(modules_cfg["forgesync"]),
+                "implemented": False,
+                "status": "planned",
+            },
+        }
+
+        try:
+            retention_summary = self.lifecycle.retention.report()
+        except Exception:
+            retention_summary = {"mode": cfg["retention"]["mode"], "status": "unavailable"}
+
         return {
             "schema_version": 1,
             "mode": cfg["processing_mode"],
@@ -239,8 +305,12 @@ class OperationsService:
             "remove_cbr_source": bool(cfg["remove_cbr_source"]),
             "retention_mode": cfg["retention"]["mode"],
             "discord_enabled": bool(cfg["discord_enabled"]),
+            "disabled_reasons": snap.get("disabled_reasons", []),
+            "modules": modules,
+            "integrations": integrations,
             "lifecycle": self.lifecycle.status(),
-            "adapters": self.deliveries.connection_status(),
+            "adapters": adapters,
+            "retention": retention_summary,
             "queue_counts": self.queue_counts(),
             "per_library_totals": self.per_library_totals(),
             "recent_jobs": self.list_jobs(limit=25),

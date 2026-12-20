@@ -179,6 +179,26 @@ class SettingsUpdate(StrictModel):
         return values
 
 
+def processing_disabled_reasons(
+    settings_dict: Mapping[str, Any], credentials: Mapping[str, str]
+) -> list[str]:
+    """Explain clearly why automated ForgeTag processing is currently disabled."""
+    reasons: list[str] = []
+    if not settings_dict.get("libraries"):
+        reasons.append("No comic libraries are configured.")
+    modules = settings_dict.get("modules") or {}
+    if not modules.get("forgetag"):
+        reasons.append("ForgeTag module is disabled.")
+    kap = settings_dict.get("kapowarr") or {}
+    if not kap.get("enabled"):
+        reasons.append("Kapowarr integration is disabled.")
+    if not kap.get("url"):
+        reasons.append("Kapowarr server URL is not configured.")
+    if credentials.get("kapowarr_api_key", "missing") == "missing":
+        reasons.append("Kapowarr API key is not configured.")
+    return reasons
+
+
 class SettingsConflict(ValueError):
     """A concurrent change or unsafe library remap needs a new reviewed request."""
 
@@ -202,6 +222,13 @@ class SettingsStore:
             )""")
             db.execute("""CREATE TABLE IF NOT EXISTS setting_secrets (
                 name TEXT PRIMARY KEY, value TEXT NOT NULL
+            )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS integration_verifications (
+                integration TEXT PRIMARY KEY,
+                verified INTEGER NOT NULL DEFAULT 0,
+                detected_identity TEXT,
+                identity_status TEXT,
+                last_tested_at REAL NOT NULL
             )""")
             db.execute(
                 "INSERT OR IGNORE INTO settings VALUES (1,1,0,?)",
@@ -233,6 +260,64 @@ class SettingsStore:
             row = db.execute("SELECT value FROM setting_secrets WHERE name=?", (name,)).fetchone()
         return row[0] if row else None
 
+    def credential_source(self, name: SecretName) -> Literal["external", "configured", "missing"]:
+        if self._external(name) is not None:
+            return "external"
+        with self.jobs._connect() as db:
+            row = db.execute("SELECT 1 FROM setting_secrets WHERE name=?", (name,)).fetchone()
+        return "configured" if row else "missing"
+
+    def set_secret(self, name: SecretName, value: str) -> None:
+        if name not in SECRET_NAMES:
+            raise ValueError("Unknown credential")
+        if self._external(name) is not None:
+            raise ValueError("Externally managed credentials cannot be modified")
+        if not value or len(value) > 4096 or any(ord(c) < 32 or ord(c) == 127 for c in value):
+            raise ValueError("Invalid credential")
+        with self.jobs._connect() as db:
+            db.execute(
+                """INSERT INTO setting_secrets VALUES (?,?)
+                ON CONFLICT(name) DO UPDATE SET value=excluded.value""",
+                (name, value),
+            )
+
+    def record_integration_verification(
+        self,
+        integration: str,
+        *,
+        verified: bool,
+        detected_identity: str | None = None,
+        identity_status: str | None = None,
+    ) -> None:
+        if integration not in ("kapowarr", "kavita", "discord"):
+            raise ValueError("Unknown integration")
+        now = self.jobs.clock()
+        with self.jobs._connect() as db:
+            db.execute(
+                """INSERT INTO integration_verifications (
+                    integration, verified, detected_identity, identity_status, last_tested_at
+                ) VALUES (?,?,?,?,?)
+                ON CONFLICT(integration) DO UPDATE SET
+                    verified=excluded.verified,
+                    detected_identity=excluded.detected_identity,
+                    identity_status=excluded.identity_status,
+                    last_tested_at=excluded.last_tested_at""",
+                (integration, 1 if verified else 0, detected_identity, identity_status, now),
+            )
+
+    def integration_verifications(self) -> dict[str, dict[str, Any]]:
+        with self.jobs._connect() as db:
+            rows = db.execute("SELECT * FROM integration_verifications").fetchall()
+        return {
+            r["integration"]: {
+                "verified": bool(r["verified"]),
+                "detected_identity": r["detected_identity"],
+                "identity_status": r["identity_status"],
+                "last_tested_at": r["last_tested_at"],
+            }
+            for r in rows
+        }
+
     def _snapshot(self, db) -> dict:
         row = db.execute("SELECT revision,data FROM settings").fetchone()
         config = RuntimeSettings.model_validate_json(row["data"])
@@ -245,15 +330,19 @@ class SettingsStore:
             for r in db.execute("SELECT id,root FROM libraries ORDER BY id")
         ]
         present = {r[0] for r in db.execute("SELECT name FROM setting_secrets")}
+        creds = {
+            n: "external" if self._external(n) else "configured" if n in present else "missing"
+            for n in SECRET_NAMES
+        }
+        settings_dict = config.model_dump(mode="json")
+        disabled_reasons = processing_disabled_reasons(settings_dict, creds)
         return {
             "schema_version": 1,
             "revision": row["revision"],
-            "settings": config.model_dump(mode="json"),
-            "credentials": {
-                n: "external" if self._external(n) else "configured" if n in present else "missing"
-                for n in SECRET_NAMES
-            },
+            "settings": settings_dict,
+            "credentials": creds,
             "setup_complete": bool(config.libraries),
+            "disabled_reasons": disabled_reasons,
         }
 
     def snapshot(self) -> dict:
@@ -430,6 +519,7 @@ class SettingsStore:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT revision FROM settings").fetchone()[0] != change.revision:
                 raise SettingsConflict("Settings changed; reload before saving")
+            existing_data = db.execute("SELECT data FROM settings WHERE singleton=1").fetchone()[0]
             if config.retention.mode != "off":
                 has_audit = db.execute(
                     """SELECT 1 FROM sqlite_master
@@ -475,6 +565,8 @@ class SettingsStore:
                     ]
                 }
             ).model_dump_json()
+            if data == existing_data and not change.secrets:
+                return self._snapshot(db)
             revision = change.revision + 1
             db.execute("UPDATE settings SET revision=?,data=?", (revision, data))
             for row in db.execute(

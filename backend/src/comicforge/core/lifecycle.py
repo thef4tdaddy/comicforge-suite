@@ -146,12 +146,19 @@ class RuntimeLifecycle:
                 last_cycle_started REAL,
                 last_cycle_completed REAL,
                 last_success_at REAL,
+                last_failed_at REAL,
+                last_failed_error TEXT,
                 last_status TEXT NOT NULL DEFAULT 'idle',
                 last_error TEXT,
                 next_cycle_at REAL,
                 delay_reason TEXT,
                 owner_id TEXT
             )""")
+            cols = {r[1] for r in db.execute("PRAGMA table_info(runtime_lifecycle)").fetchall()}
+            if "last_failed_at" not in cols:
+                db.execute("ALTER TABLE runtime_lifecycle ADD COLUMN last_failed_at REAL")
+            if "last_failed_error" not in cols:
+                db.execute("ALTER TABLE runtime_lifecycle ADD COLUMN last_failed_error TEXT")
             db.execute(
                 "INSERT OR IGNORE INTO runtime_lifecycle(singleton, last_status) VALUES (1, 'idle')"
             )
@@ -180,7 +187,7 @@ class RuntimeLifecycle:
             self._wake_reason = "startup"
             self._started_once = True
             self._started_at = self._clock()
-            self.recover_on_startup()
+            recovered = self.recover_on_startup()
             with self.jobs._connect() as db:
                 db.execute(
                     "UPDATE runtime_lifecycle SET owner_id=?, last_heartbeat=? WHERE singleton=1",
@@ -190,6 +197,10 @@ class RuntimeLifecycle:
                 target=self._loop, name="comicforge-lifecycle", daemon=True
             )
             self._thread.start()
+            logger.info(
+                "Lifecycle scheduler started: recovered_interrupted_jobs=%d",
+                recovered,
+            )
             return True
 
     def stop(self, *, timeout: float = 5.0) -> None:
@@ -258,6 +269,7 @@ class RuntimeLifecycle:
                 WHERE singleton=1""",
                 (digest, now, now),
             )
+        logger.info("Inbound webhook received and verified; waking reconciliation")
         self.wake("webhook")
 
     def heartbeat(self) -> None:
@@ -317,6 +329,10 @@ class RuntimeLifecycle:
             is_running and (last_heartbeat is None or (now - last_heartbeat) > self._stale_seconds)
         )
         healthy = last_status != "failed" and not stale
+        next_cycle_at = row["next_cycle_at"] if row else None
+        next_run_seconds = (
+            max(0.0, round(next_cycle_at - now, 1)) if next_cycle_at is not None else None
+        )
         return {
             "running": is_running,
             "healthy": healthy,
@@ -325,11 +341,15 @@ class RuntimeLifecycle:
             "last_cycle_started": row["last_cycle_started"] if row else None,
             "last_cycle_completed": row["last_cycle_completed"] if row else None,
             "last_success_at": row["last_success_at"] if row else None,
+            "last_failed_at": row["last_failed_at"] if row else None,
+            "last_failed_error": row["last_failed_error"] if row else None,
             "last_status": last_status,
             "last_error": row["last_error"] if row else None,
-            "next_cycle_at": row["next_cycle_at"] if row else None,
+            "next_cycle_at": next_cycle_at,
+            "next_run_seconds": next_run_seconds,
             "delay_reason": row["delay_reason"] if row else None,
             "webhook_verified": self.is_webhook_verified(),
+            "webhook_last_received": row["webhook_verified_at"] if row else None,
             "cycle_progress": progress,
         }
 
@@ -618,9 +638,30 @@ class RuntimeLifecycle:
                                 )
                             elif done.status == "review":
                                 write_files.append({"file": done.relative_path, "status": "review"})
+                    if write_files:
+                        written_n = sum(1 for f in write_files if f["status"] == "written")
+                        converted_n = sum(1 for f in write_files if f["status"] == "converted")
+                        review_n = sum(1 for f in write_files if f["status"] == "review")
+                        logger.info(
+                            "Write batch finished: written=%d converted=%d review=%d",
+                            written_n,
+                            converted_n,
+                            review_n,
+                        )
 
                     # Deliver eligible external Kapowarr refreshes and Kavita folder scans.
                     delivery_report = self.deliveries.deliver_pending()
+                    if (
+                        delivery_report.accepted
+                        or delivery_report.retried
+                        or delivery_report.failed
+                    ):
+                        logger.info(
+                            "External delivery batch: accepted=%d retried=%d failed=%d",
+                            len(delivery_report.accepted),
+                            len(delivery_report.retried),
+                            len(delivery_report.failed),
+                        )
 
                 # Opt-in retention (off by default; preview cannot delete; write uses #81 guards).
                 ret_mode = config["retention"]["mode"]
@@ -719,6 +760,12 @@ class RuntimeLifecycle:
                                 mode=ret_mode,
                                 error=None,
                                 review=combined_review,
+                            )
+                            logger.info(
+                                "Retention cycle %s: mode=%s review=%d",
+                                retention_status,
+                                ret_mode,
+                                len(combined_review),
                             )
 
                 # Compute real PendingWork for adaptive retry/poll scheduling.
@@ -953,6 +1000,24 @@ class RuntimeLifecycle:
                         last_status=?, last_error=NULL, next_cycle_at=?, delay_reason=?
                     WHERE singleton=1""",
                     (completed, completed, completed, status, next_at, delay_reason),
+                )
+            elif status == "failed":
+                db.execute(
+                    """UPDATE runtime_lifecycle
+                    SET last_heartbeat=?, last_cycle_completed=?,
+                        last_failed_at=?, last_failed_error=?,
+                        last_status=?, last_error=?, next_cycle_at=?, delay_reason=?
+                    WHERE singleton=1""",
+                    (
+                        completed,
+                        completed,
+                        completed,
+                        error,
+                        status,
+                        error,
+                        next_at,
+                        delay_reason,
+                    ),
                 )
             else:
                 db.execute(
