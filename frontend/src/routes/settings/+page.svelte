@@ -855,7 +855,8 @@
           {/if}
           {#each [1, 2, 3, 4, 5, 6, 7] as days (days)}
             <option value={days * 86400}>
-              {days} {days === 1 ? 'day' : 'days'}
+              {days}
+              {days === 1 ? 'day' : 'days'}
             </option>
           {/each}
         </select>
