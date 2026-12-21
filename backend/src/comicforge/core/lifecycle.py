@@ -1120,6 +1120,7 @@ class RuntimeLifecycle:
         self._set_progress(
             phase=status,
             volumes_processed=volumes_processed,
+            volumes_total=volumes_processed if status == "completed" else None,
             batches_processed=batches_processed,
         )
         with self.jobs._connect() as db:
