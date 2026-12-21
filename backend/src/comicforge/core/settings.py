@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
 import secrets
 import stat
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal, Mapping
@@ -179,6 +181,26 @@ class SettingsUpdate(StrictModel):
         return values
 
 
+def processing_disabled_reasons(
+    settings_dict: Mapping[str, Any], credentials: Mapping[str, str]
+) -> list[str]:
+    """Explain clearly why automated ForgeTag processing is currently disabled."""
+    reasons: list[str] = []
+    if not settings_dict.get("libraries"):
+        reasons.append("No comic libraries are configured.")
+    modules = settings_dict.get("modules") or {}
+    if not modules.get("forgetag"):
+        reasons.append("ForgeTag module is disabled.")
+    kap = settings_dict.get("kapowarr") or {}
+    if not kap.get("enabled"):
+        reasons.append("Kapowarr integration is disabled.")
+    if not kap.get("url"):
+        reasons.append("Kapowarr server URL is not configured.")
+    if credentials.get("kapowarr_api_key", "missing") == "missing":
+        reasons.append("Kapowarr API key is not configured.")
+    return reasons
+
+
 class SettingsConflict(ValueError):
     """A concurrent change or unsafe library remap needs a new reviewed request."""
 
@@ -203,12 +225,34 @@ class SettingsStore:
             db.execute("""CREATE TABLE IF NOT EXISTS setting_secrets (
                 name TEXT PRIMARY KEY, value TEXT NOT NULL
             )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS integration_verifications (
+                integration TEXT PRIMARY KEY,
+                verified INTEGER NOT NULL DEFAULT 0,
+                detected_identity TEXT,
+                identity_status TEXT,
+                last_tested_at REAL NOT NULL,
+                config_fingerprint TEXT,
+                settings_revision INTEGER
+            )""")
+            iv_cols = {
+                r[1] for r in db.execute("PRAGMA table_info(integration_verifications)").fetchall()
+            }
+            if "config_fingerprint" not in iv_cols:
+                db.execute(
+                    "ALTER TABLE integration_verifications ADD COLUMN config_fingerprint TEXT"
+                )
+            if "settings_revision" not in iv_cols:
+                db.execute(
+                    "ALTER TABLE integration_verifications ADD COLUMN settings_revision INTEGER"
+                )
             db.execute(
                 "INSERT OR IGNORE INTO settings VALUES (1,1,0,?)",
                 (RuntimeSettings().model_dump_json(),),
             )
             if db.execute("SELECT schema_version FROM settings").fetchone()[0] != 1:
                 raise ValueError("Unknown settings schema")
+        jobs._settings_credential_reader = self._credential_in_db
+        jobs._settings_external_secrets_configured = external_secrets is not None
 
     def _external(self, name: str) -> Path | None:
         if name not in SECRET_NAMES:
@@ -233,6 +277,199 @@ class SettingsStore:
             row = db.execute("SELECT value FROM setting_secrets WHERE name=?", (name,)).fetchone()
         return row[0] if row else None
 
+    def credential_source(self, name: SecretName) -> Literal["external", "configured", "missing"]:
+        if self._external(name) is not None:
+            return "external"
+        with self.jobs._connect() as db:
+            row = db.execute("SELECT 1 FROM setting_secrets WHERE name=?", (name,)).fetchone()
+        return "configured" if row else "missing"
+
+    def _credential_in_db(self, db, name: str) -> str | None:
+        path = self._external(name)
+        if path:
+            with path.open("rb") as stream:
+                raw = stream.read(4097)
+            if len(raw) > 4096:
+                raise ValueError("External credential too large")
+            return raw.decode().strip() or None
+        row = db.execute("SELECT value FROM setting_secrets WHERE name=?", (name,)).fetchone()
+        return row[0] if row else None
+
+    @staticmethod
+    def _integration_secret_name(integration: str) -> SecretName:
+        mapping: dict[str, SecretName] = {
+            "kapowarr": "kapowarr_api_key",
+            "kavita": "kavita_api_key",
+            "discord": "discord_webhook",
+        }
+        if integration not in mapping:
+            raise ValueError("Unknown integration")
+        return mapping[integration]
+
+    @staticmethod
+    def _secret_to_integration(name: str) -> str | None:
+        return {
+            "kapowarr_api_key": "kapowarr",
+            "kavita_api_key": "kavita",
+            "discord_webhook": "discord",
+        }.get(name)
+
+    def integration_fingerprint(
+        self,
+        integration: str,
+        settings_dict: Mapping[str, Any] | None = None,
+        credential_value: str | None = None,
+    ) -> str:
+        """Compute a secret-safe SHA-256 fingerprint for an integration's active config."""
+        secret_name = self._integration_secret_name(integration)
+        cfg = settings_dict if settings_dict is not None else self.snapshot()["settings"]
+        cred = (
+            credential_value
+            if credential_value is not None
+            else (self.credential(secret_name) or "")
+        )
+        cred_hash = hashlib.sha256(cred.encode("utf-8")).hexdigest() if cred else ""
+        if integration in ("kapowarr", "kavita"):
+            section = cfg.get(integration) or {}
+            payload = {
+                "integration": integration,
+                "url": section.get("url") or "",
+                "confirmed_identity": section.get("confirmed_identity"),
+                "cred_hash": cred_hash,
+            }
+        else:
+            payload = {
+                "integration": "discord",
+                "cred_hash": cred_hash,
+            }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+    def set_secret(self, name: SecretName, value: str) -> None:
+        if name not in SECRET_NAMES:
+            raise ValueError("Unknown credential")
+        if self._external(name) is not None:
+            raise ValueError("Externally managed credentials cannot be modified")
+        if not value or len(value) > 4096 or any(ord(c) < 32 or ord(c) == 127 for c in value):
+            raise ValueError("Invalid credential")
+        integration = self._secret_to_integration(name)
+        with self.jobs._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                """INSERT INTO setting_secrets VALUES (?,?)
+                ON CONFLICT(name) DO UPDATE SET value=excluded.value""",
+                (name, value),
+            )
+            if integration is not None:
+                db.execute(
+                    "DELETE FROM integration_verifications WHERE integration=?",
+                    (integration,),
+                )
+
+    def generate_secret_if_absent(
+        self, name: SecretName, generator: Callable[[], str]
+    ) -> tuple[str, bool]:
+        """Atomically generate and store a secret only if none is currently configured."""
+        if name not in SECRET_NAMES:
+            raise ValueError("Unknown credential")
+        if self._external(name) is not None:
+            raise ValueError("Externally managed credentials cannot be modified")
+        with self.jobs._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT value FROM setting_secrets WHERE name=?", (name,)).fetchone()
+            if row is not None and row[0]:
+                return row[0], False
+            value = generator()
+            if not value or len(value) > 4096 or any(ord(c) < 32 or ord(c) == 127 for c in value):
+                raise ValueError("Invalid credential")
+            db.execute(
+                """INSERT INTO setting_secrets VALUES (?,?)
+                ON CONFLICT(name) DO UPDATE SET value=excluded.value""",
+                (name, value),
+            )
+            return value, True
+
+    def record_integration_verification(
+        self,
+        integration: str,
+        *,
+        verified: bool,
+        detected_identity: str | None = None,
+        identity_status: str | None = None,
+        expected_revision: int | None = None,
+        expected_fingerprint: str | None = None,
+    ) -> bool:
+        secret_name = self._integration_secret_name(integration)
+        now = self.jobs.clock()
+        effective_verified = bool(verified) and identity_status != "mismatch"
+        with self.jobs._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT revision, data FROM settings WHERE singleton=1").fetchone()
+            current_revision = int(row["revision"])
+            current_cfg = RuntimeSettings.model_validate_json(row["data"]).model_dump(mode="json")
+            current_cred = self._credential_in_db(db, secret_name) or ""
+            current_fp = self.integration_fingerprint(integration, current_cfg, current_cred)
+            if expected_revision is not None and current_revision != expected_revision:
+                return False
+            if expected_fingerprint is not None and current_fp != expected_fingerprint:
+                return False
+            db.execute(
+                """INSERT INTO integration_verifications (
+                    integration, verified, detected_identity, identity_status,
+                    last_tested_at, config_fingerprint, settings_revision
+                ) VALUES (?,?,?,?,?,?,?)
+                ON CONFLICT(integration) DO UPDATE SET
+                    verified=excluded.verified,
+                    detected_identity=excluded.detected_identity,
+                    identity_status=excluded.identity_status,
+                    last_tested_at=excluded.last_tested_at,
+                    config_fingerprint=excluded.config_fingerprint,
+                    settings_revision=excluded.settings_revision""",
+                (
+                    integration,
+                    1 if effective_verified else 0,
+                    detected_identity,
+                    identity_status,
+                    now,
+                    current_fp,
+                    current_revision,
+                ),
+            )
+            return True
+
+    def integration_verifications(self) -> dict[str, dict[str, Any]]:
+        with self.jobs._connect() as db:
+            db.execute("BEGIN")
+            settings_row = db.execute("SELECT data FROM settings WHERE singleton=1").fetchone()
+            cfg = RuntimeSettings.model_validate_json(settings_row["data"]).model_dump(mode="json")
+            rows = db.execute("SELECT * FROM integration_verifications").fetchall()
+            result: dict[str, dict[str, Any]] = {}
+            for r in rows:
+                name = r["integration"]
+                if name not in ("kapowarr", "kavita", "discord"):
+                    continue
+                stored_fp = r["config_fingerprint"]
+                if stored_fp is None:
+                    # Legacy row from before config_fingerprint existed: keep data intact,
+                    # but never treat it as verified against current credentials.
+                    result[name] = {
+                        "verified": False,
+                        "detected_identity": r["detected_identity"],
+                        "identity_status": r["identity_status"],
+                        "last_tested_at": r["last_tested_at"],
+                    }
+                    continue
+                cred = self._credential_in_db(db, self._integration_secret_name(name)) or ""
+                if stored_fp != self.integration_fingerprint(name, cfg, cred):
+                    continue
+                result[name] = {
+                    "verified": bool(r["verified"]) and r["identity_status"] != "mismatch",
+                    "detected_identity": r["detected_identity"],
+                    "identity_status": r["identity_status"],
+                    "last_tested_at": r["last_tested_at"],
+                }
+            return result
+
     def _snapshot(self, db) -> dict:
         row = db.execute("SELECT revision,data FROM settings").fetchone()
         config = RuntimeSettings.model_validate_json(row["data"])
@@ -245,15 +482,19 @@ class SettingsStore:
             for r in db.execute("SELECT id,root FROM libraries ORDER BY id")
         ]
         present = {r[0] for r in db.execute("SELECT name FROM setting_secrets")}
+        creds = {
+            n: "external" if self._external(n) else "configured" if n in present else "missing"
+            for n in SECRET_NAMES
+        }
+        settings_dict = config.model_dump(mode="json")
+        disabled_reasons = processing_disabled_reasons(settings_dict, creds)
         return {
             "schema_version": 1,
             "revision": row["revision"],
-            "settings": config.model_dump(mode="json"),
-            "credentials": {
-                n: "external" if self._external(n) else "configured" if n in present else "missing"
-                for n in SECRET_NAMES
-            },
+            "settings": settings_dict,
+            "credentials": creds,
             "setup_complete": bool(config.libraries),
+            "disabled_reasons": disabled_reasons,
         }
 
     def snapshot(self) -> dict:
@@ -336,12 +577,34 @@ class SettingsStore:
         }
         if dict(cycle.confirmed_identities) != configured_identities:
             raise ValueError("Confirmed identities must be saved before queueing")
+        if selected_mode == "write":
+            verifications = self.integration_verifications()
+            for name in ("kapowarr", "kavita"):
+                if verifications.get(name, {}).get("identity_status") == "mismatch":
+                    raise ValueError(
+                        f"Integration identity mismatch for {name} blocks write operations"
+                    )
+        integration_fps: dict[str, str] = {}
+        external_credentials: list[str] = []
+        for name in ("kapowarr", "kavita"):
+            secret_name = self._integration_secret_name(name)
+            if self._external(secret_name) is not None:
+                external_credentials.append(name)
+            secret_val = cycle.credentials.get(secret_name)
+            integration_fps[name] = self.integration_fingerprint(
+                name,
+                cycle.settings,
+                secret_val.get_secret_value() if secret_val is not None else "",
+            )
         pin = {
             "revision": cycle.revision,
             "settings": cycle.settings,
             "library_id": library_id,
             "library_root": library["root"],
             "confirmed_identities": dict(cycle.confirmed_identities),
+            "integration_fingerprints": integration_fps,
+            "external_integration_credentials": external_credentials,
+            "requires_credential_reader": self.external_secrets is not None,
         }
         return self.jobs.enqueue(
             library_id,
@@ -430,6 +693,27 @@ class SettingsStore:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT revision FROM settings").fetchone()[0] != change.revision:
                 raise SettingsConflict("Settings changed; reload before saving")
+            existing_data = db.execute("SELECT data FROM settings WHERE singleton=1").fetchone()[0]
+            if config.retention.mode != "off":
+                has_audit = db.execute(
+                    """SELECT 1 FROM sqlite_master
+                    WHERE type='table' AND name='legacy_migration_audit'"""
+                ).fetchone()
+                if has_audit is not None:
+                    cols = {
+                        r[1]
+                        for r in db.execute("PRAGMA table_info(legacy_migration_audit)").fetchall()
+                    }
+                    if "verification_status" in cols:
+                        incomplete = db.execute(
+                            """SELECT 1 FROM legacy_migration_audit
+                            WHERE verification_status != 'verified'
+                            AND resolved_at IS NULL LIMIT 1"""
+                        ).fetchone()
+                        if incomplete is not None:
+                            raise ValueError(
+                                "Cannot enable retention while legacy migration is incomplete"
+                            )
             for row in db.execute("SELECT id,root FROM libraries"):
                 if roots.get(row["id"]) != Path(row["root"]):
                     raise SettingsConflict("Existing library roots cannot be removed or remapped")
@@ -455,6 +739,26 @@ class SettingsStore:
                     ]
                 }
             ).model_dump_json()
+            if data == existing_data and not change.secrets:
+                return self._snapshot(db)
+            previous_cfg = RuntimeSettings.model_validate_json(existing_data).model_dump(
+                mode="json"
+            )
+            new_cfg = config.model_dump(mode="json")
+            invalidated: set[str] = set()
+            for name in ("kapowarr", "kavita"):
+                old_sec = previous_cfg.get(name) or {}
+                new_sec = new_cfg.get(name) or {}
+                if old_sec.get("url") != new_sec.get("url") or old_sec.get(
+                    "confirmed_identity"
+                ) != new_sec.get("confirmed_identity"):
+                    invalidated.add(name)
+            for secret_name in change.secrets:
+                mapped = self._secret_to_integration(secret_name)
+                if mapped is not None:
+                    invalidated.add(mapped)
+            for name in invalidated:
+                db.execute("DELETE FROM integration_verifications WHERE integration=?", (name,))
             revision = change.revision + 1
             db.execute("UPDATE settings SET revision=?,data=?", (revision, data))
             for row in db.execute(

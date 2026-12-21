@@ -279,33 +279,53 @@ def _tags(root: ET.Element) -> dict[str, str]:
     return result
 
 
+class InspectionCancelled(RuntimeError):
+    """Raised when cooperative cancellation interrupts a long archive inspection."""
+
+
 def _inspect_zip(
     path: Path,
     limits: ArchiveLimits,
     on_member_chunk: Callable[[str, bytes], None] | None = None,
+    *,
+    stopping: Callable[[], bool] | None = None,
+    on_bytes_read: Callable[[int], None] | None = None,
 ) -> tuple[tuple[tuple[str, int, str], ...], bytes | None, bytes]:
     entries = []
     metadata = None
+    total_read = 0
     _check_directory_budget(path, limits)
     with zipfile.ZipFile(path) as archive:
         _validate_members(archive, limits)
         for info in archive.infolist():
+            if stopping is not None and stopping():
+                raise InspectionCancelled("Archive inspection cancelled")
             if info.filename == METADATA:
                 metadata = archive.read(info)
+                total_read += len(metadata)
+                if on_bytes_read is not None:
+                    on_bytes_read(total_read)
                 continue
             digest = hashlib.sha256()
             count = 0
             with archive.open(info) as stream:
                 for block in iter(lambda: stream.read(BLOCK), b""):
+                    if stopping is not None and stopping():
+                        raise InspectionCancelled("Archive inspection cancelled")
                     count += len(block)
+                    total_read += len(block)
                     if count > info.file_size:
                         raise ValueError("Archive member exceeds declared size")
                     digest.update(block)
                     if on_member_chunk is not None:
                         on_member_chunk(info.filename, block)
+                    if on_bytes_read is not None and (total_read % (4 * 1024 * 1024) < len(block)):
+                        on_bytes_read(total_read)
             if count != info.file_size:
                 raise ValueError("Incomplete archive member")
             entries.append((info.filename, count, digest.hexdigest()))
+            if on_bytes_read is not None:
+                on_bytes_read(total_read)
         return tuple(entries), metadata, archive.comment
 
 
@@ -315,26 +335,34 @@ def inspect_archive(
     *,
     limits: ArchiveLimits = DEFAULT_LIMITS,
     on_member_chunk: Callable[[str, bytes], None] | None = None,
+    stopping: Callable[[], bool] | None = None,
+    on_bytes_read: Callable[[int], None] | None = None,
 ) -> ArchiveSnapshot:
     path = _source(path, root)
     _check_directory_budget(path, limits)
+    if stopping is not None and stopping():
+        raise InspectionCancelled("Archive inspection cancelled")
     before = _identity(path)
-    if on_member_chunk is None:
+    if on_member_chunk is None and stopping is None and on_bytes_read is None:
         members, metadata, comment = _inspect_zip(path, limits)
     else:
-        members, metadata, comment = _inspect_zip(path, limits, on_member_chunk)
+        members, metadata, comment = _inspect_zip(
+            path,
+            limits,
+            on_member_chunk,
+            stopping=stopping,
+            on_bytes_read=on_bytes_read,
+        )
     tags = _tags(_xml(metadata))
     if _identity(path) != before:
         raise ValueError("Source changed during inspection")
     return ArchiveSnapshot(before, members, metadata, comment, tags)
 
 
-def plan_metadata(
-    path: Path, root: Path, values: Mapping[str, str], *, limits: ArchiveLimits = DEFAULT_LIMITS
+def plan_metadata_from_snapshot(
+    path: Path, snapshot: ArchiveSnapshot, values: Mapping[str, str]
 ) -> MetadataPlan:
-    """Read-only; callers own mapping and field policy."""
-    path = _source(path, root)
-    snapshot = inspect_archive(path, root, limits=limits)
+    """Build a read-only metadata plan from an already-verified ArchiveSnapshot (zero extra I/O)."""
     changes = []
     for field, value in values.items():
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", field) or not isinstance(value, str):
@@ -342,6 +370,20 @@ def plan_metadata(
         if snapshot.tags.get(field) != value:
             changes.append((field, snapshot.tags.get(field), value))
     return MetadataPlan(path, snapshot.source, tuple(changes))
+
+
+def plan_metadata(
+    path: Path,
+    root: Path,
+    values: Mapping[str, str],
+    *,
+    limits: ArchiveLimits = DEFAULT_LIMITS,
+    snapshot: ArchiveSnapshot | None = None,
+) -> MetadataPlan:
+    """Read-only; callers own mapping and field policy."""
+    path = _source(path, root)
+    verified = snapshot if snapshot is not None else inspect_archive(path, root, limits=limits)
+    return plan_metadata_from_snapshot(path, verified, values)
 
 
 def _replacement(snapshot: ArchiveSnapshot, plan: MetadataPlan, limits: ArchiveLimits) -> bytes:

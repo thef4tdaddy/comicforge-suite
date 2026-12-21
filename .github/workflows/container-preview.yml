@@ -7,15 +7,26 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: container-preview
   cancel-in-progress: false
 
 jobs:
+  backend-checks:
+    uses: ./.github/workflows/backend.yml
+
+  frontend-checks:
+    uses: ./.github/workflows/frontend.yml
+
   publish:
+    needs:
+      - backend-checks
+      - frontend-checks
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Select Git object format
         shell: bash
@@ -29,29 +40,29 @@ jobs:
           persist-credentials: false
       - name: Verify checked out commit
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-      - uses: docker/setup-qemu-action@49b3bc8e6bdd4a60e6116a5414239cba5943d3cf # v3.2.0
-      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+      - name: Build, verify, scan, and smoke-test both architectures
+        id: validate
+        uses: ./.github/actions/validate-container
+        with:
+          build-args: |
+            COMICFORGE_DEFAULT_LOG_LEVEL=DEBUG
+            COMICFORGE_BUILD_REVISION=${{ github.sha }}
+            COMICFORGE_BUILD_CHANNEL=preview
       - name: Log in to GHCR
         uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Refuse to overwrite the commit tag
+      - name: Publish exact tested digest (immutable commit tag first, then preview)
         env:
-          IMAGE: ghcr.io/${{ github.repository }}
-          COMMIT_TAG: preview-sha-${{ github.sha }}
+          EXPECTED_DIGEST: ${{ steps.validate.outputs.digest }}
+          OCI_DIR: ${{ steps.validate.outputs.oci_dir }}
+          IMMUTABLE_TAG: ghcr.io/${{ github.repository }}:preview-sha-${{ github.sha }}
+          MUTABLE_TAG: ghcr.io/${{ github.repository }}:preview
         run: |
-          if docker buildx imagetools inspect "$IMAGE:$COMMIT_TAG" >/dev/null 2>&1; then
-            echo "Refusing to overwrite immutable tag $IMAGE:$COMMIT_TAG" >&2
-            exit 1
-          fi
-      - name: Publish preview and commit tags
-        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ghcr.io/${{ github.repository }}:preview
-            ghcr.io/${{ github.repository }}:preview-sha-${{ github.sha }}
+          python .github/scripts/publish_oci_tags.py \
+            --oci-dir "$OCI_DIR" \
+            --expected-digest "$EXPECTED_DIGEST" \
+            --immutable-tag "$IMMUTABLE_TAG" \
+            --mutable-tag "$MUTABLE_TAG"

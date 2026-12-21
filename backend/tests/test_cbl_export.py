@@ -3,8 +3,6 @@ import time
 import xml.etree.ElementTree as ET
 import zipfile
 
-from fastapi.testclient import TestClient
-
 from comicforge.api.app import create_app
 from comicforge.core.jobs import JobStore
 from comicforge.core.settings import (
@@ -19,6 +17,7 @@ from comicforge.integrations.cbl_export import (
     LibraryQueryExportService,
     strip_cv_suffix,
 )
+from fastapi.testclient import TestClient
 
 
 class MockKapowarr:

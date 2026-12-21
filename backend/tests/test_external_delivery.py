@@ -8,7 +8,11 @@ from comicforge.core.jobs import JobStore
 from comicforge.core.settings import Library, RuntimeSettings, SettingsStore, SettingsUpdate
 from comicforge.integrations.delivery import ExternalDeliveryService
 from comicforge.integrations.kapowarr import KapowarrAPIError
-from comicforge.integrations.kavita import KavitaError, ScanRequest
+from comicforge.integrations.kavita import (
+    KavitaError,
+    KavitaLibraryResolutionError,
+    ScanRequest,
+)
 from comicforge.modules.tag.jobs import ForgeTagJobService
 
 CONFIRMATION = {
@@ -298,3 +302,298 @@ def test_preview_mode_disabled_adapter_and_account_change_review(tmp_path):
     final_report = delivery.deliver_pending()
     assert final_report.accepted == (kav_rec.id,)
     assert kav.scans == ["/kavita/comics/Series A"]
+
+
+class VerifyingMockKavita:
+    """Mock Kavita client simulating folder scans, library scans, and series verification."""
+
+    def __init__(
+        self,
+        *,
+        library_id: int | None = 1,
+        ambiguous_library: bool = False,
+        library_scan_error: KavitaError | None = None,
+    ) -> None:
+        self.library_id = library_id
+        self.ambiguous_library = ambiguous_library
+        self.library_scan_error = library_scan_error
+        self.folder_scans: list[str] = []
+        self.library_scans: list[int] = []
+        self.series_issues: set[tuple[str, str]] = set()
+        self.deleted_series: list[int] = []
+
+    def request_folder_scan(self, folder, comics_root, kavita_comics_root):
+        rel = folder.resolve().relative_to(comics_root.resolve())
+        self.folder_scans.append(str(kavita_comics_root / rel))
+        return ScanRequest(http_status=200)
+
+    def resolve_library_id(self, kavita_comics_root):
+        if self.ambiguous_library:
+            raise KavitaLibraryResolutionError("kavita_library_ambiguous", "Ambiguous library")
+        if self.library_id is None:
+            raise KavitaLibraryResolutionError("kavita_library_not_found", "Library not found")
+        return self.library_id
+
+    def request_library_scan(self, library_id, *, force=False):
+        if self.library_scan_error is not None:
+            raise self.library_scan_error
+        self.library_scans.append(library_id)
+        return ScanRequest(http_status=200)
+
+    def has_series_issue(self, expected_series, expected_issue=None, *, library_id=None):
+        return (expected_series, str(expected_issue or "")) in self.series_issues
+
+
+def make_tagged_cbz(path, *, series: str, volume: str = "2024", number: str = "1"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    xml = (
+        f"<ComicInfo><Series>{series}</Series><Volume>{volume}</Volume>"
+        f"<Number>{number}</Number></ComicInfo>"
+    )
+    with zipfile.ZipFile(path, "w") as book:
+        book.writestr("001.jpg", b"page one")
+        book.writestr("ComicInfo.xml", xml)
+    old = time.time() - 600
+    os.utime(path, (old, old))
+    return path
+
+
+def test_unchanged_grouping_keeps_targeted_folder_scan_without_library_scan(tmp_path):
+    root = tmp_path / "library"
+    root.mkdir()
+    # Series already matches desired grouping; only Number changes (1 -> 2).
+    make_tagged_cbz(root / "Series A" / "issue2.cbz", series="Series A [CV-123]", number="1")
+    now = [time.time() + 10]
+    jobs = JobStore(tmp_path / "state", clock=lambda: now[0])
+    settings = SettingsStore(jobs)
+    configure(settings, root)
+    jobs.scan_library("comics", settle=0)
+    jobs.scan_library("comics", settle=0, inspect=True)
+
+    kav = VerifyingMockKavita(library_id=1)
+    delivery = ExternalDeliveryService(
+        jobs, settings, kavita_factory=lambda u, k: kav, clock=lambda: now[0], verify_delay=30.0
+    )
+    tag_service = ForgeTagJobService(jobs, settings)
+    job = tag_service.enqueue_confirmed(
+        "comics",
+        "Series A/issue2.cbz",
+        {**CONFIRMATION, "issue_number": "2"},
+    )
+    intent = delivery.record_intent("kavita_scan", "comics", "Series A", job_id=job.id)
+    with jobs.worker() as worker:
+        finished = worker.run_one(tag_service.handlers())
+    assert finished.status == "completed"
+    assert finished.result["grouping_changed"] is False
+
+    report = delivery.deliver_pending()
+    assert report.accepted == (intent.id,)
+    assert kav.folder_scans == ["/kavita/comics/Series A"]
+
+    # Advance well past verify_delay: no library scan is triggered for unchanged grouping.
+    now[0] += 120.0
+    later = delivery.deliver_pending()
+    assert later.review == ()
+    assert kav.library_scans == []
+    rec = delivery.list_deliveries()[0]
+    assert rec.state == "accepted"
+    assert rec.grouping_changed is False
+    assert rec.next_verify_at is None
+
+
+def test_grouping_change_coalesces_library_scan_and_verifies_tagged_series(tmp_path):
+    root = tmp_path / "library"
+    root.mkdir()
+    make_tagged_cbz(
+        root / "Wolverine Revenge" / "issue005.cbz",
+        series="Wolverine: Revenge: Red Band",
+        number="5",
+    )
+    make_tagged_cbz(
+        root / "X-Men" / "issue001.cbz",
+        series="X-Men",
+        number="1",
+    )
+    now = [time.time() + 10]
+    jobs = JobStore(tmp_path / "state", clock=lambda: now[0])
+    settings = SettingsStore(jobs)
+    configure(settings, root)
+    jobs.scan_library("comics", settle=0)
+    jobs.scan_library("comics", settle=0, inspect=True)
+
+    kav = VerifyingMockKavita(library_id=4)
+    delivery = ExternalDeliveryService(
+        jobs,
+        settings,
+        kavita_factory=lambda u, k: kav,
+        clock=lambda: now[0],
+        verify_delay=30.0,
+        max_verify_attempts=3,
+    )
+    tag_service = ForgeTagJobService(jobs, settings)
+
+    job1 = tag_service.enqueue_confirmed(
+        "comics",
+        "Wolverine Revenge/issue005.cbz",
+        {
+            "title": "Wolverine: Revenge: Red Band",
+            "year": 2024,
+            "comicvine_id": 159343,
+            "issue_number": "5",
+        },
+    )
+    job2 = tag_service.enqueue_confirmed(
+        "comics",
+        "X-Men/issue001.cbz",
+        {"title": "X-Men", "year": 2024, "comicvine_id": 999, "issue_number": "1"},
+    )
+    intent1 = delivery.record_intent("kavita_scan", "comics", "Wolverine Revenge", job_id=job1.id)
+    intent2 = delivery.record_intent("kavita_scan", "comics", "X-Men", job_id=job2.id)
+
+    with jobs.worker() as worker:
+        done1 = worker.run_one(tag_service.handlers())
+        done2 = worker.run_one(tag_service.handlers())
+    assert done1.result["grouping_changed"] is True
+    assert done2.result["grouping_changed"] is True
+
+    # Cycle 1: targeted folder scans accepted (HTTP 200), NOT yet verified!
+    r1 = delivery.deliver_pending()
+    assert set(r1.accepted) == {intent1.id, intent2.id}
+    assert r1.verified == ()
+    assert len(kav.folder_scans) == 2
+    assert kav.library_scans == []
+    for rec in delivery.list_deliveries():
+        assert rec.state == "accepted"
+        assert rec.refresh_state == "accepted"
+        assert rec.verified_at is None
+
+    # Cycle 2 (after bounded wait): Kavita rejected folder scans (untagged series still present).
+    # Both folders coalesce into ONE library scan for Kavita library 4; never deletes old series.
+    now[0] += 35.0
+    r2 = delivery.deliver_pending()
+    assert set(r2.retried) == {intent1.id, intent2.id}
+    assert r2.verified == ()
+    assert kav.library_scans == [4]
+    assert kav.deleted_series == []
+    for rec in delivery.list_deliveries():
+        assert rec.state == "accepted"
+        assert rec.refresh_state == "library_scan_requested"
+        assert rec.kavita_library_id == 4
+        assert rec.verified_at is None
+
+    # Cycle 3: Kavita library scan finishes and imports both tagged series -> verified!
+    kav.series_issues.add(("Wolverine: Revenge: Red Band [CV-159343]", "5"))
+    kav.series_issues.add(("X-Men [CV-999]", "1"))
+    now[0] += 35.0
+    r3 = delivery.deliver_pending()
+    assert set(r3.verified) == {intent1.id, intent2.id}
+    assert kav.library_scans == [4]  # still only 1 library scan total
+    for rec in delivery.list_deliveries():
+        assert rec.state == "accepted"
+        assert rec.refresh_state == "verified"
+        assert rec.verified_at is not None
+
+
+def test_scheduled_kavita_scan_satisfies_verification_without_library_scan(tmp_path):
+    root = tmp_path / "library"
+    root.mkdir()
+    make_tagged_cbz(root / "Series A" / "issue1.cbz", series="Series A", number="1")
+    now = [time.time() + 10]
+    jobs = JobStore(tmp_path / "state", clock=lambda: now[0])
+    settings = SettingsStore(jobs)
+    configure(settings, root)
+    jobs.scan_library("comics", settle=0)
+    jobs.scan_library("comics", settle=0, inspect=True)
+
+    kav = VerifyingMockKavita(library_id=1)
+    delivery = ExternalDeliveryService(
+        jobs, settings, kavita_factory=lambda u, k: kav, clock=lambda: now[0], verify_delay=30.0
+    )
+    intent = delivery.record_intent("kavita_scan", "comics", "Series A", job_id="job-sched")
+    delivery.confirm_outcome(
+        "job-sched",
+        verified_action="written",
+        grouping_changed=True,
+        expected_series="Series A [CV-123]",
+        expected_issue="1",
+    )
+
+    assert delivery.deliver_pending().accepted == (intent.id,)
+    # Kavita's scheduled library scan reconciles the series before our check runs.
+    kav.series_issues.add(("Series A [CV-123]", "1"))
+    now[0] += 35.0
+    r2 = delivery.deliver_pending()
+    assert r2.verified == (intent.id,)
+    assert kav.library_scans == []
+    assert delivery.list_deliveries()[0].refresh_state == "verified"
+
+
+def test_ambiguous_unsupported_and_unverified_grouping_refreshes_enter_review(tmp_path):
+    root = tmp_path / "library"
+    root.mkdir()
+    make_archive(root / "Series A" / "issue1.cbz")
+    now = [time.time() + 10]
+    jobs = JobStore(tmp_path / "state", clock=lambda: now[0])
+    settings = SettingsStore(jobs)
+    configure(settings, root)
+    jobs.scan_library("comics", settle=0)
+    jobs.scan_library("comics", settle=0, inspect=False)
+
+    # 1. Ambiguous library resolution -> clear review reason.
+    kav_amb = VerifyingMockKavita(ambiguous_library=True)
+    delivery_amb = ExternalDeliveryService(
+        jobs, settings, kavita_factory=lambda u, k: kav_amb, clock=lambda: now[0], verify_delay=10.0
+    )
+    rec = delivery_amb.record_intent("kavita_scan", "comics", "Series A", job_id="job-amb")
+    delivery_amb.confirm_outcome(
+        "job-amb",
+        verified_action="written",
+        grouping_changed=True,
+        expected_series="Series A [CV-123]",
+        expected_issue="1",
+    )
+    delivery_amb.deliver_pending()
+    now[0] += 15.0
+    r_amb = delivery_amb.deliver_pending()
+    assert r_amb.review == (rec.id,)
+    assert delivery_amb.list_deliveries()[0].last_error == "kavita_library_ambiguous"
+    assert kav_amb.library_scans == []
+
+    # 2. Unsupported library scan endpoint (HTTP 404) -> clear review reason.
+    kav_unsup = VerifyingMockKavita(
+        library_id=1, library_scan_error=KavitaError("HTTP 404", http_status=404)
+    )
+    delivery_unsup = ExternalDeliveryService(
+        jobs,
+        settings,
+        kavita_factory=lambda u, k: kav_unsup,
+        clock=lambda: now[0],
+        verify_delay=10.0,
+    )
+    delivery_unsup.retry(rec.id)
+    delivery_unsup.deliver_pending()
+    now[0] += 15.0
+    r_unsup = delivery_unsup.deliver_pending()
+    assert r_unsup.review == (rec.id,)
+    assert delivery_unsup.list_deliveries()[0].last_error == "kavita_library_scan_unsupported"
+
+    # 3. Library scan accepted but series never appears after bounded retries -> review.
+    kav_stuck = VerifyingMockKavita(library_id=1)
+    delivery_stuck = ExternalDeliveryService(
+        jobs,
+        settings,
+        kavita_factory=lambda u, k: kav_stuck,
+        clock=lambda: now[0],
+        verify_delay=10.0,
+        max_verify_attempts=2,
+    )
+    delivery_stuck.retry(rec.id)
+    delivery_stuck.deliver_pending()
+    now[0] += 15.0
+    assert delivery_stuck.deliver_pending().retried == (rec.id,)
+    assert kav_stuck.library_scans == [1]
+    now[0] += 15.0
+    r_stuck = delivery_stuck.deliver_pending()
+    assert r_stuck.review == (rec.id,)
+    assert kav_stuck.library_scans == [1]  # bounded: never re-scanned on retry
+    assert delivery_stuck.list_deliveries()[0].last_error == "kavita_grouping_refresh_unverified"

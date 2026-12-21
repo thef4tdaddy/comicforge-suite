@@ -14,19 +14,129 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[2]
 RULES_PATH = ROOT / ".github" / "label-rules.json"
 AREA_LABELS = set(json.loads(RULES_PATH.read_text())["areas"])
+TYPE_KEYWORDS = {
+    "fix": "bug", "bug": "bug",
+    "feat": "enhancement", "feature": "enhancement", "enhancement": "enhancement",
+    "docs": "documentation", "documentation": "documentation",
+    "chore": "chore", "ci": "chore", "build": "chore", "refactor": "chore", "test": "chore",
+}
+TYPE_LABELS = set(TYPE_KEYWORDS.values())
+PHASES = {"mvp", "foundation", "future"}
+PHASE_LABELS = {f"phase: {phase}" for phase in PHASES}
+ALLOWED_LABELS = AREA_LABELS | TYPE_LABELS | PHASE_LABELS
 
 
 def load_rules():
     return json.loads(RULES_PATH.read_text())["areas"]
 
 
-def labels_for_changes(paths, branch, rules):
+def title_metadata(title):
+    """Recognize explicit prefix/scope/marker keywords, never arbitrary body text."""
+    title = (title or "").strip().lower()
+    markers = []
+    while match := re.match(r"^\[([a-z-]+)\]\s*", title):
+        markers.append(match.group(1))
+        title = title[match.end():]
+    phase_match = re.match(r"^(mvp|foundation|future)(?::\s*|\s+)", title)
+    if phase_match:
+        markers.append(phase_match.group(1))
+        title = title[phase_match.end():]
+    match = re.match(r"^([a-z-]+)(?:\(([a-z-]+)\))?!?(?::\s*|\s+)", title)
+    scope = match.group(2) if match else None
+    if match:
+        markers.insert(0, match.group(1))
+    if scope in PHASES:
+        markers.append(scope)
+    kinds = {TYPE_KEYWORDS[key] for key in markers if key in TYPE_KEYWORDS}
+    phases = set(markers) & PHASES
+    kind = next(iter(kinds)) if len(kinds) == 1 else None
+    phase = next(iter(phases)) if len(phases) == 1 else None
+    return kind, phase, scope
+
+
+def title_labels(item):
+    existing = {label["name"] for label in item.get("labels", [])}
+    kind, phase, _ = title_metadata(item.get("title"))
     labels = set()
+    if kind and not existing & TYPE_LABELS:
+        labels.add(kind)
+    if phase and not existing & PHASE_LABELS:
+        labels.add(f"phase: {phase}")
+    return labels
+
+
+def scoped_area(title, rules):
+    _, _, scope = title_metadata(title)
     for label, rule in rules.items():
-        if any(fnmatch.fnmatchcase(path, pattern) for path in paths for pattern in rule["paths"]):
-            labels.add(label)
-        if any(branch.startswith(prefix) for prefix in rule["branches"]):
-            labels.add(label)
+        if scope and scope in rule.get("scopes", []):
+            return label
+    return None
+
+
+def is_test_path(path):
+    name = path.rsplit("/", 1)[-1]
+    return (
+        any(part in {"tests", "test", "__tests__", "fixtures"} for part in path.split("/"))
+        or name.startswith("test_")
+        or ".test." in name
+        or ".spec." in name
+    )
+
+
+def matching_areas(path, rules):
+    matches = {
+        label for label, rule in rules.items()
+        if any(fnmatch.fnmatchcase(path, pattern) for pattern in rule["paths"])
+    }
+    # Specialized module paths are more informative than their backend parent.
+    if matches - {"area: backend"}:
+        matches.discard("area: backend")
+    if "area: security" in matches:
+        matches.discard("area: core")
+    return matches
+
+
+def primary_area(paths, branch, title, rules):
+    explicit = scoped_area(title, rules)
+    if explicit:
+        return explicit
+
+    # Tests and docs should not outweigh production changes.
+    candidates = [matching_areas(path, rules) - {"documentation"}
+                  for path in paths if not is_test_path(path)]
+    candidates = [matches for matches in candidates if matches]
+    if not candidates:
+        candidates = [matching_areas(path, rules) for path in paths]
+        candidates = [matches for matches in candidates if matches]
+    scores = {}
+    for matches in candidates:
+        for label in matches:
+            scores[label] = scores.get(label, 0) + 1
+    if not scores:
+        return None
+    branch_matches = {
+        label for label, rule in rules.items()
+        if label in scores and any(branch.startswith(prefix) for prefix in rule["branches"])
+    }
+    if len(branch_matches) == 1:
+        return next(iter(branch_matches))
+    ordered = sorted(scores, key=lambda label: (-scores[label], label))
+    winner = ordered[0]
+    # Broad/ambiguous PRs are left for human triage instead of carpet-labeling.
+    if len(ordered) > 1 and (
+        scores[winner] == scores[ordered[1]] or scores[winner] * 2 <= len(candidates)
+    ):
+        return None
+    return winner
+
+
+def primary_labels(item, paths, rules):
+    labels = title_labels(item)
+    existing = {label["name"] for label in item.get("labels", [])}
+    if not existing & AREA_LABELS:
+        area = primary_area(paths, item["head"]["ref"], item.get("title"), rules)
+        if area and (area != "documentation" or not (existing | labels) & TYPE_LABELS):
+            labels.add(area)
     return labels
 
 
@@ -112,7 +222,7 @@ def issue_area(body):
 
 def add_labels(item, labels):
     existing = {label["name"] for label in item.get("labels", [])}
-    missing = sorted((set(labels) & AREA_LABELS) - existing)
+    missing = sorted((set(labels) & ALLOWED_LABELS) - existing)
     if missing:
         api_request(f"{repo_path()}/issues/{item['number']}/labels",
                     method="POST", payload={"labels": missing})
@@ -120,18 +230,28 @@ def add_labels(item, labels):
 
 
 def run_labeler():
-    # Schedule/manual runs use only trusted default branch code. No PR checkout.
+    # All runs use trusted base/default branch code. PR content is data only.
     if os.environ.get("ISSUE_NUMBER"):
         item = api_request(f"{repo_path()}/issues/{int(os.environ['ISSUE_NUMBER'])}")
         if item["state"] == "open" and "pull_request" not in item:
-            label = issue_area(item.get("body"))
-            if label:
-                add_labels(item, {label})
+            labels = title_labels(item)
+            existing = {label["name"] for label in item.get("labels", [])}
+            if not existing & AREA_LABELS:
+                area = issue_area(item.get("body")) or scoped_area(item.get("title"), load_rules())
+                if area and (area != "documentation" or not (existing | labels) & TYPE_LABELS):
+                    labels.add(area)
+            add_labels(item, labels)
         return
-    for pull in api_pages(f"{repo_path()}/pulls", {"state": "open"}):
+    if os.environ.get("PR_NUMBER"):
+        pull = api_request(f"{repo_path()}/pulls/{int(os.environ['PR_NUMBER'])}")
+        pulls = [pull] if pull["state"] == "open" else []
+    else:
+        pulls = api_pages(f"{repo_path()}/pulls", {"state": "open"})
+    rules = load_rules()
+    for pull in pulls:
         changed_files = api_pages(f"{repo_path()}/pulls/{pull['number']}/files")
         paths = [file["filename"] for file in changed_files]
-        add_labels(pull, labels_for_changes(paths, pull["head"]["ref"], load_rules()))
+        add_labels(pull, primary_labels(pull, paths, rules))
 
 
 def markdown_list(items, empty_message):

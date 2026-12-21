@@ -20,21 +20,48 @@ from comicforge.modules.audit.retention import ConfirmedRetentionMapping, Retent
 
 
 class MockKapowarr:
-    def __init__(self, *, fail_delete=False):
+    def __init__(
+        self,
+        book_path,
+        *,
+        fail_delete=False,
+        actually_unlink=True,
+        keep_monitored=False,
+    ):
+        self.book_path = book_path
         self.fail_delete = fail_delete
+        self.actually_unlink = actually_unlink
+        self.keep_monitored = keep_monitored
+        self.monitored = True
+        self.files = [{"id": 3, "filepath": str(book_path)}]
         self.unmonitored = []
         self.deleted = []
 
     def unmonitor_issue(self, issue_id, *, authorized=False):
         assert authorized is True
         self.unmonitored.append(issue_id)
+        if not self.keep_monitored:
+            self.monitored = False
         return {"ok": True}
+
+    def get_issue(self, issue_id):
+        return {
+            "id": issue_id,
+            "issue_number": "1",
+            "comicvine_id": 9001,
+            "monitored": self.monitored,
+            "files": list(self.files),
+        }
 
     def delete_file(self, file_id, *, authorized=False):
         assert authorized is True
         if self.fail_delete:
             raise KapowarrAPIError("Kapowarr HTTP 500")
         self.deleted.append(file_id)
+        if self.actually_unlink:
+            self.files = [f for f in self.files if f["id"] != file_id]
+            if self.book_path.exists():
+                self.book_path.unlink()
         return {"ok": True}
 
 
@@ -76,6 +103,7 @@ def configure(
     processing_mode="write",
     retention_mode="write",
     kavita_identity="user-1",
+    keep_list_id=9,
     min_days=30,
 ):
     snap = settings.snapshot()
@@ -85,7 +113,7 @@ def configure(
             "processing_mode": processing_mode,
             "discord_enabled": True,
             "retention": RetentionSettings(
-                mode=retention_mode, minimum_age_days=min_days, keep_list_id=9
+                mode=retention_mode, minimum_age_days=min_days, keep_list_id=keep_list_id
             ),
             "kapowarr": Integration(
                 url="http://kapowarr.invalid", enabled=True, confirmed_identity="kap-1"
@@ -110,32 +138,34 @@ def configure(
     )
 
 
-def _mapping():
+def _mapping(*, cv_issue_id=9001, rel="Series A/issue1.cbz"):
     return ConfirmedRetentionMapping(
         library_id="comics",
-        relative_path="Series A/issue1.cbz",
+        relative_path=rel,
         kapowarr_volume_id=1,
         kapowarr_issue_id=2,
         kapowarr_file_id=3,
         comicvine_volume_id=123,
+        comicvine_issue_id=cv_issue_id,
         issue_number="1",
         kavita_series_id=10,
         kavita_chapter_id=101,
     )
 
 
-def test_retention_write_gates_verified_deletion_and_exact_match_restoration(tmp_path):
+def test_retention_write_gates_verified_deletion_and_exact_cv_issue_restoration(tmp_path):
     root = tmp_path / "library"
     root.mkdir()
     book = root / "Series A" / "issue1.cbz"
     make_cbz(book)
+    original_bytes = book.read_bytes()
     now = [1_700_000_000.0]
     state = tmp_path / "state"
     jobs = JobStore(state, clock=lambda: now[0])
     settings = SettingsStore(jobs)
     configure(settings, root, processing_mode="preview", retention_mode="write")
 
-    kap = MockKapowarr()
+    kap = MockKapowarr(book)
     kav = MockKavita(chapters={101: {"id": 101, "pages": 20, "pagesRead": 20}})
     deliveries = ExternalDeliveryService(jobs, settings, clock=lambda: now[0])
     notices = []
@@ -156,34 +186,38 @@ def test_retention_write_gates_verified_deletion_and_exact_match_restoration(tmp
     )
     m = _mapping()
 
-    # Refuses write_cycle without BOTH processing_mode=write and authorized=True.
     with pytest.raises(PermissionError):
         service.write_cycle([m], authorized=True)
     configure(settings, root, processing_mode="write", retention_mode="write")
     with pytest.raises(PermissionError):
         service.write_cycle([m], authorized=False)
 
-    # Start countdown, then advance 31 days -> verified unmonitor + delete + Kavita scan queued!
+    # Countdown -> 31 days -> verified unmonitor + post-unmonitor check + delete + absence proof!
     service.preview_cycle([m])
     now[0] += 31 * 86400
     res = service.write_cycle([m], authorized=True)
     assert res.status == "completed" and len(res.deleted) == 1
+    assert not book.exists()
     assert kap.unmonitored == [2] and kap.deleted == [3]
     assert res.deleted[0]["kavita_delivery_id"] is not None
-    assert any("deleted" in n[0] for n in notices)
 
-    # Simulate reimport with partial reread progress -> preserved, NOT overwritten!
+    # Reimport exact same bytes!
+    book.write_bytes(original_bytes)
+
+    # Different ComicVine issue ID (even same issue_number + SHA-256) MUST NOT restore!
+    kav.chapters[101] = {"id": 101, "pages": 20, "pagesRead": 0}
+    wrong_cv = service.write_cycle([_mapping(cv_issue_id=9999)], authorized=True)
+    assert not wrong_cv.restored and kav.restored == []
+
+    # Partial reread progress -> preserved, NOT overwritten!
     kav.chapters[101] = {"id": 101, "pages": 20, "pagesRead": 5}
     partial = service.write_cycle([m], authorized=True)
-    assert len(partial.preserved_partial_reread) == 1
-    assert kav.restored == []
+    assert len(partial.preserved_partial_reread) == 1 and kav.restored == []
 
-    # Simulate fresh unread exact-match reimport -> restored once!
+    # Exact CV volume + CV issue + SHA-256 + account scope -> restored once!
     kav.chapters[101] = {"id": 101, "pages": 20, "pagesRead": 0}
     restored = service.write_cycle([m], authorized=True)
-    assert len(restored.restored) == 1
-    assert kav.restored == [(10, 101)]
-    assert any("restored" in n[0] for n in notices)
+    assert len(restored.restored) == 1 and kav.restored == [(10, 101)]
 
     # Cross-account scope holds for review instead of restoring.
     configure(settings, root, processing_mode="write", retention_mode="write", kavita_identity="u2")
@@ -192,16 +226,82 @@ def test_retention_write_gates_verified_deletion_and_exact_match_restoration(tmp
     assert kav.restored == [(10, 101)]
 
 
-def test_interrupted_deletion_holds_for_review(tmp_path):
+def test_deletion_safety_gates_absence_unmonitor_symlink_and_duplicates(tmp_path):
     root = tmp_path / "library"
     root.mkdir()
-    make_cbz(root / "Series A" / "issue1.cbz")
+    book = root / "Series A" / "issue1.cbz"
+    make_cbz(book)
     now = [1_700_000_000.0]
     jobs = JobStore(tmp_path / "state", clock=lambda: now[0])
     settings = SettingsStore(jobs)
     configure(settings, root, processing_mode="write", retention_mode="write")
 
-    kap = MockKapowarr(fail_delete=True)
+    kav = MockKavita(chapters={101: {"id": 101, "pages": 20, "pagesRead": 20}})
+    m = _mapping()
+
+    # 1. Duplicate mappings are held for review and never deleted.
+    kap_dup = MockKapowarr(book)
+    svc_dup = RetentionService(
+        jobs,
+        settings,
+        kavita_factory=lambda u, k: kav,
+        kapowarr_factory=lambda u, k: kap_dup,
+        clock=lambda: now[0],
+    )
+    dup_res = svc_dup.write_cycle([m, m], authorized=True)
+    assert not dup_res.deleted and any(r["reason"] == "duplicate_mapping" for r in dup_res.review)
+
+    # 2. If Kapowarr still shows monitored=True after unmonitor -> hold for review, do NOT delete!
+    svc_dup.preview_cycle([m])
+    now[0] += 31 * 86400
+    kap_mon = MockKapowarr(book, keep_monitored=True)
+    svc_mon = RetentionService(
+        jobs,
+        settings,
+        kavita_factory=lambda u, k: kav,
+        kapowarr_factory=lambda u, k: kap_mon,
+        clock=lambda: now[0],
+    )
+    mon_res = svc_mon.write_cycle([m], authorized=True)
+    assert not mon_res.deleted and kap_mon.deleted == []
+    assert mon_res.review[0]["reason"] == "kapowarr_mapping_changed_after_unmonitor"
+
+    # 3. If delete_file returns 200 but file still exists -> deletion_not_verified review hold!
+    kap_ghost = MockKapowarr(book, actually_unlink=False)
+    svc_ghost = RetentionService(
+        jobs,
+        settings,
+        kavita_factory=lambda u, k: kav,
+        kapowarr_factory=lambda u, k: kap_ghost,
+        clock=lambda: now[0],
+    )
+    svc_ghost.preview_cycle([m])
+    now[0] += 31 * 86400
+    ghost_res = svc_ghost.write_cycle([m], authorized=True)
+    assert not ghost_res.deleted
+    assert ghost_res.review[0]["reason"] == "deletion_not_verified"
+
+    # 4. Symlink inside library is rejected BEFORE resolve().
+    outside = tmp_path / "outside.cbz"
+    make_cbz(outside)
+    link = root / "Series A" / "linked.cbz"
+    link.symlink_to(outside)
+    link_map = _mapping(rel="Series A/linked.cbz")
+    assert svc_ghost.preview_cycle([link_map]).countdowns == ()
+
+
+@pytest.mark.parametrize("boundary", ["unmonitor", "delete", "restore"])
+def test_retention_rechecks_credentials_at_each_mutation(tmp_path, monkeypatch, boundary):
+    root = tmp_path / "library"
+    root.mkdir()
+    book = root / "Series A" / "issue1.cbz"
+    make_cbz(book)
+    original = book.read_bytes()
+    now = [1_700_000_000.0]
+    jobs = JobStore(tmp_path / "state", clock=lambda: now[0])
+    settings = SettingsStore(jobs)
+    configure(settings, root)
+    kap = MockKapowarr(book)
     kav = MockKavita(chapters={101: {"id": 101, "pages": 20, "pagesRead": 20}})
     service = RetentionService(
         jobs,
@@ -210,9 +310,51 @@ def test_interrupted_deletion_holds_for_review(tmp_path):
         kapowarr_factory=lambda u, k: kap,
         clock=lambda: now[0],
     )
-    m = _mapping()
-    service.preview_cycle([m])
+    monkeypatch.setattr(DiscordNotifier, "send", lambda *args, **kwargs: True)
+    mapping = _mapping()
+    service.preview_cycle([mapping])
     now[0] += 31 * 86400
-    res = service.write_cycle([m], authorized=True)
-    assert not res.deleted
-    assert res.review[0]["reason"] == "uncertain_deletion"
+    if boundary == "restore":
+        assert service.write_cycle([mapping], authorized=True).deleted
+        book.write_bytes(original)
+        kav.chapters[101]["pagesRead"] = 0
+
+    # Inject the change only after the internal preview has completed.
+    preview = service.preview_cycle
+    armed = False
+
+    def preview_then_arm(*args, **kwargs):
+        nonlocal armed
+        result = preview(*args, **kwargs)
+        armed = True
+        return result
+
+    monkeypatch.setattr(service, "preview_cycle", preview_then_arm)
+    keep = kav.keep
+    chapter = kav.chapter
+
+    def changed_keep(list_id):
+        if armed and (
+            (boundary == "unmonitor" and kap.monitored)
+            or (boundary == "delete" and not kap.monitored)
+        ):
+            settings.set_secret("kapowarr_api_key", "rotated-key")
+        return keep(list_id)
+
+    def changed_chapter(chapter_id):
+        if armed and boundary == "restore":
+            settings.set_secret("kavita_api_key", "rotated-key")
+        return chapter(chapter_id)
+
+    monkeypatch.setattr(kav, "keep", changed_keep)
+    monkeypatch.setattr(kav, "chapter", changed_chapter)
+    report = service.write_cycle([mapping], authorized=True)
+    assert report.status == "completed"
+    assert not report.deleted and not report.restored
+    assert book.read_bytes() == original
+    assert not kav.restored
+    if boundary == "unmonitor":
+        assert not kap.unmonitored and not kap.deleted
+    elif boundary == "delete":
+        assert kap.unmonitored == [2] and not kap.deleted
+    assert any("settings_changed_before_delete" in row["reason"] for row in report.review)

@@ -5,15 +5,14 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
-
+from comicforge.api.auth import authorize_admin
 from comicforge.core.operations import OperationsService
-from comicforge.core.settings import token_matches
 from comicforge.integrations.cbl_export import ConfirmedSelectionItem, LibraryQueryExportService
 from comicforge.integrations.delivery import DeliveryState
 from comicforge.modules.audit.retention import RetentionService
+from fastapi import APIRouter, Body, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 
 class _SelectionItemModel(BaseModel):
@@ -40,12 +39,7 @@ def operations_router(get_ops: Callable[[], OperationsService]) -> APIRouter:
     def authorize(request: Request) -> OperationsService:
         try:
             ops = get_ops()
-            authorization = request.headers.get("authorization", "")
-            token = (
-                authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else ""
-            )
-            if not token_matches(ops.jobs.directory, token):
-                raise HTTPException(401, "Admin authorization required")
+            authorize_admin(request)
             return ops
         except HTTPException:
             raise
@@ -117,6 +111,46 @@ def operations_router(get_ops: Callable[[], OperationsService]) -> APIRouter:
         except ValueError:
             raise HTTPException(409, "Only review jobs can be acknowledged") from None
 
+    @router.post("/jobs/{job_id}/retry")
+    def retry_job(job_id: str, request: Request):
+        ops = authorize(request)
+        try:
+            return response(ops.retry_job(job_id))
+        except KeyError:
+            raise HTTPException(404, "Job not found") from None
+        except PermissionError:
+            raise HTTPException(
+                409, "Uncertain publication cannot be blindly replayed; inspect archive first"
+            ) from None
+        except ValueError:
+            raise HTTPException(409, "Job is not eligible for retry") from None
+
+    @router.post("/jobs/{job_id}/rollback")
+    def rollback_job(job_id: str, request: Request, confirm: bool = False):
+        ops = authorize(request)
+        if confirm is not True:
+            raise HTTPException(
+                422, "Explicit confirmation (confirm=true) is required for metadata rollback"
+            )
+        try:
+            return response(ops.enqueue_metadata_rollback(job_id))
+        except KeyError:
+            raise HTTPException(404, "Job not found") from None
+        except PermissionError:
+            raise HTTPException(403, "Saved write mode is required for metadata rollback") from None
+        except ValueError:
+            raise HTTPException(
+                409,
+                "Metadata rollback requires an eligible completed CBZ write and settled source",
+            ) from None
+
+    @router.post("/deliveries/dismiss")
+    def dismiss_deliveries(
+        request: Request, delivery_ids: list[str] = Body(min_length=1, max_length=100)
+    ):
+        ops = authorize(request)
+        return response({"dismissed": ops.deliveries.dismiss(delivery_ids)})
+
     @router.post("/deliveries/{delivery_id}/retry")
     def retry_delivery(delivery_id: str, request: Request, rebind: bool = False):
         ops = authorize(request)
@@ -173,7 +207,9 @@ def operations_router(get_ops: Callable[[], OperationsService]) -> APIRouter:
                 raise HTTPException(413, "Export request too large")
         try:
             body = _CustomCblExportRequest.model_validate_json(raw)
-        except (ValidationError, ValueError):
+            if not body.name.strip():
+                raise HTTPException(422, "Export list name is required")
+        except ValidationError:
             raise HTTPException(422, "Invalid CBL export request") from None
         exporter = LibraryQueryExportService(ops.jobs, ops.settings)
         result = exporter.export_custom_selection(

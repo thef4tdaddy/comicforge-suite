@@ -10,7 +10,7 @@ from typing import Any
 
 _DEFAULT_URL = "http://kapowarr:5656"
 _MAX_RESPONSE_BYTES = 32 * 1024**2
-_ALLOWED_ROUTES = re.compile(r"volumes(?:/[0-9]+)?|system/tasks|(?:issues|files)/[0-9]+")
+_ALLOWED_ROUTES = re.compile(r"volumes(?:/[0-9]+)?|system/(?:tasks|about)|(?:issues|files)/[0-9]+")
 
 
 class KapowarrAPIError(RuntimeError):
@@ -47,6 +47,20 @@ def _positive_id(value: Any) -> int:
     raise ValueError("Invalid Kapowarr identifier")
 
 
+def _safe_identity_value(value: Any) -> str | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        text = str(value) if value > 0 else ""
+    elif isinstance(value, str):
+        text = value.strip()
+    else:
+        return None
+    if not text or len(text) > 256 or any(ord(c) < 32 or ord(c) == 127 for c in text):
+        return None
+    return text
+
+
 def _response_id(result: Any, endpoint: str, expected: int | None = None) -> int:
     try:
         identifier = _positive_id(result["id"])
@@ -75,12 +89,19 @@ def _normalize_issue(issue: Any, endpoint: str) -> dict[str, Any]:
         raise _invalid_mapping(endpoint)
     if issue.get("issue_number") is None:
         raise _invalid_mapping(endpoint)
-    result = {
+    result: dict[str, Any] = {
         "issue_number": issue["issue_number"],
         "files": [_normalize_file(file, endpoint) for file in issue["files"]],
     }
     if "id" in issue:
         result["id"] = _response_id(issue, endpoint)
+    if issue.get("comicvine_id") is not None:
+        try:
+            result["comicvine_id"] = _positive_id(issue["comicvine_id"])
+        except ValueError:
+            raise _invalid_mapping(endpoint) from None
+    if isinstance(issue.get("monitored"), bool):
+        result["monitored"] = issue["monitored"]
     return result
 
 
@@ -183,6 +204,23 @@ class KapowarrClient:
         if len(set(ids)) != len(ids):
             raise _invalid_mapping("volumes")
         return [{"id": identifier} for identifier in ids]
+
+    def detect_identity(self) -> dict[str, Any]:
+        """Query read-only system/about metadata; never fabricate an instance ID."""
+        result = self._request("system/about")
+        if not isinstance(result, dict):
+            return {"detected_identity": None, "version": None, "database_version": None}
+        detected_identity: str | None = None
+        for key in ("instance_id", "server_id", "instance_uuid", "uuid", "machine_id", "id"):
+            candidate = _safe_identity_value(result.get(key))
+            if candidate is not None:
+                detected_identity = candidate
+                break
+        return {
+            "detected_identity": detected_identity,
+            "version": _safe_identity_value(result.get("version")),
+            "database_version": _safe_identity_value(result.get("database_version")),
+        }
 
     def get_volume(self, volume_id: int) -> dict[str, Any]:
         volume_id = _positive_id(volume_id)

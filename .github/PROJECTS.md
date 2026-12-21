@@ -4,7 +4,16 @@
 
 Reuse the repository's existing labels: `area: core`, `area: backend`, `area: frontend`, `area: tag`, `area: optimize`, `area: audit`, `area: lists`, `area: sync`, `area: mcp`, `area: ci`, `area: deployment`, `area: security`, and `documentation`.
 
-The shared allowlist in `.github/label-rules.json` maps actual repository paths and recognized branch prefixes to labels. Scheduled runs reconcile open pull requests every 30 minutes; manual runs on the default branch are also available. No privileged pull-request event or untrusted PR checkout is needed. Issue opening, reopening or editing maps the first issue-form area field to an allowlisted label; unmatched values are left for manual triage. Existing labels are never removed, and priorities, phases and agent readiness are always manual.
+The shared allowlist in `.github/label-rules.json` maps paths, title scopes and branch prefixes to labels. PR opening, reopening, updates, title edits and ready-for-review events targeting `main` or `develop` label the individual PR. Scheduled runs reconcile open PRs every 30 minutes as a fallback; manual runs on the default branch remain available. The label-only workflow checks out trusted default-branch code, never PR head or merge code.
+
+Use labels as project filters, not as a list of every file a PR touches:
+
+- **Type:** `fix` / `bug` → `bug`; `feat` / `feature` → `enhancement`; `chore`, `ci`, `build`, `test`, `refactor` → `chore`; `docs` → `documentation`. Recognize explicit title prefixes and bracket markers, including scoped/Conventional Commits titles.
+- **Phase:** explicit `[MVP]`, `MVP:`, or `fix(mvp):` → `phase: mvp` (likewise foundation/future). Do not infer phase from incidental words in descriptions or title prose. Conflicting signals are left for manual review.
+- **Area:** at most one automatic primary area. Recognized title scopes win; a matching branch prefix or dominant implementation path is the fallback. Ignore incidental docs/tests when implementation files are present, prefer specific modules over generic backend, and leave ambiguous PRs unclassified. Documentation-only work uses `documentation` without adding a redundant area.
+- **Issues:** use the same type/phase keywords and the explicit issue-form area (or recognized title scope). Never add more areas when one is already selected.
+
+Existing classifications are never removed or overridden, including manually selected multiple areas. Priorities and agent readiness remain manual. For example, a cross-cutting `fix(mvp): stabilize` receives `bug` and `phase: mvp`, and at most one primary area, rather than a label for every affected component.
 
 ## Repository maintenance workflow
 
@@ -21,7 +30,7 @@ For merged pull requests, prefer GitHub's built-in **Automatically delete head b
 
 ## GitHub Projects setup
 
-Use the existing **ComicForge Development** GitHub Project rather than creating a duplicate. Suggested status options are Backlog, Ready, In Progress, In Review, Blocked and Done. Use views filtered by `phase: foundation`, `phase: mvp`, `phase: future`, `bug`, and `agent-ready` respectively.
+Use the existing **ComicForge Development** GitHub Project rather than creating a duplicate. Suggested status options are Backlog, Ready, In Progress, In Review, Blocked and Done. Use views filtered by `phase: foundation`, `phase: mvp`, `phase: future`, `bug`, `chore`, `enhancement`, and `agent-ready` respectively.
 
 Configure native project auto-add for issues in this repository and use native status automation for closed issues and merged PRs. Add existing issues manually in bulk because auto-add is not retroactive. No project token or automatic issue closure is needed.
 

@@ -1,23 +1,26 @@
 import logging
 import os
+import re
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from functools import lru_cache
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 
+from comicforge.api.auth import admin_auth_router
 from comicforge.api.operations import operations_router
 from comicforge.api.settings import settings_router
+from comicforge.core.admin_auth import AdminAuth
 from comicforge.core.config import Settings
 from comicforge.core.jobs import JobStore
 from comicforge.core.lifecycle import DynamicImportWebhook, RuntimeLifecycle
 from comicforge.core.logging import configure_logging
 from comicforge.core.operations import OperationsService
 from comicforge.core.settings import SettingsStore
-from comicforge.integrations.delivery import ExternalDeliveryService
 
 
 class _LazyWebhookMount:
@@ -40,11 +43,29 @@ def create_app(
     start_lifecycle: bool = False,
     reconciler_factory: Callable[..., Any] | None = None,
     client_factory: Callable[..., Any] | None = None,
+    kavita_factory: Callable[..., Any] | None = None,
+    notifier_factory: Callable[..., Any] | None = None,
+    retention_mappings_provider: Callable[..., Any] | None = None,
     clock: Callable[[], float] | None = None,
 ) -> FastAPI:
     application_settings = settings or Settings.from_environment()
     configure_logging(application_settings)
-    logging.getLogger("comicforge").info("Application initialized")
+    try:
+        release_version = version("comicforge-suite")
+    except PackageNotFoundError:
+        release_version = "dev"
+    channel = os.environ.get("COMICFORGE_BUILD_CHANNEL", "local")
+    if channel not in {"preview", "release", "local"}:
+        channel = "local"
+    revision = os.environ.get("COMICFORGE_BUILD_REVISION", "")
+    if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", revision):
+        revision = ""
+    logging.getLogger("comicforge").info(
+        "ComicForge %s starting (channel=%s, revision=%s)",
+        release_version,
+        channel,
+        revision[:12] or "unavailable",
+    )
     state = state_directory or Path(
         os.environ.get("COMICFORGE_STATE_DIR", str(Path.home() / ".local/state/comicforge"))
     )
@@ -65,6 +86,9 @@ def create_app(
             store,
             reconciler_factory=reconciler_factory,
             client_factory=client_factory,
+            kavita_factory=kavita_factory,
+            notifier_factory=notifier_factory,
+            retention_mappings_provider=retention_mappings_provider,
             clock=clock,
         )
         lifecycle_holder.append(service)
@@ -73,16 +97,26 @@ def create_app(
     @lru_cache(maxsize=1)
     def get_ops() -> OperationsService:
         lifecycle = get_lifecycle()
-        deliveries = ExternalDeliveryService(
+        return OperationsService(
             lifecycle.jobs,
             lifecycle.settings,
-            clock=clock,
+            lifecycle,
+            lifecycle.deliveries,
+            notifier_factory=notifier_factory,
         )
-        return OperationsService(lifecycle.jobs, lifecycle.settings, lifecycle, deliveries)
+
+    @lru_cache(maxsize=1)
+    def get_admin_auth() -> AdminAuth:
+        return AdminAuth(get_lifecycle().jobs)
+
+    def _wake_on_settings_change() -> None:
+        if lifecycle_holder:
+            lifecycle_holder[0].wake("settings_changed")
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if start_lifecycle:
+            get_admin_auth()
             get_lifecycle().start()
         try:
             yield
@@ -93,21 +127,56 @@ def create_app(
     application = FastAPI(title="ComicForge", lifespan=lifespan)
     application.state.get_lifecycle = get_lifecycle
     application.state.get_ops = get_ops
-    application.include_router(settings_router(state, external))
+    application.state.get_admin_auth = get_admin_auth
+    application.include_router(admin_auth_router())
+    application.include_router(
+        settings_router(state, external, on_settings_changed=_wake_on_settings_change)
+    )
     application.include_router(operations_router(get_ops))
     application.mount("/hooks", _LazyWebhookMount(get_lifecycle), name="hooks")
 
     @application.get("/api/health")
-    def health() -> dict[str, str]:
+    def health() -> JSONResponse:
         if lifecycle_holder:
-            status = lifecycle_holder[0].status()
-            if not status["healthy"]:
-                return {"status": "degraded"}
-        return {"status": "ok"}
+            code, payload = lifecycle_holder[0].readiness()
+            status_val = "ok" if payload["status"] == "ok" else "degraded"
+            return JSONResponse(
+                {"status": status_val},
+                status_code=code,
+                headers={"Cache-Control": "no-store"},
+            )
+        return JSONResponse(
+            {"status": "ok"}, status_code=200, headers={"Cache-Control": "no-store"}
+        )
+
+    @application.get("/api/health/live")
+    def health_live() -> JSONResponse:
+        return JSONResponse(
+            {"status": "ok"}, status_code=200, headers={"Cache-Control": "no-store"}
+        )
+
+    @application.get("/api/health/ready")
+    def health_ready() -> JSONResponse:
+        try:
+            service = lifecycle_holder[0] if lifecycle_holder else get_lifecycle()
+            code, payload = service.readiness()
+        except Exception:
+            code = 503
+            payload = {
+                "status": "unhealthy",
+                "ready": False,
+                "storage": "unavailable",
+                "scheduler": "unknown",
+                "cycle_status": "unknown",
+            }
+        return JSONResponse(payload, status_code=code, headers={"Cache-Control": "no-store"})
 
     @application.get("/api/version")
     def application_version() -> dict[str, str]:
-        return {"name": "ComicForge", "version": version("comicforge-suite")}
+        build = {"name": "ComicForge", "version": release_version, "channel": channel}
+        if revision:
+            build["revision"] = revision
+        return build
 
     return application
 

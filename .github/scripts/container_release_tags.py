@@ -9,7 +9,9 @@ VERSION_PATTERN = re.compile(
 COMMIT_PATTERN = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
 
-def release_tags(tag: str, commit: str, prerelease: bool) -> tuple[list[str], list[str]]:
+def release_tags(
+    tag: str, commit: str, prerelease: bool
+) -> tuple[list[str], list[str]]:
     version = tag.removeprefix("v")
     match = VERSION_PATTERN.fullmatch(version)
     if not match or not COMMIT_PATTERN.fullmatch(commit):
@@ -32,7 +34,9 @@ def release_tags(tag: str, commit: str, prerelease: bool) -> tuple[list[str], li
 
 def main() -> None:
     if len(sys.argv) != 5:
-        raise SystemExit("usage: container_release_tags.py TAG COMMIT PRERELEASE GITHUB_OUTPUT")
+        raise SystemExit(
+            "usage: container_release_tags.py TAG COMMIT PRERELEASE GITHUB_OUTPUT"
+        )
     tag, commit, prerelease_value, output_path = sys.argv[1:]
     if prerelease_value not in {"true", "false"}:
         raise SystemExit("PRERELEASE must be true or false")
@@ -44,10 +48,21 @@ def main() -> None:
     docker_tags = "\n".join(
         f"ghcr.io/thef4tdaddy/comicforge-suite:{image_tag}" for image_tag in tags
     )
+    immutable_docker_tags = "\n".join(
+        f"ghcr.io/thef4tdaddy/comicforge-suite:{image_tag}"
+        for image_tag in immutable_tags
+    )
+    mutable_tags = [t for t in tags if t not in immutable_tags]
+    mutable_docker_tags = "\n".join(
+        f"ghcr.io/thef4tdaddy/comicforge-suite:{image_tag}"
+        for image_tag in mutable_tags
+    )
 
     with Path(output_path).open("a", encoding="utf-8") as output:
         output.write(f"immutable_tags<<EOF\n{'\n'.join(immutable_tags)}\nEOF\n")
         output.write(f"tags<<EOF\n{docker_tags}\nEOF\n")
+        output.write(f"immutable_docker_tags<<EOF\n{immutable_docker_tags}\nEOF\n")
+        output.write(f"mutable_docker_tags<<EOF\n{mutable_docker_tags}\nEOF\n")
 
 
 if __name__ == "__main__":

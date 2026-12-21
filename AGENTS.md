@@ -31,8 +31,8 @@ features until tests and documentation support that claim.
 | ForgeTag | Metadata, ComicInfo.xml, explicit ComicVine identity mappings |
 | ForgeOptimize | Image/archive optimization and quality verification |
 | ForgeAudit | Integrity, duplicate/review reports, optional retention |
-| ForgeLists | Reading orders, collections and CBL |
-| ForgeSync | External application adapters and notifications |
+| ForgeLists | Deferred; do not implement independent reading lists |
+| ForgeSync | Read-only library queries, CBL/JSON export and authorized integration tooling |
 
 Later modules and MCP/remote workers are separate backlog items, not foundation
 requirements. Do not implement them just to fill out the directory tree.
@@ -73,6 +73,30 @@ modules or directories merely to match this illustration.
   their respective issues. Avoid introducing Redis, Celery, PostgreSQL, Kubernetes
   or a separate Node runtime without an approved requirement.
 
+### Configuration and settings
+
+- UI-first configuration is a project requirement (#49). Use ForgeCore's shared,
+  validated, versioned persistent settings service for ordinary runtime settings.
+  Expose settings through a narrow authenticated API and the Svelte settings UI;
+  headless callers use the same service rather than an alternate configuration system.
+- Keep environment variables and Compose configuration minimal: reserve them for
+  deployment/bootstrap needs (mounts, state location, networking, container
+  identity, optional externally managed secrets). Do not introduce per-feature
+  environment variables for ordinary library, integration, notification, scheduler,
+  optimization, or module settings without explicit maintainer approval.
+- Persist settings across restarts, validate changes before saving, and explain
+  restart-required settings or externally imposed overrides. Never silently change
+  the reviewed settings of running or queued write jobs.
+- Credentials belong in server-side protected storage or an optional external
+  secret store, not persistent frontend storage, logs, ordinary API responses, or exports. Explicit authenticated reveal of an inbound webhook token may be supported with no-store responses.
+  Use redacted settings reads and support safe replacement/removal.
+- Defaults must be safe: preview/read-only behavior and disabled destructive
+  retention; no live connection tests until explicitly requested. Preserve
+  canonical JSON processing flows (#11); settings screens do not replace them.
+- When a module needs configuration, extend the shared settings contract with
+  validated defaults and tests; coordinate with #49 rather than building a second
+  configuration service. Legacy env migration belongs to #8.
+
 ## 3. Work precisely and conserve agent budget
 
 1. Read the complete issue, its prerequisites and relevant existing files/tests.
@@ -82,8 +106,7 @@ modules or directories merely to match this illustration.
    than implementing an unrelated issue or inventing a fake API.
 3. Make the smallest coherent change. Use existing utilities, conventions and
    dependencies before introducing new ones.
-4. Add or update targeted tests; run the smallest relevant checks first, then
-   affected suite/build checks. Fix actual regressions, not unrelated pre-existing
+4. Add or update targeted tests; run targeted checks when useful; rely on required GitHub Actions for full suite/build validation. Fix actual regressions, not unrelated pre-existing
    failures.
 5. Review `git diff` for scope, unexpected generated files, secrets, and unintended
    changes. Update documentation only where behavior or setup changed.
@@ -117,8 +140,7 @@ A short, correct implementation is preferable to a large, incomplete one.
   or split the work; never silently retarget an existing PR.
 - Keep one issue per PR unless the maintainer requests otherwise. Use descriptive
   commits, preferably Conventional Commits (feat, fix, chore, docs, test, refactor).
-- Reference the issue and report actual test commands/results in the PR template.
-  Use `Closes #N` only when the PR fully satisfies the issue.
+- Reference issues with `Refs #N` and report actual test commands/results and CI status. Do not use automatic closing keywords unless explicitly authorized by the maintainer.
 - Never push directly to protected branches, force-push, bypass required checks,
   edit repository permissions, merge PRs, create releases, publish packages or
   deploy production without explicit maintainer authorization.
@@ -223,3 +245,12 @@ and enabling destructive behavior require separate authorization.
 
 If uncertain about a high-impact decision, preserve existing behavior, record the
 assumption or blocker, and request maintainer guidance instead of expanding scope.
+
+## 10. Agent coordination and release gates
+
+- Select a specialist from .github/agents when useful. All profiles inherit this policy; model selection remains with the maintainer.
+- Implementation agents implement; supervising review and final acceptance belong to the maintainer and designated reviewer. Keep corrections in the assigned open PR, including delegated work. Do not open competing PRs or close issues without approval.
+- GitHub Actions is the automated testing authority. Add focused regression tests and use targeted local checks for diagnosis; do not duplicate full CI suites merely for review. Verify required checks on the final head, including applicable security and container checks. Never claim a pending check passed.
+- Production images contain runtime dependencies and assets only; keep test/dev tooling in CI or disposable build stages. Validate the packaged image before publication.
+- Develop publishes preview builds under the approved workflow; main/stable and versioned releases require explicit owner approval. Default-branch maintenance must not promote application code or trigger an unauthorized stable release.
+- Live Cerebro acceptance is separate from CI and requires owner authorization. Preserve migrated state, preview safety and rollback options.

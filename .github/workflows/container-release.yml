@@ -7,15 +7,27 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
+# Serialize stable channel writes across releases so concurrent releases cannot race on latest.
 concurrency:
-  group: container-release-${{ github.event.release.tag_name }}
+  group: container-release
   cancel-in-progress: false
 
 jobs:
+  backend-checks:
+    uses: ./.github/workflows/backend.yml
+
+  frontend-checks:
+    uses: ./.github/workflows/frontend.yml
+
   publish:
+    needs:
+      - backend-checks
+      - frontend-checks
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Select Git object format
         shell: bash
@@ -30,6 +42,9 @@ jobs:
           persist-credentials: false
       - name: Verify checked out commit
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
       - name: Verify version and stable-branch ancestry
         id: release
         env:
@@ -43,29 +58,37 @@ jobs:
             echo "Release commit is not reachable from main; refusing publication." >&2
             exit 1
           fi
-      - uses: docker/setup-qemu-action@49b3bc8e6bdd4a60e6116a5414239cba5943d3cf # v3.2.0
-      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+      - name: Build, verify, scan, and smoke-test both architectures
+        id: validate
+        uses: ./.github/actions/validate-container
+        with:
+          build-args: |
+            COMICFORGE_DEFAULT_LOG_LEVEL=INFO
+            COMICFORGE_BUILD_REVISION=${{ github.sha }}
+            COMICFORGE_BUILD_CHANNEL=release
       - name: Log in to GHCR
         uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Refuse to overwrite immutable release tags
+      - name: Publish exact tested digest (immutable version/commit tags first, then eligible stable tags)
         env:
-          IMAGE: ghcr.io/${{ github.repository }}
-          IMMUTABLE_TAGS: ${{ steps.release.outputs.immutable_tags }}
+          EXPECTED_DIGEST: ${{ steps.validate.outputs.digest }}
+          OCI_DIR: ${{ steps.validate.outputs.oci_dir }}
+          IMMUTABLE_DOCKER_TAGS: ${{ steps.release.outputs.immutable_docker_tags }}
+          MUTABLE_DOCKER_TAGS: ${{ steps.release.outputs.mutable_docker_tags }}
         run: |
+          args=(
+            --oci-dir "$OCI_DIR"
+            --expected-digest "$EXPECTED_DIGEST"
+          )
           while IFS= read -r tag; do
-            if docker buildx imagetools inspect "$IMAGE:$tag" >/dev/null 2>&1; then
-              echo "Refusing to overwrite immutable tag $IMAGE:$tag" >&2
-              exit 1
-            fi
-          done <<< "$IMMUTABLE_TAGS"
-      - name: Publish version, commit, and eligible stable channel tags
-        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.release.outputs.tags }}
+            [ -n "$tag" ] || continue
+            args+=(--immutable-tag "$tag")
+          done <<< "$IMMUTABLE_DOCKER_TAGS"
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            args+=(--mutable-tag "$tag")
+          done <<< "$MUTABLE_DOCKER_TAGS"
+          python .github/scripts/publish_oci_tags.py "${args[@]}"

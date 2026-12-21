@@ -64,3 +64,44 @@ still needs validation on nonproduction copies.
    Do not resume the old writer against an unreviewed newer state.
 
 This preflight intentionally does not close #8.
+
+## Operator CLI migration workflow
+
+Always run the importer offline against a **copied** legacy state directory while
+ComicForge is stopped (never point it at a live production Kapowarr-tagger volume):
+
+1. **Redacted read-only preview** (does not create or modify any ComicForge state):
+   ```bash
+   python -m comicforge.migration preview \
+     --state-file /path/to/copy/state.json \
+     --env-file /path/to/copy/legacy.env \
+     --discord-state /path/to/copy/discord-state.json \
+     --history-file /path/to/copy/historical-log.json
+   ```
+2. **Backup** the target ComicForge state directory (`core.sqlite3` and `discord-state.json`)
+   if it already exists.
+3. **Transactional offline apply** (requires `--confirm`; forces `processing_mode=preview`,
+   `remove_cbr_source=false`, and `retention.mode=off` regardless of legacy flags):
+   ```bash
+   python -m comicforge.migration apply \
+     --state-dir /path/to/comicforge-state \
+     --state-file /path/to/copy/state.json \
+     --library-id comics \
+     --library-root /comics \
+     --kapowarr-root /kapowarr/comics \
+     --kavita-root /kavita/comics \
+     --kapowarr-url http://kapowarr:5656 \
+     --kavita-url http://kavita:5000 \
+     --env-file /path/to/copy/legacy.env \
+     --discord-state /path/to/copy/discord-state.json \
+     --history-file /path/to/copy/historical-log.json \
+     --confirm
+   ```
+4. **Transfer credentials** separately via the `/settings` UI or mounted read-only secret files
+   in `COMICFORGE_SECRETS_DIR` (`kapowarr_api_key`, `kavita_api_key`, `discord_webhook`,
+   `webhook_token`). Plaintext credentials are never hashed into audit logs or echoed by the CLI.
+5. **Rollback & limitations:** Restoring the pre-import backup of `core.sqlite3` and
+   `discord-state.json` completely reverts the import. Metadata rollback inside ComicForge
+   restores `ComicInfo.xml` bytes only (not original compressed archive bytes or removed CBR
+   sources), and imported reading history preserves JSON sessions without synthesizing Kavita
+   session timelines.
