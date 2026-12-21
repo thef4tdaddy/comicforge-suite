@@ -2,15 +2,16 @@ version: 2
 updates:
   - package-ecosystem: pip
     directory: /backend
-    target-branch: develop
+    target-branch: dependencies/staging
     schedule:
       interval: weekly
   - package-ecosystem: npm
     directory: /frontend
-    target-branch: develop
+    target-branch: dependencies/staging
     schedule:
       interval: weekly
   - package-ecosystem: github-actions
     directory: /
+    target-branch: dependencies/staging
     schedule:
       interval: weekly
