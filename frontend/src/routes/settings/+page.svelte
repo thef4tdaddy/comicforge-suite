@@ -846,12 +846,20 @@
         />
       </label>
       <label>
-        Retention interval seconds <input
-          type="number"
-          min="60"
-          max="604800"
-          bind:value={data.settings.retention.interval_seconds}
-        />
+        Check retention every
+        <select bind:value={data.settings.retention.interval_seconds}>
+          {#if data.settings.retention.interval_seconds % 86400 !== 0}
+            <option value={data.settings.retention.interval_seconds}>
+              Keep current custom interval
+            </option>
+          {/if}
+          {#each [1, 2, 3, 4, 5, 6, 7] as days (days)}
+            <option value={days * 86400}>
+              {days}
+              {days === 1 ? 'day' : 'days'}
+            </option>
+          {/each}
+        </select>
       </label>
       <label>
         Max deletions per cycle <input
