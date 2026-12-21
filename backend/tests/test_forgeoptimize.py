@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import math
 import os
 import time
 import zipfile
@@ -143,6 +144,7 @@ def test_preview_and_verified_write_preserve_cover_order_metadata_and_non_images
     profile = OptimizationProfile(
         target_format="webp",
         mode="lossy",
+        allow_lossy=True,
         quality=85,
         cover_policy="preserve",
         min_savings_bytes=1024,
@@ -252,7 +254,13 @@ def test_skips_already_optimized_insignificant_savings_quality_and_unsupported(t
     r_qual = optimize_archive(
         png_cbz,
         root,
-        OptimizationProfile(min_psnr_db=99.0, min_savings_bytes=1, min_savings_percent=0.1),
+        OptimizationProfile(
+            mode="lossy",
+            allow_lossy=True,
+            min_psnr_db=99.0,
+            min_savings_bytes=1,
+            min_savings_percent=0.1,
+        ),
         state_dir=state,
         write=True,
     )
@@ -276,6 +284,7 @@ def test_skips_already_optimized_insignificant_savings_quality_and_unsupported(t
         root,
         OptimizationProfile(
             target_format="jpeg",
+            mode="lossy",
             cover_policy="same",
             min_savings_bytes=1,
             min_savings_percent=0.1,
@@ -425,3 +434,265 @@ def test_optimization_service_tracks_history_and_savings_and_flow_plugin_works(t
     assert done_write.status == "completed"
     assert done_write.result["steps"][0]["result"]["action"] == "optimized"
     assert archive.sha256(cbz2) == done_write.result["steps"][0]["result"]["sha256"]
+
+
+def test_shuffled_zip_order_explicit_cover_metadata_mixed_extensions_and_collisions(tmp_path):
+    root = tmp_path / "library"
+    state = tmp_path / "state"
+    root.mkdir()
+    p1 = _synthetic_page("PNG", seed=10)
+    p2 = _synthetic_page("PNG", seed=11)
+    p3 = _synthetic_page("PNG", seed=12)
+
+    # 1. Shuffled ZIP entry order (003, 001, 002): reader-visible cover is 001.png, NOT 003.png.
+    shuffled = _make_cbz(
+        root / "shuffled.cbz",
+        [("003.png", p3), ("001.png", p1), ("002.png", p2)],
+    )
+    prof = OptimizationProfile(min_savings_bytes=1024, min_savings_percent=1.0)
+    res = optimize_archive(shuffled, root, prof, state_dir=state, write=True)
+    assert res.status == "completed"
+    with zipfile.ZipFile(shuffled) as zf:
+        assert zf.read("001.png") == p1  # cover preserved despite being 2nd ZIP entry
+        assert "002.webp" in zf.namelist()
+        assert "003.webp" in zf.namelist()
+
+    # 2. Explicit FrontCover metadata in ComicInfo.xml selects page index 1 (002.png) as cover.
+    cover_xml = (
+        b"<ComicInfo><Series>CoverTest</Series>"
+        b'<Pages><Page Image="1" Type="FrontCover" /></Pages></ComicInfo>'
+    )
+    explicit_cover = _make_cbz(
+        root / "explicit_cover.cbz",
+        [("003.png", p3), ("001.png", p1), ("002.png", p2)],
+        comic_info=cover_xml,
+    )
+    res_cov = optimize_archive(explicit_cover, root, prof, state_dir=state, write=True)
+    assert res_cov.status == "completed"
+    with zipfile.ZipFile(explicit_cover) as zf:
+        assert zf.read("002.png") == p2  # explicit FrontCover preserved byte-for-byte
+        assert "001.webp" in zf.namelist()
+        assert "003.webp" in zf.namelist()
+
+    # 3. Invalid/out-of-range FrontCover metadata -> skip archive without modifying.
+    bad_xml = (
+        b"<ComicInfo><Series>BadCover</Series>"
+        b'<Pages><Page Image="99" Type="FrontCover" /></Pages></ComicInfo>'
+    )
+    bad_cover = _make_cbz(
+        root / "bad_cover.cbz", [("001.png", p1), ("002.png", p2)], comic_info=bad_xml
+    )
+    bad_before = bad_cover.read_bytes()
+    res_bad = optimize_archive(bad_cover, root, prof, state_dir=state, write=True)
+    assert res_bad.status == "skipped"
+    assert res_bad.reason == "unsafe_cover_metadata"
+    assert bad_cover.read_bytes() == bad_before
+
+    # 4. Ambiguous natural page order (01.png and 001.png) -> skip archive without modifying.
+    ambiguous = _make_cbz(root / "ambiguous.cbz", [("01.png", p1), ("001.png", p2)])
+    amb_before = ambiguous.read_bytes()
+    res_amb = optimize_archive(ambiguous, root, prof, state_dir=state, write=True)
+    assert res_amb.status == "skipped"
+    assert res_amb.reason == "ambiguous_page_order"
+    assert ambiguous.read_bytes() == amb_before
+
+    # 5. Collision with LATER ZIP entry (002.png before 002.webp) -> 002.png kept safely.
+    existing_webp = _synthetic_page("WEBP", seed=13, quality=85)
+    collision = _make_cbz(
+        root / "collision.cbz",
+        [
+            ("001.png", p1),
+            ("002.png", p2),
+            ("002.webp", existing_webp),
+            ("003.png", p3),
+        ],
+    )
+    res_col = optimize_archive(collision, root, prof, state_dir=state, write=True)
+    assert res_col.status == "completed"
+    with zipfile.ZipFile(collision) as zf:
+        assert zf.read("002.png") == p2
+        assert zf.read("002.webp") == existing_webp
+        assert "003.webp" in zf.namelist()
+
+
+def test_rgba_psnr_measures_rgb_changes_and_lossless_verifies_pixels_and_alpha(tmp_path):
+    from comicforge.modules.optimize.images import _compute_psnr, _pixels_match_exact
+
+    # Two RGBA images with IDENTICAL alpha (255) but completely different RGB pixels.
+    a = Image.new("RGBA", (64, 64), (10, 20, 30, 255))
+    b = Image.new("RGBA", (64, 64), (200, 150, 100, 255))
+    psnr = _compute_psnr(a, b)
+    assert math.isfinite(psnr) and psnr < 15.0
+    assert not _pixels_match_exact(a, b)
+
+    # Identical RGB, different alpha -> also detected.
+    c = Image.new("RGBA", (64, 64), (10, 20, 30, 128))
+    psnr_alpha = _compute_psnr(a, c)
+    assert math.isfinite(psnr_alpha) and psnr_alpha < 20.0
+    assert not _pixels_match_exact(a, c)
+
+    # Exact RGBA match -> infinite PSNR and exact pixel+alpha match.
+    d = Image.new("RGBA", (64, 64), (10, 20, 30, 255))
+    assert math.isinf(_compute_psnr(a, d))
+    assert _pixels_match_exact(a, d)
+
+    # Lossless WebP on RGBA PNG preserves both RGB and alpha exactly.
+    root = tmp_path / "library"
+    state = tmp_path / "state"
+    root.mkdir()
+    rgba_bytes = _synthetic_page("PNG", seed=20, rgba=True)
+    cbz = _make_cbz(
+        root / "rgba.cbz",
+        [("000_cover.png", _synthetic_page("PNG", seed=21)), ("001_rgba.png", rgba_bytes)],
+    )
+    res = optimize_archive(
+        cbz,
+        root,
+        OptimizationProfile(mode="lossless", min_savings_bytes=1024, min_savings_percent=1.0),
+        state_dir=state,
+        write=True,
+    )
+    assert res.status == "completed"
+    with zipfile.ZipFile(cbz) as zf:
+        orig_rgba = Image.open(io.BytesIO(rgba_bytes)).convert("RGBA")
+        conv_rgba = Image.open(io.BytesIO(zf.read("001_rgba.webp"))).convert("RGBA")
+        assert orig_rgba.tobytes() == conv_rgba.tobytes()
+
+
+def test_icc_profile_and_exif_orientation_preserved_or_original_kept(tmp_path):
+    from PIL import ImageCms
+
+    root = tmp_path / "library"
+    state = tmp_path / "state"
+    root.mkdir()
+
+    # Build a valid sRGB ICC profile and a rotated JPEG (EXIF Orientation=6: 90 deg CW).
+    srgb_profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    # Raw stored pixels: 768x512 (landscape), EXIF Orientation=6 -> display is 512x768 (portrait).
+    raw_img = Image.new("RGB", (768, 512), (240, 235, 220))
+    draw = ImageDraw.Draw(raw_img)
+    draw.rectangle((0, 0, 200, 512), fill=(20, 40, 200))
+    exif = raw_img.getexif()
+    exif[274] = 6  # Rotate 90 CW for display
+
+    jpg_buf = io.BytesIO()
+    raw_img.save(jpg_buf, format="JPEG", quality=98, icc_profile=srgb_profile, exif=exif)
+    rotated_jpg = jpg_buf.getvalue()
+
+    png_buf = io.BytesIO()
+    png_img = Image.open(io.BytesIO(_synthetic_page("PNG", seed=30)))
+    png_img.save(png_buf, format="PNG", compress_level=1, icc_profile=srgb_profile)
+    icc_png = png_buf.getvalue()
+
+    cbz = _make_cbz(
+        root / "icc_exif.cbz",
+        [
+            ("000_cover.png", _synthetic_page("PNG", seed=31)),
+            ("001_icc.png", icc_png),
+            ("002_rot.jpg", rotated_jpg),
+        ],
+    )
+    profile = OptimizationProfile(
+        target_format="webp",
+        mode="lossy",
+        allow_lossy=True,
+        quality=90,
+        min_savings_bytes=100,
+        min_savings_percent=1.0,
+    )
+    res = optimize_archive(cbz, root, profile, state_dir=state, write=True)
+    assert res.status == "completed"
+    with zipfile.ZipFile(cbz) as zf:
+        with Image.open(io.BytesIO(zf.read("001_icc.webp"))) as conv_icc_img:
+            assert conv_icc_img.info.get("icc_profile") == srgb_profile
+        with Image.open(io.BytesIO(zf.read("002_rot.webp"))) as conv_rot_img:
+            # Display orientation baked into pixels: 512x768 portrait, ICC preserved.
+            assert conv_rot_img.size == (512, 768)
+            assert conv_rot_img.info.get("icc_profile") == srgb_profile
+            assert conv_rot_img.getexif().get(274, 1) == 1
+
+
+def test_lossy_writes_require_explicit_opt_in_and_cbr_conversion_outcomes_stay_distinct(
+    tmp_path, monkeypatch
+):
+    from comicforge.modules.optimize import images as opt_images
+
+    root = tmp_path / "library"
+    state = tmp_path / "state"
+    root.mkdir()
+    cbz = _make_cbz(
+        root / "optin.cbz",
+        [
+            ("000_cover.png", _synthetic_page("PNG", seed=1)),
+            ("001.png", _synthetic_page("PNG", seed=2)),
+        ],
+    )
+
+    # Lossy write without allow_lossy=True is refused; preview is allowed.
+    lossy_no_optin = OptimizationProfile(
+        mode="lossy", quality=85, min_savings_bytes=1, min_savings_percent=1.0
+    )
+    assert optimize_archive(cbz, root, lossy_no_optin, write=False).status == "completed"
+    with pytest.raises(PermissionError, match="allow_lossy"):
+        optimize_archive(cbz, root, lossy_no_optin, state_dir=state, write=True)
+
+    # CBR with failed optimization after conversion: leaves usable CBZ, retains CBR original,
+    # and reports conversion_status="converted" + optimization_status="failed".
+    cbr_path = _make_cbz(
+        root / "Series" / "issue_fail.cbr",
+        [
+            ("000_cover.png", _synthetic_page("PNG", seed=0)),
+            ("001.png", _synthetic_page("PNG", seed=1)),
+        ],
+    )
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("simulated optimizer crash")
+
+    monkeypatch.setattr(opt_images, "_run_cbz_optimization", _boom)
+    res_fail = optimize_archive(
+        cbr_path,
+        root,
+        OptimizationProfile(mode="lossless"),
+        state_dir=state,
+        write=True,
+        remove_cbr_source=True,
+    )
+    assert res_fail.status == "failed"
+    assert res_fail.conversion_status == "converted"
+    assert res_fail.optimization_status == "failed"
+    assert res_fail.cbr_source_removed is False
+    assert cbr_path.is_file()  # CBR original retained when optimization fails!
+    assert res_fail.converted_path == cbr_path.with_suffix(".cbz")
+    assert res_fail.converted_path.is_file()  # converted CBZ remains usable!
+    monkeypatch.undo()
+
+    # CBR with remove_cbr_source=True when unlink fails: CBZ usable, cbr_source_removed=False.
+    cbr_path2 = _make_cbz(
+        root / "Series" / "issue_unlink_fail.cbr",
+        [
+            ("000_cover.png", _synthetic_page("PNG", seed=3)),
+            ("001.png", _synthetic_page("PNG", seed=4)),
+        ],
+    )
+    real_unlink = Path.unlink
+
+    def _failing_unlink(self, *args, **kwargs):
+        if self == cbr_path2:
+            raise OSError("simulated unlink permission denied")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", _failing_unlink)
+    res_unlink = optimize_archive(
+        cbr_path2,
+        root,
+        OptimizationProfile(mode="lossless", min_savings_bytes=1024, min_savings_percent=1.0),
+        state_dir=state,
+        write=True,
+        remove_cbr_source=True,
+    )
+    assert res_unlink.conversion_status == "converted"
+    assert res_unlink.optimization_status == "completed"
+    assert res_unlink.cbr_source_removed is False
+    assert res_unlink.reason == "cbr_source_removal_failed"
+    assert cbr_path2.with_suffix(".cbz").is_file()

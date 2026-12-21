@@ -116,11 +116,16 @@ import importlib.util
 import comicforge
 import fastapi
 import libarchive
+import PIL
+import PIL.features
 import pydantic
 import uvicorn
 from comicforge.modules.optimize.cbr import plan_conversion
+from comicforge.modules.optimize.images import optimize_archive
 
 assert plan_conversion is not None
+assert optimize_archive is not None
+assert PIL.features.check(\"webp\"), \"Pillow WebP support missing\"
 for forbidden_pkg in (\"pytest\", \"pytest_cov\", \"coverage\", \"ruff\", \"httpx\"):
     if importlib.util.find_spec(forbidden_pkg) is not None:
         raise SystemExit(f\"Forbidden dev Python package present: {forbidden_pkg}\")

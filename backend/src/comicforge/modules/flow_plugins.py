@@ -32,7 +32,8 @@ class ConvertSettings(StrictModel):
 
 class OptimizeImagesSettings(StrictModel):
     target_format: Literal["webp", "jpeg", "png", "preserve"] = "webp"
-    mode: Literal["lossy", "lossless"] = "lossy"
+    mode: Literal["lossy", "lossless"] = "lossless"
+    allow_lossy: bool = False
     quality: Annotated[int, Field(ge=50, le=100)] = 85
     cover_policy: Literal["preserve", "lossless", "same"] = "preserve"
     preserve_dimensions: bool = True
@@ -112,14 +113,29 @@ def optimize_images(context: JobContext, settings: OptimizeImagesSettings) -> di
         return {
             "action": "skipped",
             "reason": result.reason,
+            "conversion_status": result.conversion_status,
+            "optimization_status": result.optimization_status,
+            "cbr_source_removed": result.cbr_source_removed,
             "bytes_before": result.bytes_before,
             "bytes_after": result.bytes_after,
             "bytes_saved": result.bytes_saved,
+        }
+    if result.status == "failed":
+        return {
+            "action": "failed",
+            "reason": result.reason,
+            "conversion_status": result.conversion_status,
+            "optimization_status": result.optimization_status,
+            "cbr_source_removed": result.cbr_source_removed,
+            "sha256": result.target_sha256,
         }
     if not result.directory_synced:
         raise ValueError("Publication durability requires review")
     return {
         "action": "optimized",
+        "conversion_status": result.conversion_status,
+        "optimization_status": result.optimization_status,
+        "cbr_source_removed": result.cbr_source_removed,
         "sha256": result.target_sha256,
         "bytes_before": result.bytes_before,
         "bytes_after": result.bytes_after,

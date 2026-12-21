@@ -7,12 +7,15 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import tempfile
+import time
 import uuid
+import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -42,10 +45,11 @@ CoverPolicy = Literal["preserve", "lossless", "same"]
 
 @dataclass(frozen=True)
 class OptimizationProfile:
-    """Quality-first image optimization policy."""
+    """Quality-first image optimization policy (lossless by default; lossy writes opt-in)."""
 
     target_format: TargetFormat = "webp"
-    mode: CompressionMode = "lossy"
+    mode: CompressionMode = "lossless"
+    allow_lossy: bool = False
     quality: int = 85
     cover_policy: CoverPolicy = "preserve"
     preserve_dimensions: bool = True
@@ -60,6 +64,8 @@ class OptimizationProfile:
             raise ValueError("Unsupported target format")
         if self.mode not in ("lossy", "lossless"):
             raise ValueError("Unsupported compression mode")
+        if type(self.allow_lossy) is not bool:
+            raise ValueError("allow_lossy must be a boolean")
         if self.cover_policy not in ("preserve", "lossless", "same"):
             raise ValueError("Unsupported cover policy")
         if type(self.quality) is not int or not 50 <= self.quality <= 100:
@@ -104,6 +110,10 @@ class OptimizationResult:
     avg_psnr_db: float | None
     page_outcomes: tuple[PageOutcome, ...] = ()
     directory_synced: bool | None = None
+    conversion_status: Literal["not_needed", "converted", "failed"] = "not_needed"
+    optimization_status: Literal["completed", "skipped", "failed"] | None = None
+    converted_path: Path | None = None
+    cbr_source_removed: bool = False
 
 
 @dataclass(frozen=True)
@@ -118,6 +128,7 @@ class BenchmarkEntry:
     savings_percent: float
     pages_converted: int
     avg_psnr_db: float | None
+    elapsed_ms: float = 0.0
 
 
 def _require_pillow():
@@ -128,7 +139,88 @@ def _require_pillow():
     return Image, ImageChops, ImageOps, ImageStat
 
 
-def _decode_image(data: bytes):
+_NAT_CHUNK_RE = re.compile(r"(\d+)")
+
+
+class _UnsafeArchiveOrder(ValueError):
+    """Raised when safe reader-visible page order or cover identity cannot be established."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _natural_sort_key(name: str) -> tuple[tuple[tuple[int, Any], ...], ...]:
+    """Natural case-insensitive sort key per archive path segment (matching comic readers)."""
+    segments: list[tuple[tuple[int, Any], ...]] = []
+    for part in Path(name).parts:
+        chunks: list[tuple[int, Any]] = []
+        for piece in _NAT_CHUNK_RE.split(part):
+            if not piece:
+                continue
+            if piece.isdigit():
+                chunks.append((0, int(piece)))
+            else:
+                chunks.append((1, piece.casefold()))
+        segments.append(tuple(chunks))
+    return tuple(segments)
+
+
+def _resolve_cover_and_order(
+    image_names: list[str], metadata_bytes: bytes | None
+) -> tuple[list[str], str | None]:
+    """Return reader-visible natural order and cover name; fail closed on ambiguous order/cover."""
+    if not image_names:
+        return [], None
+    keyed = [(_natural_sort_key(n), n) for n in image_names]
+    keys_only = [k for k, _ in keyed]
+    if len(set(keys_only)) != len(keys_only):
+        raise _UnsafeArchiveOrder("ambiguous_page_order")
+    ordered = [n for _, n in sorted(keyed, key=lambda item: item[0])]
+
+    if metadata_bytes is None:
+        return ordered, ordered[0]
+
+    try:
+        root_el = ET.fromstring(metadata_bytes)
+    except ET.ParseError:
+        raise _UnsafeArchiveOrder("unsafe_cover_metadata") from None
+
+    pages_el = None
+    for child in root_el:
+        tag = child.tag.rsplit("}", 1)[-1]
+        if tag == "Pages":
+            pages_el = child
+            break
+    if pages_el is None:
+        return ordered, ordered[0]
+
+    front_cover_indices: list[int] = []
+    for page_el in pages_el:
+        tag = page_el.tag.rsplit("}", 1)[-1]
+        if tag != "Page":
+            continue
+        page_type = (page_el.attrib.get("Type") or "").strip()
+        tokens = {tok.casefold() for tok in re.split(r"[\s,]+", page_type) if tok}
+        if "frontcover" not in tokens:
+            continue
+        raw_index = (page_el.attrib.get("Image") or "").strip()
+        if not raw_index.isdigit():
+            raise _UnsafeArchiveOrder("unsafe_cover_metadata")
+        idx = int(raw_index)
+        if not 0 <= idx < len(ordered):
+            raise _UnsafeArchiveOrder("unsafe_cover_metadata")
+        front_cover_indices.append(idx)
+
+    if len(front_cover_indices) > 1:
+        raise _UnsafeArchiveOrder("unsafe_cover_metadata")
+    if len(front_cover_indices) == 1:
+        return ordered, ordered[front_cover_indices[0]]
+    return ordered, ordered[0]
+
+
+def _decode_image_info(data: bytes) -> tuple[Any, bytes | None, int]:
+    """Decode image with EXIF orientation applied; return (img, icc_profile, exif_orient)."""
     Image, _, ImageOps, _ = _require_pillow()
     prev_limit = Image.MAX_IMAGE_PIXELS
     Image.MAX_IMAGE_PIXELS = _MAX_IMAGE_PIXELS
@@ -136,29 +228,73 @@ def _decode_image(data: bytes):
         with Image.open(io.BytesIO(data)) as raw:
             if getattr(raw, "is_animated", False) or getattr(raw, "n_frames", 1) > 1:
                 raise ValueError("animated_image")
+            icc_raw = raw.info.get("icc_profile")
+            icc_profile = (
+                bytes(icc_raw) if isinstance(icc_raw, (bytes, bytearray)) and icc_raw else None
+            )
+            orientation = 1
+            try:
+                exif = raw.getexif()
+                if exif:
+                    raw_orient = exif.get(274, 1)
+                    if isinstance(raw_orient, int):
+                        orientation = raw_orient
+            except Exception:
+                orientation = 1
             raw.load()
-            img = ImageOps.exif_transpose(raw)
+            try:
+                img = ImageOps.exif_transpose(raw)
+            except Exception as exc:
+                if orientation != 1:
+                    raise ValueError("orientation_not_preserved") from exc
+                img = raw
             if img is raw:
                 img = raw.copy()
-            return img
+            if icc_profile is not None:
+                img.info["icc_profile"] = icc_profile
+            return img, icc_profile, orientation
     finally:
         Image.MAX_IMAGE_PIXELS = prev_limit
 
 
-def _compute_psnr(original, converted) -> float:
-    _, ImageChops, _, ImageStat = _require_pillow()
+def _decode_image(data: bytes):
+    img, _, _ = _decode_image_info(data)
+    return img
+
+
+def _pixels_match_exact(original, converted) -> bool:
+    """Verify exact decoded pixel and alpha equality (never relying on RGBA getbbox())."""
+    if original.size != converted.size:
+        return False
     has_alpha = "A" in original.getbands() or "A" in converted.getbands()
     compare_mode = "RGBA" if has_alpha else "RGB"
-    a = original.convert(compare_mode)
-    b = converted.convert(compare_mode)
-    diff = ImageChops.difference(a, b)
-    if diff.getbbox() is None:
-        return float("inf")
-    stat = ImageStat.Stat(diff)
-    mse = sum(stat.rms[i] ** 2 for i in range(len(stat.rms))) / len(stat.rms)
-    if mse <= 0.0:
-        return float("inf")
-    return 20.0 * math.log10(255.0 / math.sqrt(mse))
+    return original.convert(compare_mode).tobytes() == converted.convert(compare_mode).tobytes()
+
+
+def _compute_psnr(original, converted) -> float:
+    """Compute PSNR measuring RGB error directly even when alpha is unchanged."""
+    _, ImageChops, _, ImageStat = _require_pillow()
+    has_alpha = "A" in original.getbands() or "A" in converted.getbands()
+
+    rgb_a = original.convert("RGB")
+    rgb_b = converted.convert("RGB")
+    rgb_diff = ImageChops.difference(rgb_a, rgb_b)
+    rgb_stat = ImageStat.Stat(rgb_diff)
+    rgb_mse = sum(r * r for r in rgb_stat.rms) / 3.0
+
+    effective_mse = rgb_mse
+    if has_alpha:
+        rgba_a = original.convert("RGBA")
+        rgba_b = converted.convert("RGBA")
+        rgba_diff = ImageChops.difference(rgba_a, rgba_b)
+        rgba_stat = ImageStat.Stat(rgba_diff)
+        rgba_mse = sum(r * r for r in rgba_stat.rms) / 4.0
+        alpha_mse = rgba_stat.rms[3] ** 2
+        effective_mse = max(rgb_mse, rgba_mse, alpha_mse)
+
+    if effective_mse <= 0.0:
+        return float("inf") if _pixels_match_exact(original, converted) else 0.0
+    return 20.0 * math.log10(255.0 / math.sqrt(effective_mse))
 
 
 def _encode_image(
@@ -168,22 +304,37 @@ def _encode_image(
     lossless: bool,
     quality: int,
     webp_method: int,
+    icc_profile: bytes | None = None,
 ) -> bytes:
     buf = io.BytesIO()
+    extra_kwargs: dict[str, Any] = {}
+    if icc_profile:
+        extra_kwargs["icc_profile"] = icc_profile
     if target_format == "webp":
         save_img = img if img.mode in ("RGB", "RGBA") else img.convert("RGB")
         if lossless:
-            save_img.save(buf, format="WEBP", lossless=True, quality=100, method=webp_method)
+            save_img.save(
+                buf, format="WEBP", lossless=True, quality=100, method=webp_method, **extra_kwargs
+            )
         else:
-            save_img.save(buf, format="WEBP", lossless=False, quality=quality, method=webp_method)
+            save_img.save(
+                buf,
+                format="WEBP",
+                lossless=False,
+                quality=quality,
+                method=webp_method,
+                **extra_kwargs,
+            )
     elif target_format == "jpeg":
         if "A" in img.getbands():
             raise ValueError("alpha_channel_incompatible_with_jpeg")
         save_img = img if img.mode in ("RGB", "L") else img.convert("RGB")
-        save_img.save(buf, format="JPEG", quality=quality, optimize=True, progressive=True)
+        save_img.save(
+            buf, format="JPEG", quality=quality, optimize=True, progressive=True, **extra_kwargs
+        )
     elif target_format == "png":
         save_img = img
-        save_img.save(buf, format="PNG", optimize=True, compress_level=9)
+        save_img.save(buf, format="PNG", optimize=True, compress_level=9, **extra_kwargs)
     else:
         raise ValueError("unsupported_target_format")
     return buf.getvalue()
@@ -233,9 +384,12 @@ def _optimize_page(
         )
 
     try:
-        orig_img = _decode_image(data)
+        orig_img, orig_icc, _ = _decode_image_info(data)
     except ValueError as exc:
-        reason = str(exc) if str(exc) == "animated_image" else "unreadable_image"
+        msg = str(exc)
+        reason = (
+            msg if msg in ("animated_image", "orientation_not_preserved") else "unreadable_image"
+        )
         return (
             name,
             data,
@@ -256,6 +410,7 @@ def _optimize_page(
             lossless=lossless,
             quality=profile.quality,
             webp_method=profile.webp_method,
+            icc_profile=orig_icc,
         )
     except ValueError as exc:
         return (
@@ -271,15 +426,33 @@ def _optimize_page(
             PageOutcome(name, name, "kept", "no_page_savings", len(data), len(data), orig_dims),
         )
 
-    # Decode converted bytes to verify decodability, dimensions, and quality criteria.
+    # Decode converted bytes to verify decodability, dimensions, ICC, orientation, and quality.
     try:
-        conv_img = _decode_image(encoded)
+        conv_img, conv_icc, conv_orientation = _decode_image_info(encoded)
     except Exception:
         return (
             name,
             data,
             PageOutcome(
                 name, name, "kept", "converted_decode_failed", len(data), len(data), orig_dims
+            ),
+        )
+
+    if orig_icc is not None and conv_icc != orig_icc:
+        return (
+            name,
+            data,
+            PageOutcome(
+                name, name, "kept", "icc_profile_not_preserved", len(data), len(data), orig_dims
+            ),
+        )
+
+    if conv_orientation != 1:
+        return (
+            name,
+            data,
+            PageOutcome(
+                name, name, "kept", "orientation_not_preserved", len(data), len(data), orig_dims
             ),
         )
 
@@ -290,30 +463,39 @@ def _optimize_page(
             PageOutcome(name, name, "kept", "dimension_mismatch", len(data), len(data), orig_dims),
         )
 
-    psnr = _compute_psnr(orig_img, conv_img)
-    if lossless and not math.isinf(psnr):
-        return (
-            name,
-            data,
-            PageOutcome(
-                name, name, "kept", "lossless_verification_failed", len(data), len(data), orig_dims
-            ),
-        )
-    if not lossless and psnr < profile.min_psnr_db:
-        return (
-            name,
-            data,
-            PageOutcome(
+    if lossless:
+        if not _pixels_match_exact(orig_img, conv_img):
+            return (
                 name,
+                data,
+                PageOutcome(
+                    name,
+                    name,
+                    "kept",
+                    "lossless_verification_failed",
+                    len(data),
+                    len(data),
+                    orig_dims,
+                ),
+            )
+        psnr = float("inf")
+    else:
+        psnr = _compute_psnr(orig_img, conv_img)
+        if psnr < profile.min_psnr_db:
+            return (
                 name,
-                "kept",
-                "quality_below_threshold",
-                len(data),
-                len(data),
-                orig_dims,
-                psnr,
-            ),
-        )
+                data,
+                PageOutcome(
+                    name,
+                    name,
+                    "kept",
+                    "quality_below_threshold",
+                    len(data),
+                    len(data),
+                    orig_dims,
+                    psnr,
+                ),
+            )
 
     new_suffix = _FORMAT_TO_SUFFIX[target_fmt]
     target_name = str(Path(name).with_suffix(new_suffix)) if suffix != new_suffix else name
@@ -377,48 +559,70 @@ def _run_cbz_optimization(
             page_outcomes: list[PageOutcome] = []
             expected_non_images: list[tuple[str, int, str]] = []
             expected_page_dims: dict[str, tuple[int, int]] = {}
-            used_keys: set[str] = set()
-            image_index = 0
 
             archive._check_directory_budget(source, limits)
-            with (
-                zipfile.ZipFile(source) as src,
-                zipfile.ZipFile(temp, "w", allowZip64=True) as dst,
-            ):
+            with zipfile.ZipFile(source) as src:
                 archive._validate_members(src, limits)
-                dst.comment = src.comment
-                for info in src.infolist():
+                infos = src.infolist()
+                image_names = [
+                    info.filename
+                    for info in infos
+                    if not info.is_dir()
+                    and info.filename != archive.METADATA
+                    and _is_image_member(info.filename)
+                ]
+                try:
+                    reader_order, cover_name = _resolve_cover_and_order(
+                        image_names, live_snap.metadata
+                    )
+                except _UnsafeArchiveOrder as exc:
+                    return OptimizationResult(
+                        path=source,
+                        mode="write" if write else "preview",
+                        status="skipped",
+                        reason=exc.reason,
+                        source_sha256=live_snap.source.digest,
+                        target_sha256=None,
+                        bytes_before=bytes_before,
+                        bytes_after=bytes_before,
+                        bytes_saved=0,
+                        savings_percent=0.0,
+                        pages_total=len(image_names),
+                        pages_converted=0,
+                        pages_kept=len(image_names),
+                        avg_psnr_db=None,
+                        optimization_status="skipped",
+                    )
+
+                all_source_keys = {archive._member_key(info.filename) for info in infos}
+                non_image_keys = {
+                    archive._member_key(info.filename)
+                    for info in infos
+                    if info.is_dir()
+                    or info.filename == archive.METADATA
+                    or not _is_image_member(info.filename)
+                }
+                claimed_target_keys: set[str] = set(non_image_keys)
+
+                # First pass: optimize images and guard against collisions with any archive member.
+                planned_images: dict[str, tuple[str, bytes, PageOutcome]] = {}
+                raw_images: dict[str, bytes] = {}
+                for info in infos:
                     name = info.filename
-                    if name == archive.METADATA:
-                        meta_bytes = src.read(info)
-                        dst.writestr(name, meta_bytes, compress_type=zipfile.ZIP_DEFLATED)
-                        used_keys.add(archive._member_key(name))
-                        continue
-                    if info.is_dir():
-                        dst.writestr(name, b"")
-                        used_keys.add(archive._member_key(name))
-                        expected_non_images.append((name, 0, hashlib.sha256(b"").hexdigest()))
+                    if info.is_dir() or name == archive.METADATA or not _is_image_member(name):
                         continue
                     raw = src.read(info)
-                    if not _is_image_member(name):
-                        dst.writestr(name, raw, compress_type=zipfile.ZIP_DEFLATED)
-                        used_keys.add(archive._member_key(name))
-                        expected_non_images.append(
-                            (name, len(raw), hashlib.sha256(raw).hexdigest())
-                        )
-                        continue
-
-                    is_cover = image_index == 0
-                    image_index += 1
+                    raw_images[name] = raw
                     target_name, out_bytes, outcome = _optimize_page(
-                        name, raw, profile, is_cover=is_cover
+                        name, raw, profile, is_cover=(name == cover_name)
                     )
+                    src_key = archive._member_key(name)
                     target_key = archive._member_key(target_name)
-                    if target_key in used_keys:
-                        # Avoid member name collision by keeping original name and bytes.
+                    collides_other_source = target_key != src_key and target_key in all_source_keys
+                    if target_key in claimed_target_keys or collides_other_source:
                         target_name = name
                         out_bytes = raw
-                        target_key = archive._member_key(name)
+                        target_key = src_key
                         outcome = PageOutcome(
                             name,
                             name,
@@ -428,17 +632,91 @@ def _run_cbz_optimization(
                             len(raw),
                             outcome.dimensions,
                         )
-                    used_keys.add(target_key)
-                    # Store already-compressed images with ZIP_STORED to avoid double-deflate bloat.
-                    compress = (
-                        zipfile.ZIP_STORED
-                        if Path(target_name).suffix.casefold() in (".jpg", ".jpeg", ".webp", ".png")
-                        else zipfile.ZIP_DEFLATED
-                    )
-                    dst.writestr(target_name, out_bytes, compress_type=compress)
-                    page_outcomes.append(outcome)
-                    if outcome.status == "converted" and outcome.dimensions is not None:
-                        expected_page_dims[target_name] = outcome.dimensions
+                    claimed_target_keys.add(target_key)
+                    planned_images[name] = (target_name, out_bytes, outcome)
+
+                # Verify reader-visible natural sort order is preserved after extension renames.
+                # If a rename would change relative order (e.g. mixed extensions on same stem),
+                # revert the renamed page to its original name/bytes; if still unsafe, skip archive.
+                def _order_preserved() -> bool:
+                    mapped = [planned_images[n][0] for n in reader_order]
+                    keys = [_natural_sort_key(m) for m in mapped]
+                    if len(set(keys)) != len(keys):
+                        return False
+                    return mapped == [m for _, m in sorted(zip(keys, mapped), key=lambda x: x[0])]
+
+                if not _order_preserved():
+                    for n in reader_order:
+                        t_name, _, out = planned_images[n]
+                        if t_name == n:
+                            continue
+                        raw = raw_images[n]
+                        planned_images[n] = (
+                            n,
+                            raw,
+                            PageOutcome(
+                                n,
+                                n,
+                                "kept",
+                                "page_order_not_preserved",
+                                len(raw),
+                                len(raw),
+                                out.dimensions,
+                            ),
+                        )
+                        if _order_preserved():
+                            break
+                    if not _order_preserved():
+                        return OptimizationResult(
+                            path=source,
+                            mode="write" if write else "preview",
+                            status="skipped",
+                            reason="page_order_not_preserved",
+                            source_sha256=live_snap.source.digest,
+                            target_sha256=None,
+                            bytes_before=bytes_before,
+                            bytes_after=bytes_before,
+                            bytes_saved=0,
+                            savings_percent=0.0,
+                            pages_total=len(reader_order),
+                            pages_converted=0,
+                            pages_kept=len(reader_order),
+                            avg_psnr_db=None,
+                            optimization_status="skipped",
+                        )
+
+                # Second pass: write staged CBZ preserving metadata, non-images, and ZIP comment.
+                with zipfile.ZipFile(temp, "w", allowZip64=True) as dst:
+                    dst.comment = src.comment
+                    for info in infos:
+                        name = info.filename
+                        if name == archive.METADATA:
+                            meta_bytes = src.read(info)
+                            dst.writestr(name, meta_bytes, compress_type=zipfile.ZIP_DEFLATED)
+                            continue
+                        if info.is_dir():
+                            dst.writestr(name, b"")
+                            expected_non_images.append((name, 0, hashlib.sha256(b"").hexdigest()))
+                            continue
+                        if not _is_image_member(name):
+                            raw = src.read(info)
+                            dst.writestr(name, raw, compress_type=zipfile.ZIP_DEFLATED)
+                            expected_non_images.append(
+                                (name, len(raw), hashlib.sha256(raw).hexdigest())
+                            )
+                            continue
+
+                        target_name, out_bytes, outcome = planned_images[name]
+                        compress = (
+                            zipfile.ZIP_STORED
+                            if Path(target_name).suffix.casefold()
+                            in (".jpg", ".jpeg", ".webp", ".png")
+                            else zipfile.ZIP_DEFLATED
+                        )
+                        dst.writestr(target_name, out_bytes, compress_type=compress)
+                        page_outcomes.append(outcome)
+                        if outcome.status == "converted" and outcome.dimensions is not None:
+                            expected_page_dims[target_name] = outcome.dimensions
 
             pages_total = len(page_outcomes)
             pages_converted = sum(1 for p in page_outcomes if p.status == "converted")
@@ -471,6 +749,7 @@ def _run_cbz_optimization(
                     pages_kept=pages_kept,
                     avg_psnr_db=avg_psnr,
                     page_outcomes=tuple(page_outcomes),
+                    optimization_status="skipped",
                 )
 
             # Verify staged archive integrity, metadata, non-image bytes, page count & decodability.
@@ -488,6 +767,10 @@ def _run_cbz_optimization(
             expected_image_order = [p.target_name for p in page_outcomes]
             if staged_images != expected_image_order:
                 raise ValueError("Page order or page count verification failed")
+            expected_reader_order = [planned_images[n][0] for n in reader_order]
+            staged_reader_order = sorted(staged_images, key=_natural_sort_key)
+            if staged_reader_order != expected_reader_order:
+                raise ValueError("Reader-visible page order verification failed")
 
             with zipfile.ZipFile(temp) as verify_zip:
                 for target_name, dims in expected_page_dims.items():
@@ -522,6 +805,7 @@ def _run_cbz_optimization(
                     pages_kept=pages_kept,
                     avg_psnr_db=avg_psnr,
                     page_outcomes=tuple(page_outcomes),
+                    optimization_status="skipped",
                 )
 
             if not write:
@@ -541,6 +825,7 @@ def _run_cbz_optimization(
                     pages_kept=pages_kept,
                     avg_psnr_db=avg_psnr,
                     page_outcomes=tuple(page_outcomes),
+                    optimization_status="completed",
                 )
 
             # Atomic replacement through shared Core archive service.
@@ -570,6 +855,7 @@ def _run_cbz_optimization(
                 avg_psnr_db=avg_psnr,
                 page_outcomes=tuple(page_outcomes),
                 directory_synced=synced,
+                optimization_status="completed",
             )
         finally:
             temp.unlink(missing_ok=True)
@@ -596,6 +882,8 @@ def optimize_archive(
         raise PermissionError("Explicit boolean write authorization required")
     if remove_cbr_source and not write:
         raise PermissionError("Removing CBR source requires write=True")
+    if write and profile.mode == "lossy" and not profile.allow_lossy:
+        raise PermissionError("Lossy optimization writes require explicit allow_lossy=True opt-in")
 
     suffix = path.suffix.casefold()
     if suffix == ".cbr":
@@ -617,26 +905,87 @@ def optimize_archive(
                 pages_converted=0,
                 pages_kept=sum(1 for m in plan.members if _is_image_member(m[0])),
                 avg_psnr_db=None,
+                conversion_status="not_needed",
+                optimization_status="skipped",
             )
         if state_dir is None:
             raise ValueError("State directory is required for CBR conversion and optimization")
+        # Convert CBR -> CBZ first while keeping the CBR original intact until verified.
         conv = cbr.convert_cbr(
             plan,
             root,
             state_dir,
             write=True,
-            remove_source=remove_cbr_source,
+            remove_source=False,
             before_publish=before_publish,
             limits=limits,
         )
-        return _run_cbz_optimization(
-            conv.target,
-            root,
-            state_dir,
-            profile,
-            write=True,
-            before_publish=before_publish,
-            limits=limits,
+        try:
+            opt = _run_cbz_optimization(
+                conv.target,
+                root,
+                state_dir,
+                profile,
+                write=True,
+                before_publish=before_publish,
+                limits=limits,
+            )
+        except Exception as exc:
+            # Conversion left a usable CBZ; keep CBR original and report failure accurately.
+            cbz_size = conv.target.stat().st_size if conv.target.is_file() else 0
+            page_count = sum(1 for m in plan.members if _is_image_member(m[0]))
+            return OptimizationResult(
+                path=conv.target,
+                mode="write",
+                status="failed",
+                reason=f"optimization_failed:{type(exc).__name__}",
+                source_sha256=plan.identity.digest,
+                target_sha256=conv.target_sha256,
+                bytes_before=plan.identity.size,
+                bytes_after=cbz_size,
+                bytes_saved=max(0, plan.identity.size - cbz_size),
+                savings_percent=(
+                    round((max(0, plan.identity.size - cbz_size) / plan.identity.size) * 100.0, 2)
+                    if plan.identity.size > 0
+                    else 0.0
+                ),
+                pages_total=page_count,
+                pages_converted=0,
+                pages_kept=page_count,
+                avg_psnr_db=None,
+                directory_synced=conv.directory_synced,
+                conversion_status="converted",
+                optimization_status="failed",
+                converted_path=conv.target,
+                cbr_source_removed=False,
+            )
+
+        cbr_removed = False
+        removal_error: str | None = None
+        if remove_cbr_source:
+            try:
+                live_id = archive._identity(plan.source)
+                if live_id != plan.identity:
+                    removal_error = "cbr_source_changed_before_removal"
+                else:
+                    plan.source.unlink()
+                    cbr_removed = True
+            except OSError:
+                removal_error = "cbr_source_removal_failed"
+
+        final_reason = removal_error or opt.reason
+        final_target_sha = opt.target_sha256 or conv.target_sha256
+        return replace(
+            opt,
+            reason=final_reason,
+            target_sha256=final_target_sha,
+            directory_synced=(
+                opt.directory_synced if opt.directory_synced is not None else conv.directory_synced
+            ),
+            conversion_status="converted",
+            optimization_status=opt.status,
+            converted_path=conv.target,
+            cbr_source_removed=cbr_removed,
         )
 
     return _run_cbz_optimization(
@@ -709,7 +1058,9 @@ def benchmark_archive(
     """Dry-run benchmark across profiles; never mutates the archive."""
     entries: list[BenchmarkEntry] = []
     for name, prof in profiles or default_benchmark_profiles():
+        t0 = time.perf_counter()
         res = optimize_archive(path, root, prof, write=False, limits=limits)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         entries.append(
             BenchmarkEntry(
                 name=name,
@@ -722,6 +1073,7 @@ def benchmark_archive(
                 savings_percent=res.savings_percent,
                 pages_converted=res.pages_converted,
                 avg_psnr_db=res.avg_psnr_db,
+                elapsed_ms=elapsed_ms,
             )
         )
     return entries
