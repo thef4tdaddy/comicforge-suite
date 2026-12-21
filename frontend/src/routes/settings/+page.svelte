@@ -850,7 +850,7 @@
         <select bind:value={data.settings.retention.interval_seconds}>
           {#if data.settings.retention.interval_seconds % 86400 !== 0}
             <option value={data.settings.retention.interval_seconds}>
-              Custom ({(data.settings.retention.interval_seconds / 86400).toLocaleString(undefined, { maximumSignificantDigits: 4 })} days)
+              Keep current custom interval
             </option>
           {/if}
           {#each [1, 2, 3, 4, 5, 6, 7] as days (days)}
