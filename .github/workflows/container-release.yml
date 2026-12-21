@@ -1,0 +1,94 @@
+name: Publish container release
+
+on:
+  release:
+    types:
+      - published
+
+permissions:
+  contents: read
+
+# Serialize stable channel writes across releases so concurrent releases cannot race on latest.
+concurrency:
+  group: container-release
+  cancel-in-progress: false
+
+jobs:
+  backend-checks:
+    uses: ./.github/workflows/backend.yml
+
+  frontend-checks:
+    uses: ./.github/workflows/frontend.yml
+
+  publish:
+    needs:
+      - backend-checks
+      - frontend-checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Select Git object format
+        shell: bash
+        run: |
+          if [[ ${#GITHUB_SHA} == 64 ]]; then
+            echo 'GIT_DEFAULT_HASH=sha256' >> "$GITHUB_ENV"
+          fi
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      - name: Verify checked out commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+      - name: Verify version and stable-branch ancestry
+        id: release
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          python .github/scripts/container_release_tags.py "$RELEASE_TAG" "$COMMIT" "$PRERELEASE" "$GITHUB_OUTPUT"
+          git fetch origin main --no-tags
+          if ! git merge-base --is-ancestor "$COMMIT" FETCH_HEAD; then
+            echo "Release commit is not reachable from main; refusing publication." >&2
+            exit 1
+          fi
+      - name: Build, verify, scan, and smoke-test both architectures
+        id: validate
+        uses: ./.github/actions/validate-container
+        with:
+          build-args: |
+            COMICFORGE_DEFAULT_LOG_LEVEL=INFO
+            COMICFORGE_BUILD_REVISION=${{ github.sha }}
+            COMICFORGE_BUILD_CHANNEL=release
+      - name: Log in to GHCR
+        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish exact tested digest (immutable version/commit tags first, then eligible stable tags)
+        env:
+          EXPECTED_DIGEST: ${{ steps.validate.outputs.digest }}
+          OCI_DIR: ${{ steps.validate.outputs.oci_dir }}
+          IMMUTABLE_DOCKER_TAGS: ${{ steps.release.outputs.immutable_docker_tags }}
+          MUTABLE_DOCKER_TAGS: ${{ steps.release.outputs.mutable_docker_tags }}
+        run: |
+          args=(
+            --oci-dir "$OCI_DIR"
+            --expected-digest "$EXPECTED_DIGEST"
+          )
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            args+=(--immutable-tag "$tag")
+          done <<< "$IMMUTABLE_DOCKER_TAGS"
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            args+=(--mutable-tag "$tag")
+          done <<< "$MUTABLE_DOCKER_TAGS"
+          python .github/scripts/publish_oci_tags.py "${args[@]}"

@@ -1,0 +1,715 @@
+<script lang="ts">
+  import AdminSignIn from '../../lib/AdminSignIn.svelte';
+  import { accountRequest } from '../../lib/session';
+  import { onDestroy } from 'svelte';
+  import {
+    clearAdminToken,
+    dashboardPollIntervalMs,
+    getAuthGeneration,
+  } from '../../lib/auth';
+  import {
+    OpsRequestError,
+    formatTimestamp,
+    sessionOpsRequest as opsRequest,
+    type DashboardData,
+    type OpsDelivery,
+    type OpsJob,
+    type RetentionReport,
+  } from '../../lib/ops';
+
+  let signedIn = $state(false);
+  let dashboard = $state<DashboardData | null>(null);
+  let jobs = $state<OpsJob[]>([]);
+  let deliveries = $state<OpsDelivery[]>([]);
+  let selectedDeliveries = $state<string[]>([]);
+  const dismissible = $derived(
+    deliveries.filter(
+      (delivery) =>
+        delivery.dismissed_at == null &&
+        (delivery.state === 'failed' || delivery.state === 'review'),
+    ),
+  );
+  const selectedDismissible = $derived(
+    dismissible
+      .filter((delivery) => selectedDeliveries.includes(delivery.id))
+      .map((delivery) => delivery.id),
+  );
+
+  async function dismissSelected() {
+    if (!selectedDismissible.length || busy) return;
+    busy = true;
+    try {
+      const result = await opsRequest<{ dismissed: number }>(
+        '/deliveries/dismiss',
+        'POST',
+        selectedDismissible,
+      );
+      selectedDeliveries = [];
+      await fetchOperations(true);
+      notice = result.dismissed
+        ? `Dismissed ${result.dismissed} delivery requests.`
+        : 'No selected delivery requests are still eligible for dismissal.';
+    } catch {
+      notice = 'Could not dismiss selected deliveries.';
+    } finally {
+      busy = false;
+    }
+  }
+  let retention = $state<RetentionReport | null>(null);
+  let reportJson = $state('');
+  let filterLibrary = $state('');
+  let filterStatus = $state('');
+  let search = $state('');
+  let busy = $state(false);
+  let notice = $state('');
+  let pendingRollbackId = $state<string | null>(null);
+  let pollTimer: ReturnType<typeof setTimeout> | null = null;
+  let destroyed = false;
+
+  function stopPolling() {
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function schedulePoll() {
+    stopPolling();
+    if (destroyed || !signedIn || !dashboard) return;
+    const delay = dashboardPollIntervalMs(dashboard.lifecycle.last_status);
+    pollTimer = setTimeout(() => {
+      void fetchOperations(true);
+    }, delay);
+  }
+
+  const monitorPaths = [
+    {
+      label: 'Readiness & scheduler (recommended for Uptime Kuma)',
+      path: '/api/health/ready',
+    },
+    {
+      label: 'Process liveness (Docker HEALTHCHECK)',
+      path: '/api/health/live',
+    },
+    { label: 'Legacy health summary', path: '/api/health' },
+  ];
+
+  async function copyMonitorUrl(path: string) {
+    const full =
+      typeof window !== 'undefined' ? window.location.origin + path : path;
+    try {
+      await navigator.clipboard.writeText(full);
+      notice = `Copied ${path} monitor URL.`;
+    } catch {
+      notice = `Monitor URL: ${full}`;
+    }
+  }
+
+  async function fetchOperations(silent = false) {
+    if (!signedIn) return;
+    const reqGen = getAuthGeneration();
+    if (!silent) {
+      busy = true;
+      notice = '';
+    }
+    try {
+      const parts: string[] = [];
+      if (filterLibrary)
+        parts.push('library_id=' + encodeURIComponent(filterLibrary));
+      if (filterStatus)
+        parts.push('status=' + encodeURIComponent(filterStatus));
+      if (search.trim())
+        parts.push('search=' + encodeURIComponent(search.trim()));
+      const query = parts.length ? `?${parts.join('&')}` : '';
+
+      const [dash, jobRes, delRes, retRes] = await Promise.all([
+        opsRequest<DashboardData>('/dashboard'),
+        opsRequest<{ jobs: OpsJob[] }>('/jobs' + query),
+        opsRequest<{ deliveries: OpsDelivery[] }>('/deliveries'),
+        opsRequest<RetentionReport>('/retention'),
+      ]);
+      if (destroyed || reqGen !== getAuthGeneration() || !signedIn) {
+        return;
+      }
+      dashboard = dash;
+      jobs = jobRes.jobs;
+      deliveries = delRes.deliveries;
+      retention = retRes;
+      schedulePoll();
+    } catch (error) {
+      if (destroyed || reqGen !== getAuthGeneration() || !signedIn) {
+        return;
+      }
+      if (error instanceof OpsRequestError && error.status === 401) {
+        stopPolling();
+        signedIn = false;
+        dashboard = null;
+        jobs = [];
+        deliveries = [];
+        retention = null;
+        notice = 'Your session expired. Sign in again.';
+        return;
+      }
+      if (!silent) {
+        dashboard = null;
+        notice = 'Could not load operations. Check your session and backend.';
+      } else {
+        schedulePoll();
+      }
+    } finally {
+      if (!silent && !destroyed) {
+        busy = false;
+      }
+    }
+  }
+
+  async function refreshAll() {
+    await fetchOperations(false);
+  }
+
+  onDestroy(() => {
+    destroyed = true;
+    stopPolling();
+  });
+
+  async function cancelJob(id: string) {
+    busy = true;
+    try {
+      await opsRequest(`/jobs/${id}/cancel`, 'POST');
+      notice = 'Job cancellation requested.';
+      await refreshAll();
+    } catch {
+      notice = 'Could not cancel job.';
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function acknowledgeJob(id: string) {
+    busy = true;
+    try {
+      await opsRequest(`/jobs/${id}/acknowledge`, 'POST');
+      notice = 'Review item acknowledged (marked failed, not replayed).';
+      await refreshAll();
+    } catch {
+      notice = 'Could not acknowledge review item.';
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function retryJob(id: string) {
+    busy = true;
+    try {
+      await opsRequest(`/jobs/${id}/retry`, 'POST');
+      await fetchOperations(true);
+      notice = 'Stale job cleared and fresh reconciliation queued.';
+    } catch {
+      notice =
+        'Job cannot be blindly replayed (uncertain publication or ineligible).';
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function confirmRollback(id: string) {
+    busy = true;
+    try {
+      await opsRequest(`/jobs/${id}/rollback?confirm=true`, 'POST');
+      pendingRollbackId = null;
+      await fetchOperations(true);
+      notice =
+        'Metadata-only rollback queued (restores ComicInfo.xml bytes only, not original archive bytes).';
+    } catch {
+      notice =
+        'Metadata rollback rejected (requires write mode and unchanged settled CBZ).';
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function retryDelivery(id: string, rebind = false) {
+    busy = true;
+    try {
+      await opsRequest(
+        `/deliveries/${id}/retry${rebind ? '?rebind=true' : ''}`,
+        'POST',
+      );
+      notice = 'External delivery queued for retry.';
+      await refreshAll();
+    } catch {
+      notice = 'Could not retry external delivery.';
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function exportReport() {
+    busy = true;
+    try {
+      const data = await opsRequest<Record<string, unknown>>('/report');
+      reportJson = JSON.stringify(data, null, 2);
+      notice = 'Operational report exported (sanitized, no credentials).';
+    } catch {
+      notice = 'Could not export operational report.';
+    } finally {
+      busy = false;
+    }
+  }
+  async function lock() {
+    try {
+      await accountRequest('/logout', 'POST');
+    } catch {
+      notice = 'Could not sign out. Try again.';
+      return;
+    }
+    stopPolling();
+    clearAdminToken();
+    signedIn = false;
+    dashboard = null;
+    jobs = [];
+    deliveries = [];
+    retention = null;
+    reportJson = '';
+    notice = '';
+  }
+</script>
+
+<svelte:head><title>Diagnostics · ComicForge</title></svelte:head>
+
+{#if dashboard}
+  <nav class="actions section-nav" aria-label="Diagnostics sections">
+    <a class="section-link" href="#jobs-title">Jobs &amp; review</a>
+    <a class="section-link" href="#del-title">Deliveries</a>
+    <a class="section-link" href="#rep-title">Reports</a>
+    <button disabled={busy} onclick={refreshAll}>Refresh</button>
+    <button onclick={lock}>Sign out</button>
+  </nav>
+{/if}
+
+{#if !dashboard}
+  <section class="surface" aria-label="Administrator sign-in">
+    <AdminSignIn
+      onSignedIn={() => {
+        signedIn = true;
+        void refreshAll();
+      }}
+    />
+  </section>
+{:else}
+  <section class="surface" aria-labelledby="jobs-title">
+    <h2 id="jobs-title">Jobs &amp; review queue</h2>
+    <div class="filters">
+      <label>
+        Library
+        <input bind:value={filterLibrary} placeholder="All libraries" />
+      </label>
+      <label>
+        Status
+        <select bind:value={filterStatus}>
+          <option value="">All</option>
+          <option value="review">Review</option>
+          <option value="failed">Failed</option>
+          <option value="queued">Queued</option>
+          <option value="running">Running</option>
+          <option value="completed">Completed</option>
+          <option value="cancelled">Cancelled</option>
+        </select>
+      </label>
+      <label>
+        Search
+        <input bind:value={search} placeholder="Filename or job kind" />
+      </label>
+      <button disabled={busy} onclick={refreshAll}>Apply filters</button>
+    </div>
+    {#if jobs.length === 0}
+      <p>No jobs match the current filter.</p>
+    {:else}
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Library / File</th>
+              <th>Kind / Mode</th>
+              <th>Status</th>
+              <th>Error / Outcome</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each jobs as job (job.id)}
+              <tr>
+                <td><code>{job.library_id}/{job.relative_path}</code></td>
+                <td>
+                  {job.kind} ({job.mode}{#if job.settings_revision != null}, rev {job.settings_revision}{/if})
+                </td>
+                <td><strong>{job.status}</strong></td>
+                <td>
+                  {job.error ??
+                    (job.result?.action ? String(job.result.action) : '—')}
+                  {#if job.result?.backup_sha256}
+                    <br /><small>
+                      backup: {String(job.result.backup_sha256).slice(0, 12)}
+                    </small>
+                  {/if}
+                </td>
+                <td class="actions">
+                  {#if job.status === 'queued' || job.status === 'running'}
+                    <button disabled={busy} onclick={() => cancelJob(job.id)}>
+                      Cancel
+                    </button>
+                  {/if}
+                  {#if job.retry_eligible}
+                    <button disabled={busy} onclick={() => retryJob(job.id)}>
+                      Retry / Reconcile
+                    </button>
+                  {/if}
+                  {#if job.status === 'review'}
+                    <button
+                      disabled={busy}
+                      onclick={() => acknowledgeJob(job.id)}
+                    >
+                      Acknowledge (mark failed)
+                    </button>
+                  {/if}
+                  {#if job.rollback_eligible}
+                    {#if pendingRollbackId === job.id}
+                      <div class="rollback-details">
+                        <strong>Review metadata rollback</strong>
+                        <p>
+                          Restores ComicInfo.xml only. It cannot restore the
+                          original archive bytes or removed CBR files.
+                        </p>
+                        <dl>
+                          <dt>Source</dt>
+                          <dd>{job.library_id}/{job.relative_path}</dd>
+                          <dt>Write settings revision</dt>
+                          <dd>{job.settings_revision ?? 'Unavailable'}</dd>
+                          <dt>Changed fields</dt>
+                          <dd>
+                            {Array.isArray(job.result?.changed_fields)
+                              ? job.result.changed_fields.join(', ')
+                              : 'Unavailable for this write'}
+                          </dd>
+                          <dt>Expected archive SHA-256</dt>
+                          <dd>
+                            <code>
+                              {String(job.result?.sha256 ?? 'Unavailable')}
+                            </code>
+                          </dd>
+                          <dt>Metadata backup</dt>
+                          <dd>
+                            {String(job.result?.backup ?? 'Unavailable')}
+                          </dd>
+                          <dt>Backup SHA-256</dt>
+                          <dd>
+                            <code>
+                              {String(
+                                job.result?.backup_sha256 ?? 'Unavailable',
+                              )}
+                            </code>
+                          </dd>
+                        </dl>
+                      </div>
+                      <button
+                        class="primary"
+                        disabled={busy}
+                        onclick={() => confirmRollback(job.id)}
+                      >
+                        Confirm metadata-only rollback
+                      </button>
+                      <button
+                        disabled={busy}
+                        onclick={() => (pendingRollbackId = null)}
+                      >
+                        Cancel
+                      </button>
+                    {:else}
+                      <button
+                        disabled={busy}
+                        onclick={() => (pendingRollbackId = job.id)}
+                      >
+                        Rollback metadata
+                      </button>
+                    {/if}
+                  {/if}
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    {/if}
+  </section>
+
+  <section class="surface" aria-labelledby="del-title">
+    <h2 id="del-title">External refreshes &amp; scans</h2>
+    <p>
+      An <code>accepted</code> status means the remote API accepted the request; import
+      completion is not confirmed by HTTP acceptance.
+    </p>
+    {#if dismissible.length > 0}
+      <div class="actions">
+        <button
+          disabled={busy}
+          onclick={() =>
+            (selectedDeliveries = dismissible.map((delivery) => delivery.id))}
+        >
+          Select all failed and review requests
+        </button>
+        <button
+          disabled={busy || !selectedDismissible.length}
+          onclick={dismissSelected}
+        >
+          Dismiss selected ({selectedDismissible.length})
+        </button>
+      </div>
+      <p>
+        Dismissed requests stay in history and are excluded from active delivery
+        warnings.
+      </p>
+    {/if}
+    {#if deliveries.length === 0}
+      <p>No external refresh or scan deliveries recorded.</p>
+    {:else}
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Adapter</th>
+              <th>Target</th>
+              <th>State</th>
+              <th>Attempts</th>
+              <th>Error</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each deliveries as del (del.id)}
+              <tr>
+                <td>{del.adapter}</td>
+                <td><code>{del.library_id}:{del.target_key}</code></td>
+                <td>
+                  <strong>
+                    {del.dismissed_at == null ? del.state : 'dismissed'}
+                  </strong>
+                  {#if del.dismissed_at != null}<br /><small>
+                      {formatTimestamp(del.dismissed_at)}
+                    </small>{/if}
+                </td>
+                <td>{del.attempts}/{del.max_attempts}</td>
+                <td>{del.last_error ?? '—'}</td>
+                <td class="actions">
+                  {#if del.dismissed_at == null && (del.state === 'failed' || del.state === 'review')}
+                    <label class="delivery-select">
+                      <input
+                        type="checkbox"
+                        disabled={busy}
+                        bind:group={selectedDeliveries}
+                        value={del.id}
+                      />
+                      <span>
+                        Select<span class="delivery-target">
+                          {del.target_key}
+                        </span>
+                      </span>
+                    </label>
+                    <button
+                      disabled={busy}
+                      onclick={() => retryDelivery(del.id, false)}
+                    >
+                      Retry
+                    </button>
+                    {#if del.state === 'review'}
+                      <button
+                        disabled={busy}
+                        onclick={() => retryDelivery(del.id, true)}
+                      >
+                        Rebind &amp; retry
+                      </button>
+                    {/if}
+                  {/if}
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    {/if}
+  </section>
+
+  {#if retention}
+    <section class="surface" aria-labelledby="ret-title">
+      <h2 id="ret-title">Retention status</h2>
+      <p>
+        Mode: <strong>{retention.mode}</strong> · Minimum age:
+        {retention.minimum_age_days} days · History records:
+        {retention.history_records}
+      </p>
+      {#if retention.candidates.length === 0}
+        <p>No active retention candidates.</p>
+      {:else}
+        <ul>
+          {#each retention.candidates as item (item.candidate_key)}
+            <li>
+              <code>{item.library_id}/{item.relative_path}</code> —
+              <strong>{item.status}</strong> (due {formatTimestamp(
+                item.due_at,
+              )})
+              {#if item.reason}· {item.reason}{/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </section>
+  {/if}
+
+  <section class="surface" aria-labelledby="rep-title">
+    <div class="row-between">
+      <h2 id="rep-title">Sanitized JSON report</h2>
+      <button disabled={busy} onclick={exportReport}>Export report</button>
+    </div>
+    {#if reportJson}
+      <textarea rows="10" readonly value={reportJson}></textarea>
+    {/if}
+  </section>
+
+  <section class="surface" aria-labelledby="mon-title">
+    <h2 id="mon-title">Monitoring endpoints (Uptime Kuma)</h2>
+    <p>
+      Public, unauthenticated endpoints that expose no credentials, paths, or
+      library details. Point Uptime Kuma at <code>/api/health/ready</code>
+      (HTTP 200 when ready, HTTP 503 when unhealthy or stalled).
+    </p>
+    <ul>
+      {#each monitorPaths as item (item.path)}
+        <li class="monitor-row">
+          <span>{item.label}: <code>{item.path}</code></span>
+          <button onclick={() => copyMonitorUrl(item.path)}>Copy URL</button>
+        </li>
+      {/each}
+    </ul>
+  </section>
+{/if}
+
+<p role="status">{notice}</p>
+
+<style>
+  section {
+    margin: 1rem 0;
+  }
+  h2 {
+    margin-top: 0;
+  }
+  .row-between {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+  }
+  .filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    align-items: flex-end;
+    margin-bottom: 1rem;
+  }
+  label {
+    display: grid;
+    gap: 0.35rem;
+  }
+  input,
+  select,
+  textarea {
+    box-sizing: border-box;
+    background: #101222;
+    border: 1px solid #555978;
+    padding: 0.55rem;
+    border-radius: 0.4rem;
+    color: inherit;
+    font: inherit;
+  }
+  textarea {
+    width: 100%;
+    margin-top: 0.75rem;
+  }
+  button {
+    font: inherit;
+    color: inherit;
+    border: 1px solid #555978;
+    border-radius: 0.4rem;
+    background: #292d49;
+    padding: 0.55rem 0.85rem;
+    cursor: pointer;
+  }
+  button.primary {
+    background: #ffd477;
+    color: #101222;
+    font-weight: 700;
+  }
+  button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+  }
+  .section-link,
+  .section-link:visited {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.55rem 0.85rem;
+    border: 1px solid #555978;
+    border-radius: 0.4rem;
+    background: #292d49;
+    color: #f7f3eb;
+    font: inherit;
+    font-weight: 600;
+    text-decoration: none;
+  }
+  .section-link:hover {
+    border-color: #ffd477;
+    background: #33385a;
+    color: #ffedcb;
+  }
+  .section-link:focus-visible {
+    border-color: #ffd477;
+    outline: 2px solid #ffd477;
+    outline-offset: 2px;
+  }
+  .rollback-details {
+    flex-basis: 100%;
+    overflow-wrap: anywhere;
+    min-width: 12rem;
+  }
+  .delivery-select {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+  }
+  .delivery-target {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .table-wrap {
+    overflow-x: auto;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.9rem;
+  }
+  th,
+  td {
+    text-align: left;
+    padding: 0.5rem 0.6rem;
+    border-bottom: 1px solid #2d3048;
+  }
+</style>

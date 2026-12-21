@@ -1,0 +1,9 @@
+# Collect coverage without enforcing thresholds while ComicForge establishes its first baseline.
+coverage:
+  status:
+    project:
+      default:
+        informational: true
+    patch:
+      default:
+        informational: true
