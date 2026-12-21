@@ -428,6 +428,7 @@ def test_in_batch_archive_activity_exposed_in_ops_dashboard_without_paths_or_hea
     api = TestClient(app)
     lifecycle = app.state.get_lifecycle()
     lifecycle._monotonic = lambda: mono_now[0]
+    monkeypatch.setattr(lifecycle, "_max_jobs_per_cycle", 7)
     _configure(lifecycle.settings, root, settle_seconds=0)
     lifecycle.jobs.scan_library("comics", settle=0, inspect=False)
     headers = {"Authorization": f"Bearer {admin_token(state)}"}
