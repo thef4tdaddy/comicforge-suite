@@ -418,10 +418,12 @@ class KavitaClient:
                         return True
         return False
 
-    def paged(self, route: str, body: dict[str, Any] | None = None) -> list[Any]:
+    def paged(
+        self, route: str, body: dict[str, Any] | None = None, *, max_pages: int = 10000
+    ) -> list[Any]:
         results: list[Any] = []
         seen: set[str] = set()
-        for page in range(1, 10001):
+        for page in range(1, max_pages + 1):
             separator = "&" if "?" in route else "?"
             batch, headers = self._request(
                 f"{route}{separator}pageNumber={page}&pageSize=100", body
@@ -449,56 +451,65 @@ class KavitaClient:
                     return results
         raise KavitaError("Pagination limit reached; operation blocked")
 
+    def reading_lists(self) -> list[dict[str, Any]]:
+        result = []
+        for item in self.paged("ReadingList/lists?includePromoted=false", {}, max_pages=5):
+            if (
+                not isinstance(item, dict)
+                or type(item.get("id")) is not int
+                or item["id"] <= 0
+                or not isinstance(item.get("title"), str)
+            ):
+                raise KavitaError("Invalid reading list")
+            result.append({"id": item["id"], "title": item["title"][:200]})
+        return result
+
+    def verify_keep_list(self, list_id: int) -> dict[str, Any]:
+        info, chapter_ids = self._keep_list(list_id)
+        title = info.get("title")
+        if not isinstance(title, str) or not title.strip():
+            raise KavitaError("Invalid Keep list title")
+        return {"id": list_id, "title": title[:200], "protected_chapters": len(chapter_ids)}
+
     def keep(self, list_id: int) -> set[int]:
-        info, _ = self._request(f"ReadingList?readingListId={list_id}")
-        if not isinstance(info, dict) or info.get("id") != list_id:
+        return self._keep_list(list_id)[1]
+
+    def _keep_list(self, list_id: int) -> tuple[dict[str, Any], set[int]]:
+        if isinstance(list_id, bool):
+            raise ValueError("Keep list ID must be a positive integer")
+        validated_id = int(list_id)
+        if validated_id < 1:
+            raise ValueError("Keep list ID must be a positive integer")
+        query = urllib.parse.urlencode({"readingListId": validated_id})
+        info, _ = self._request(f"ReadingList?{query}")
+        if not isinstance(info, dict) or info.get("id") != validated_id:
             raise KavitaError("Keep list unavailable")
-        items, _ = self._request(f"ReadingList/items?readingListId={list_id}")
+        items, _ = self._request(f"ReadingList/items?{query}")
         if not isinstance(items, list):
             raise KavitaError("Invalid Keep list")
         try:
-            return {int(item["chapterId"]) for item in items}
+            return info, {int(item["chapterId"]) for item in items}
         except (KeyError, TypeError, ValueError):
             raise KavitaError("Invalid Keep list") from None
 
-    def reading_lists(self) -> list[dict[str, Any]]:
-        """Return read-only Kavita reading list metadata without modifying lists or progress."""
-        data = self.paged("ReadingList/lists", {"includePromoted": True})
-        result: list[dict[str, Any]] = []
-        for item in data:
-            if not isinstance(item, dict):
-                continue
-            list_id = item.get("id")
-            if type(list_id) is not int or list_id <= 0:
-                continue
-            title = item.get("title")
-            result.append(
-                {
-                    "id": list_id,
-                    "title": str(title).strip()
-                    if isinstance(title, str) and title.strip()
-                    else f"Reading list {list_id}",
-                    "promoted": bool(item.get("promoted", False)),
-                }
-            )
-        return result
-
     def reading_list_items(self, list_id: int) -> dict[str, Any]:
         """Fetch one Kavita reading list and its ordered items read-only."""
-        if type(list_id) is not int or list_id <= 0:
+        if isinstance(list_id, bool) or type(list_id) is not int or list_id <= 0:
             raise ValueError("Kavita reading list ID must be a positive integer")
-        info, _ = self._request(f"ReadingList?readingListId={list_id}")
-        if not isinstance(info, dict) or info.get("id") != list_id:
+        validated_id = int(list_id)
+        query = urllib.parse.urlencode({"readingListId": validated_id})
+        info, _ = self._request(f"ReadingList?{query}")
+        if not isinstance(info, dict) or info.get("id") != validated_id:
             raise KavitaError("Reading list unavailable")
-        items, _ = self._request(f"ReadingList/items?readingListId={list_id}")
+        items, _ = self._request(f"ReadingList/items?{query}")
         if not isinstance(items, list):
             raise KavitaError("Invalid reading list items")
         title = info.get("title")
         return {
-            "id": list_id,
+            "id": validated_id,
             "title": str(title).strip()
             if isinstance(title, str) and title.strip()
-            else f"Reading list {list_id}",
+            else f"Reading list {validated_id}",
             "items": [item for item in items if isinstance(item, dict)],
         }
 

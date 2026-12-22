@@ -77,7 +77,7 @@ export type OptimizeBatch = {
 export type OptimizeReadingList = {
   id: number;
   title: string;
-  promoted: boolean;
+  promoted?: boolean;
 };
 
 export function defaultOptimizeProfile(): OptimizeProfile {

@@ -4,10 +4,17 @@
 
   import { resolve } from '$app/paths';
   import { onDestroy, onMount } from 'svelte';
+  import suiteBanner from '../../../assets/branding/banner.svg';
+  import forgeCoreIcon from '../../../assets/branding/icons/forgecore.svg';
+  import forgeOptimizeIcon from '../../../assets/branding/icons/forgeoptimize.svg';
+  import forgeSyncIcon from '../../../assets/branding/icons/forgesync.svg';
   import forgeTagIcon from '../../../assets/branding/icons/forgetag.svg';
   import forgeAuditIcon from '../../../assets/branding/icons/forgeaudit.svg';
 
   const moduleBrand: Record<string, { label: string; icon: string }> = {
+    forgecore: { label: 'ForgeCore', icon: forgeCoreIcon },
+    forgeoptimize: { label: 'ForgeOptimize', icon: forgeOptimizeIcon },
+    forgesync: { label: 'ForgeSync', icon: forgeSyncIcon },
     forgetag: { label: 'ForgeTag', icon: forgeTagIcon },
     forgeaudit: { label: 'ForgeAudit', icon: forgeAuditIcon },
   };
@@ -29,6 +36,7 @@
     formatCyclePhase,
     formatLatestJob,
     formatTimestamp,
+    retentionCountdown,
     sessionOpsRequest as opsRequest,
     type DashboardData,
   } from '../lib/ops';
@@ -51,6 +59,13 @@
         failed: counts.failed + adapter.failed,
       }),
       { pending: 0, review: 0, failed: 0 },
+    ),
+  );
+  const nextRetention = $derived(
+    dashboard?.retention?.candidates?.find(
+      (candidate) =>
+        candidate.status === 'countdown' ||
+        candidate.status === 'eligible_preview',
     ),
   );
   const archiveActivity = $derived(
@@ -305,6 +320,13 @@
 
   {#if !dashboard}
     <section class="panel surface" aria-label="Administrator sign-in">
+      <img
+        class="signin-banner"
+        src={suiteBanner}
+        alt="ComicForge"
+        width="1280"
+        height="360"
+      />
       <AdminSignIn
         onSignedIn={() => {
           signedIn = true;
@@ -337,7 +359,7 @@
       </section>
     {/if}
 
-    <div class="grid">
+    <div class="grid overview">
       <section class="panel surface" aria-labelledby="scheduler-heading">
         <div class="panel-header">
           <div>
@@ -378,17 +400,17 @@
               {formatTimestamp(dashboard.lifecycle.last_failed_at ?? null)}
             </dd>
           </div>
-          <div>
-            <dt>Auto-refresh</dt>
-            <dd>
-              Every
-              {dashboardPollIntervalMs(dashboard.lifecycle.last_status) / 1000}s
-            </dd>
-          </div>
         </dl>
 
         {#if dashboard.lifecycle.cycle_progress && dashboard.lifecycle.cycle_progress.phase !== 'idle'}
           <div class="progress-box">
+            {#if dashboard.lifecycle.cycle_progress.phase === 'archive_planning' && dashboard.lifecycle.cycle_progress.volumes_total > 0 && dashboard.lifecycle.cycle_progress.volumes_processed <= dashboard.lifecycle.cycle_progress.volumes_total}
+              <progress
+                aria-label="Archive planning progress"
+                value={dashboard.lifecycle.cycle_progress.volumes_processed}
+                max={dashboard.lifecycle.cycle_progress.volumes_total}
+              ></progress>
+            {/if}
             <p class="progress-line">
               {formatCyclePhase(dashboard.lifecycle.cycle_progress.phase)}:
               <strong>
@@ -421,19 +443,16 @@
 
         {#if dashboard.lifecycle.last_failed_error || dashboard.lifecycle.last_error}
           <p class="error-box" role="alert">
-            Last failure reason:
-            <code>
-              {dashboard.lifecycle.last_failed_error ??
-                dashboard.lifecycle.last_error}
-            </code>
+            A cycle reported a failure.
+            <a href={resolve('/operations')}> View runtime details </a>
           </p>
         {/if}
       </section>
 
       <section class="panel surface" aria-labelledby="queue-heading">
         <p class="eyebrow">QUEUE &amp; DELIVERIES</p>
-        <h2 id="queue-heading">Job totals</h2>
-        <dl class="metrics">
+        <h2 id="queue-heading">Work queue</h2>
+        <dl class="metrics queue-metrics">
           <div>
             <dt>Queued</dt>
             <dd>{dashboard.queue_counts.queued ?? 0}</dd>
@@ -442,11 +461,19 @@
             <dt>Running</dt>
             <dd>{dashboard.queue_counts.running ?? 0}</dd>
           </div>
-          <div>
+          <div
+            class={{
+              'needs-attention': (dashboard.queue_counts.review ?? 0) > 0,
+            }}
+          >
             <dt>Review</dt>
             <dd>{dashboard.queue_counts.review ?? 0}</dd>
           </div>
-          <div>
+          <div
+            class={{
+              'needs-attention': (dashboard.queue_counts.failed ?? 0) > 0,
+            }}
+          >
             <dt>Failed</dt>
             <dd>{dashboard.queue_counts.failed ?? 0}</dd>
           </div>
@@ -458,11 +485,11 @@
             <dt>Pending deliveries</dt>
             <dd>{deliveryCounts.pending}</dd>
           </div>
-          <div>
+          <div class={{ 'needs-attention': deliveryCounts.review > 0 }}>
             <dt>Deliveries in review</dt>
             <dd>{deliveryCounts.review}</dd>
           </div>
-          <div>
+          <div class={{ 'needs-attention': deliveryCounts.failed > 0 }}>
             <dt>Failed deliveries</dt>
             <dd>{deliveryCounts.failed}</dd>
           </div>
@@ -475,10 +502,78 @@
       </section>
     </div>
 
+    <section class="panel surface" aria-labelledby="retention-summary">
+      <div class="panel-header">
+        <div>
+          <h2 id="retention-summary">Retention</h2>
+          <p class="muted">
+            {dashboard.retention_mode === 'off'
+              ? 'Off'
+              : dashboard.retention_mode === 'preview'
+                ? 'Preview only'
+                : 'Cleanup enabled'}
+            {#if dashboard.retention_mode !== 'off' && nextRetention}
+              · {retentionCountdown(nextRetention.due_at)}{/if}
+          </p>
+        </div>
+        <a class="action-link" href={resolve('/operations')}>
+          View cleanup queue
+        </a>
+      </div>
+      {#if dashboard.retention_mode !== 'off' && nextRetention}
+        <p class="muted">
+          Earliest recorded eligibility: {formatTimestamp(nextRetention.due_at)}
+        </p>
+      {/if}
+    </section>
+
+    <section class="panel surface" aria-labelledby="activity-heading">
+      <div class="panel-header">
+        <div>
+          <h2 id="activity-heading">Recent jobs</h2>
+        </div>
+        <a class="action-link" href={resolve('/operations')}>
+          View details in Diagnostics
+        </a>
+      </div>
+      {#if latestJobs.length === 0}
+        <p class="status-detail">No jobs recorded yet.</p>
+      {:else}
+        <ul class="activity-list">
+          {#each latestJobs as job (job.id)}
+            <li>
+              <span class="activity-title">{job.title}</span>
+              <span class="activity-meta">
+                <span
+                  class={[
+                    'pill',
+                    {
+                      ok: job.tone === 'ok',
+                      warn: job.tone === 'warn',
+                      err: job.tone === 'err',
+                    },
+                  ]}
+                >
+                  {job.outcome}
+                </span>
+                {#if job.relativeTime}
+                  <time
+                    class="muted activity-time"
+                    title={job.timestampTitle ?? undefined}
+                  >
+                    {job.relativeTime}
+                  </time>
+                {/if}
+              </span>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </section>
+
     <div class="grid">
       <section class="panel surface" aria-labelledby="integrations-heading">
-        <p class="eyebrow">INTEGRATIONS</p>
-        <h2 id="integrations-heading">Configured vs verified</h2>
+        <h2 id="integrations-heading">Integrations</h2>
         <div class="badge-list">
           {#if dashboard.integrations}
             {#each ['kapowarr', 'kavita', 'discord'] as const as svc (svc)}
@@ -528,14 +623,15 @@
       </section>
 
       <section class="panel surface" aria-labelledby="modules-heading">
-        <p class="eyebrow">MODULES</p>
-        <h2 id="modules-heading">Active capabilities</h2>
+        <h2 id="modules-heading">Modules</h2>
         {#if dashboard.modules}
           <div class="badge-list">
             {#each Object.entries(dashboard.modules).filter(([, info]) => info.implemented) as [name, mod] (name)}
               <div class="integration-row">
                 {#if moduleBrand[name]}<img
                     class="module-icon"
+                    width="32"
+                    height="32"
                     src={moduleBrand[name].icon}
                     alt=""
                   />{/if}
@@ -549,67 +645,6 @@
         {/if}
       </section>
     </div>
-
-    {#if Object.keys(dashboard.per_library_totals).length > 0}
-      <section class="panel surface" aria-labelledby="libraries-heading">
-        <h2 id="libraries-heading">Library activity</h2>
-        {#each Object.entries(dashboard.per_library_totals) as [library, counts] (library)}
-          <p class="integration-row">
-            <strong>{library}</strong>
-            {#each Object.entries(counts).filter(([, count]) => count > 0) as [status, count] (status)}
-              <span class="pill">{count} {status.replaceAll('_', ' ')}</span>
-            {:else}
-              <span class="muted">No activity recorded</span>
-            {/each}
-          </p>
-        {/each}
-      </section>
-    {/if}
-
-    <section class="panel surface" aria-labelledby="activity-heading">
-      <div class="panel-header">
-        <div>
-          <p class="eyebrow">RECENT ACTIVITY</p>
-          <h2 id="activity-heading">Latest jobs</h2>
-        </div>
-        <a class="action-link" href={resolve('/operations')}>
-          View details in Diagnostics
-        </a>
-      </div>
-      {#if latestJobs.length === 0}
-        <p class="status-detail">No jobs recorded yet.</p>
-      {:else}
-        <ul class="activity-list">
-          {#each latestJobs as job (job.id)}
-            <li>
-              <span class="activity-title">{job.title}</span>
-              <span class="activity-meta">
-                <span
-                  class={[
-                    'pill',
-                    {
-                      ok: job.tone === 'ok',
-                      warn: job.tone === 'warn',
-                      err: job.tone === 'err',
-                    },
-                  ]}
-                >
-                  {job.outcome}
-                </span>
-                {#if job.relativeTime}
-                  <time
-                    class="muted activity-time"
-                    title={job.timestampTitle ?? undefined}
-                  >
-                    {job.relativeTime}
-                  </time>
-                {/if}
-              </span>
-            </li>
-          {/each}
-        </ul>
-      {/if}
-    </section>
   {/if}
 </div>
 
@@ -620,6 +655,13 @@
     font-weight: 700;
     letter-spacing: 0.14em;
   }
+  .signin-banner {
+    display: block;
+    width: min(100%, 36rem);
+    height: auto;
+    margin-bottom: 1rem;
+  }
+
   .module-icon {
     width: 2rem;
     height: 2rem;
@@ -718,6 +760,10 @@
     font-size: 0.88rem;
   }
 
+  .error-box a {
+    color: inherit;
+  }
+
   .notice {
     margin: 0.75rem 0 0;
     color: #ffd477;
@@ -754,13 +800,13 @@
   .grid {
     display: grid;
     gap: 1.25rem;
-    grid-template-columns: repeat(auto-fit, minmax(21rem, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr));
   }
 
   .metrics {
     display: grid;
     gap: 0.8rem;
-    grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr));
     margin: 1rem 0 0;
   }
 
@@ -855,6 +901,60 @@
     flex-shrink: 0;
     text-align: right;
     white-space: nowrap;
+  }
+
+  .status-banner {
+    background: linear-gradient(115deg, #24243b, #191c31 72%);
+  }
+
+  .panel-header {
+    flex-wrap: wrap;
+  }
+
+  .queue-metrics > div {
+    padding: 0.55rem 0.65rem;
+    border-radius: 0.55rem;
+    background: #14172a;
+  }
+
+  .queue-metrics dd {
+    font-size: 1.2rem;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .queue-metrics .needs-attention {
+    background: rgb(255 212 119 / 10%);
+  }
+
+  .needs-attention :is(dt, dd) {
+    color: #ffd477;
+  }
+
+  .progress-box progress {
+    display: block;
+    width: 100%;
+    height: 0.55rem;
+    margin-bottom: 0.6rem;
+    accent-color: #ffd477;
+  }
+
+  @media (min-width: 58rem) {
+    .overview {
+      grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+    }
+  }
+
+  @media (max-width: 34rem) {
+    .activity-list li {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .activity-meta {
+      align-items: center;
+      flex-flow: row wrap;
+      gap: 0.5rem;
+      white-space: normal;
+    }
   }
 
   .activity-time {
