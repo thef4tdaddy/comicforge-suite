@@ -392,13 +392,6 @@
               {formatTimestamp(dashboard.lifecycle.last_failed_at ?? null)}
             </dd>
           </div>
-          <div>
-            <dt>Auto-refresh</dt>
-            <dd>
-              Every
-              {dashboardPollIntervalMs(dashboard.lifecycle.last_status) / 1000}s
-            </dd>
-          </div>
         </dl>
 
         {#if dashboard.lifecycle.cycle_progress && dashboard.lifecycle.cycle_progress.phase !== 'idle'}
@@ -442,11 +435,10 @@
 
         {#if dashboard.lifecycle.last_failed_error || dashboard.lifecycle.last_error}
           <p class="error-box" role="alert">
-            Last failure reason:
-            <code>
-              {dashboard.lifecycle.last_failed_error ??
-                dashboard.lifecycle.last_error}
-            </code>
+            A cycle reported a failure.
+            <a href={`${resolve('/operations')}#runtime-title`}>
+              View runtime details
+            </a>
           </p>
         {/if}
       </section>
@@ -622,22 +614,6 @@
         {/if}
       </section>
     </div>
-
-    {#if Object.keys(dashboard.per_library_totals).length > 0}
-      <section class="panel surface" aria-labelledby="libraries-heading">
-        <h2 id="libraries-heading">Library activity</h2>
-        {#each Object.entries(dashboard.per_library_totals) as [library, counts] (library)}
-          <p class="integration-row">
-            <strong>{library}</strong>
-            {#each Object.entries(counts).filter(([, count]) => count > 0) as [status, count] (status)}
-              <span class="pill">{count} {status.replaceAll('_', ' ')}</span>
-            {:else}
-              <span class="muted">No activity recorded</span>
-            {/each}
-          </p>
-        {/each}
-      </section>
-    {/if}
   {/if}
 </div>
 
@@ -751,6 +727,10 @@
     background: rgb(255 136 123 / 10%);
     color: #ffc2bb;
     font-size: 0.88rem;
+  }
+
+  .error-box a {
+    color: inherit;
   }
 
   .notice {

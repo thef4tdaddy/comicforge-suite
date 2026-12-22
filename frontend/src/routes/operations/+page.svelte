@@ -279,9 +279,12 @@
 
 {#if dashboard}
   <nav class="actions section-nav" aria-label="Diagnostics sections">
+    <a class="section-link" href="#runtime-title">Runtime</a>
     <a class="section-link" href="#jobs-title">Jobs &amp; review</a>
     <a class="section-link" href="#del-title">Deliveries</a>
+    {#if retention}<a class="section-link" href="#ret-title">Retention</a>{/if}
     <a class="section-link" href="#rep-title">Reports</a>
+    <a class="section-link" href="#mon-title">Monitoring</a>
     <button disabled={busy} onclick={refreshAll}>Refresh</button>
     <button onclick={lock}>Sign out</button>
   </nav>
@@ -297,6 +300,79 @@
     />
   </section>
 {:else}
+  <section class="surface" aria-labelledby="runtime-title">
+    <h2 id="runtime-title">Runtime</h2>
+    <dl class="runtime-metrics">
+      <div>
+        <dt>Scheduler</dt>
+        <dd>
+          {dashboard.lifecycle.stale
+            ? 'Stale'
+            : dashboard.lifecycle.running
+              ? 'Running'
+              : 'Stopped'}
+        </dd>
+      </div>
+      <div>
+        <dt>Cycle status</dt>
+        <dd>{dashboard.lifecycle.last_status}</dd>
+      </div>
+      <div>
+        <dt>Last heartbeat</dt>
+        <dd>{formatTimestamp(dashboard.lifecycle.last_heartbeat)}</dd>
+      </div>
+      <div>
+        <dt>Last cycle started</dt>
+        <dd>{formatTimestamp(dashboard.lifecycle.last_cycle_started)}</dd>
+      </div>
+      <div>
+        <dt>Last cycle completed</dt>
+        <dd>{formatTimestamp(dashboard.lifecycle.last_cycle_completed)}</dd>
+      </div>
+      <div>
+        <dt>Next scheduled cycle</dt>
+        <dd>{formatTimestamp(dashboard.lifecycle.next_cycle_at)}</dd>
+      </div>
+      {#if dashboard.lifecycle.delay_reason}
+        <div>
+          <dt>Schedule reason</dt>
+          <dd><code>{dashboard.lifecycle.delay_reason}</code></dd>
+        </div>
+      {/if}
+      <div>
+        <dt>Refresh interval</dt>
+        <dd>
+          {dashboardPollIntervalMs(dashboard.lifecycle.last_status) / 1000}s
+        </dd>
+      </div>
+    </dl>
+    {#if dashboard.lifecycle.last_failed_error || dashboard.lifecycle.last_error}
+      <p>
+        Last error <code>
+          {dashboard.lifecycle.last_failed_error ??
+            dashboard.lifecycle.last_error}
+        </code>
+      </p>
+    {/if}
+    {#if Object.keys(dashboard.per_library_totals).length > 0}
+      <h3>Library activity</h3>
+      {#each Object.entries(dashboard.per_library_totals) as [library, counts] (library)}
+        <div class="library-runtime-row">
+          <strong>{library}</strong>
+          <span>
+            {#each Object.entries(counts).filter(([, count]) => count > 0) as [status, count] (status)}
+              <span class="library-count">
+                {count}
+                {status.replaceAll('_', ' ')}
+              </span>
+            {:else}
+              No activity recorded
+            {/each}
+          </span>
+        </div>
+      {/each}
+    {/if}
+  </section>
   <section class="surface" aria-labelledby="jobs-title">
     <h2 id="jobs-title">Jobs &amp; review queue</h2>
     <div class="filters">
@@ -600,6 +676,31 @@
   }
   h2 {
     margin-top: 0;
+  }
+  .runtime-metrics {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+    gap: 0.9rem;
+    margin: 0;
+  }
+  .runtime-metrics dt {
+    color: #b6b8cb;
+    font-size: 0.82rem;
+  }
+  .runtime-metrics dd {
+    margin: 0.2rem 0 0;
+    overflow-wrap: anywhere;
+  }
+  .library-runtime-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.6rem;
+    padding-block: 0.4rem;
+  }
+  .library-count {
+    display: inline-block;
+    margin: 0.15rem 0.4rem 0.15rem 0;
   }
   .row-between {
     display: flex;
