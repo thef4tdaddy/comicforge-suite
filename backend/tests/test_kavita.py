@@ -339,3 +339,24 @@ def test_has_series_issue_verifies_tagged_series_and_normalized_issue() -> None:
         assert not client.has_series_issue(
             "Wolverine: Revenge: Red Band [CV-159343]", "6", library_id=1
         )
+
+
+def test_reading_lists_and_keep_verification_use_read_only_calls():
+    pagination = {"Pagination": json.dumps({"totalPages": 1})}
+    with patch.object(
+        KavitaClient,
+        "_request",
+        side_effect=[
+            ([{"id": 8, "title": "Keep", "ignored": "value"}], pagination),
+            ({"id": 8, "title": "Keep"}, {}),
+            ([{"chapterId": 3}, {"chapterId": 3}], {}),
+        ],
+    ) as request:
+        client = KavitaClient("http://kavita:5000", "test-key")
+        assert client.reading_lists() == [{"id": 8, "title": "Keep"}]
+        assert client.verify_keep_list(8) == {"id": 8, "title": "Keep", "protected_chapters": 1}
+        assert request.call_args_list[0].args == (
+            "ReadingList/lists?includePromoted=false&pageNumber=1&pageSize=100",
+            {},
+        )
+        assert request.call_args_list[2].args == ("ReadingList/items?readingListId=8",)

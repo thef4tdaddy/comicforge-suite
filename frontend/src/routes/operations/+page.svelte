@@ -10,6 +10,7 @@
   import {
     OpsRequestError,
     formatTimestamp,
+    retentionCountdown,
     sessionOpsRequest as opsRequest,
     type DashboardData,
     type OpsDelivery,
@@ -629,9 +630,12 @@
           {#each retention.candidates as item (item.candidate_key)}
             <li>
               <code>{item.library_id}/{item.relative_path}</code> —
-              <strong>{item.status}</strong> (due {formatTimestamp(
-                item.due_at,
-              )})
+              <strong>{item.status}</strong>
+              {#if retention.mode !== 'off' && (item.status === 'countdown' || item.status === 'eligible_preview')}
+                · {retentionCountdown(item.due_at)} ({formatTimestamp(
+                  item.due_at,
+                )})
+              {/if}
               {#if item.reason}· {item.reason}{/if}
             </li>
           {/each}

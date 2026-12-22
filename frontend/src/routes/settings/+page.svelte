@@ -105,6 +105,14 @@
     forgelists: 'ForgeLists — Reading orders & CBL (planned)',
     forgesync: 'ForgeSync — Library queries and reading-list exports (planned)',
   };
+  let keepLists = $state<{ id: number; title: string }[]>([]);
+  let verifiedKeep = $state<{
+    id: number;
+    title: string;
+    protected_chapters: number;
+    revision: number;
+  } | null>(null);
+  let keepNotice = $state('');
   let signedIn = $state(false);
   let data = $state<Snapshot | null>(null);
   let savedSettings = $state('');
@@ -461,6 +469,43 @@
         : `Staged confirmed ${label} identity "${data.settings[service].confirmed_identity}". Save settings to apply.`;
   }
 
+  async function readKeepLists(verify: boolean) {
+    if (!data || busy) return;
+    const session = captureSession();
+    const revision = data.revision;
+    const id = data.settings.retention.keep_list_id;
+    if (verify && id === null) return;
+    busy = true;
+    keepNotice = '';
+    verifiedKeep = null;
+    if (!verify) keepLists = [];
+    try {
+      const suffix = verify ? `?list_id=${id}` : '';
+      const res = await request(`/retention/keep-lists${suffix}`);
+      if (!session.current() || data?.revision !== revision) return;
+      if (!res.ok) {
+        keepNotice =
+          res.status === 422
+            ? 'Save an enabled Kavita connection first.'
+            : 'Could not read the list from the saved Kavita connection.';
+        return;
+      }
+      const result = await res.json();
+      if (!session.current() || data?.revision !== revision) return;
+      if (verify) {
+        verifiedKeep = { ...result.verified, revision };
+      } else {
+        keepLists = result.lists;
+        if (!keepLists.length)
+          keepNotice = 'No reading lists found for this Kavita account.';
+      }
+    } catch {
+      if (session.current()) keepNotice = 'Could not reach ComicForge.';
+    } finally {
+      if (session.current()) busy = false;
+    }
+  }
+
   async function testDiscord() {
     const session = captureSession();
     busy = true;
@@ -599,6 +644,9 @@
     clearAdminToken();
     data = null;
     savedSettings = '';
+    keepLists = [];
+    verifiedKeep = null;
+    keepNotice = '';
     signedIn = false;
     revealedWebhookToken = null;
     webhookStatus = null;
@@ -838,26 +886,68 @@
             </select>
           </label>
           <label>
-            Minimum age in days <input
+            Days after reading completion <input
               type="number"
               min="1"
               max="36500"
               bind:value={data.settings.retention.minimum_age_days}
             />
           </label>
-          <label>
-            Keep reading list ID (optional) <input
-              type="number"
-              min="1"
-              value={data.settings.retention.keep_list_id ?? ''}
-              oninput={(event) => {
-                const value = event.currentTarget.value.trim();
-                data!.settings.retention.keep_list_id = value
-                  ? Number(value)
-                  : null;
-              }}
-            />
-          </label>
+          <div class="integration">
+            <h3>Keep list</h3>
+            <div class="actions">
+              <button disabled={busy} onclick={() => readKeepLists(false)}>
+                Load Kavita lists
+              </button>
+              <button
+                disabled={busy || !data.settings.retention.keep_list_id}
+                onclick={() => readKeepLists(true)}
+              >
+                Verify selected list
+              </button>
+            </div>
+            {#if keepLists.length}
+              <label>
+                Kavita reading list
+                <select bind:value={data.settings.retention.keep_list_id}>
+                  <option value={null}>Select a list</option>
+                  {#if data.settings.retention.keep_list_id && !keepLists.some((list) => list.id === data?.settings.retention.keep_list_id)}
+                    <option value={data.settings.retention.keep_list_id}>
+                      Current list ID {data.settings.retention.keep_list_id}
+                    </option>
+                  {/if}
+                  {#each keepLists as list (list.id)}
+                    <option value={list.id}>{list.title}</option>
+                  {/each}
+                </select>
+              </label>
+            {/if}
+            <details>
+              <summary>
+                List ID: {data.settings.retention.keep_list_id ?? 'not set'}
+              </summary>
+              <label>
+                Kavita list ID <input
+                  type="number"
+                  min="1"
+                  value={data.settings.retention.keep_list_id ?? ''}
+                  oninput={(event) => {
+                    const value = event.currentTarget.value.trim();
+                    data!.settings.retention.keep_list_id = value
+                      ? Number(value)
+                      : null;
+                  }}
+                />
+              </label>
+            </details>
+            {#if verifiedKeep && verifiedKeep.id === data.settings.retention.keep_list_id && verifiedKeep.revision === data.revision}
+              <p role="status">
+                <strong>{verifiedKeep.title}</strong> verified using saved
+                Kavita settings · {verifiedKeep.protected_chapters} chapters in list.
+              </p>
+            {/if}
+            {#if keepNotice}<p role="status">{keepNotice}</p>{/if}
+          </div>
           <label>
             Check retention every
             <select bind:value={data.settings.retention.interval_seconds}>
@@ -883,8 +973,8 @@
             />
           </label>
           <p>
-            Retention defaults to off and requires explicit authorization before
-            performing deletions.
+            Eligible comics are evaluated at a scheduled retention check.
+            Preview never deletes files.
           </p>
         </section>
       {:else if settingsPage === 'Integrations'}
