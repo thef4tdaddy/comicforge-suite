@@ -96,7 +96,7 @@ export type DashboardData = {
   mode: 'preview' | 'write';
   convert_cbr: boolean;
   remove_cbr_source: boolean;
-  retention?: { last_run?: { status: string } | null };
+  retention?: Partial<RetentionReport>;
   retention_mode: 'off' | 'preview' | 'write';
   discord_enabled: boolean;
   disabled_reasons?: string[];
@@ -128,6 +128,7 @@ export type RetentionReport = {
     reason: string | null;
   }[];
   history_records: number;
+  last_run?: { status: string; error?: string | null } | null;
 };
 
 export class OpsRequestError extends Error {
@@ -463,4 +464,14 @@ export function createNextRunTicker(
   }
 
   return { update, stop };
+}
+
+export function retentionCountdown(dueAt: number): string {
+  const minutes = Math.ceil((dueAt * 1000 - Date.now()) / 60000);
+  if (minutes <= 0) return 'Eligible now';
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor((minutes % 1440) / 60);
+  if (days > 0) return `Eligible in ${days}d ${hours}h`;
+  if (hours > 0) return `Eligible in ${hours}h ${minutes % 60}m`;
+  return `Eligible in ${minutes}m`;
 }

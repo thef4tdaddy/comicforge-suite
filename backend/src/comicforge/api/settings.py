@@ -10,7 +10,7 @@ from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
@@ -227,6 +227,29 @@ def settings_router(
             )
             logger.warning("Discord test notification failed (%s)", type(exc).__name__)
             return response({"status": "unavailable", "reason": "discord_delivery_failed"})
+
+    @router.get("/retention/keep-lists")
+    def retention_keep_lists(request: Request, list_id: int | None = Query(default=None, ge=1)):
+        from comicforge.integrations.kavita import KavitaClient, KavitaError
+
+        registry = authorize(request)
+        snap = registry.snapshot()
+        config = snap["settings"]["kavita"]
+        try:
+            key = registry.credential("kavita_api_key")
+            if not config["enabled"] or not config["url"] or not key:
+                raise HTTPException(422, "Save an enabled Kavita connection first")
+            client = KavitaClient(config["url"], key, timeout=5)
+            result = (
+                {"verified": client.verify_keep_list(list_id)}
+                if list_id is not None
+                else {"lists": client.reading_lists()}
+            )
+            if registry.snapshot()["revision"] != snap["revision"]:
+                raise HTTPException(409, "Settings changed during the Kavita check")
+            return response(result)
+        except (KavitaError, OSError, ValueError):
+            raise HTTPException(502, "Could not read Kavita reading lists") from None
 
     @router.post("/test/{integration}")
     def test_connection(integration: str, request: Request):

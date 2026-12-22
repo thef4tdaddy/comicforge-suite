@@ -36,6 +36,7 @@
     formatCyclePhase,
     formatLatestJob,
     formatTimestamp,
+    retentionCountdown,
     sessionOpsRequest as opsRequest,
     type DashboardData,
   } from '../lib/ops';
@@ -58,6 +59,13 @@
         failed: counts.failed + adapter.failed,
       }),
       { pending: 0, review: 0, failed: 0 },
+    ),
+  );
+  const nextRetention = $derived(
+    dashboard?.retention?.candidates?.find(
+      (candidate) =>
+        candidate.status === 'countdown' ||
+        candidate.status === 'eligible_preview',
     ),
   );
   const archiveActivity = $derived(
@@ -495,6 +503,31 @@
         </div>
       </section>
     </div>
+
+    <section class="panel surface" aria-labelledby="retention-summary">
+      <div class="panel-header">
+        <div>
+          <h2 id="retention-summary">Retention</h2>
+          <p class="muted">
+            {dashboard.retention_mode === 'off'
+              ? 'Off'
+              : dashboard.retention_mode === 'preview'
+                ? 'Preview only'
+                : 'Cleanup enabled'}
+            {#if dashboard.retention_mode !== 'off' && nextRetention}
+              · {retentionCountdown(nextRetention.due_at)}{/if}
+          </p>
+        </div>
+        <a class="action-link" href={`${resolve('/operations')}#ret-title`}>
+          View cleanup queue
+        </a>
+      </div>
+      {#if dashboard.retention_mode !== 'off' && nextRetention}
+        <p class="muted">
+          Earliest recorded eligibility: {formatTimestamp(nextRetention.due_at)}
+        </p>
+      {/if}
+    </section>
 
     <section class="panel surface" aria-labelledby="activity-heading">
       <div class="panel-header">
