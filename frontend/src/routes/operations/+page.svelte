@@ -279,11 +279,11 @@
 
 {#if dashboard}
   <nav class="actions section-nav" aria-label="Diagnostics sections">
-    <a class="section-link" href="#runtime-title">Runtime</a>
     <a class="section-link" href="#jobs-title">Jobs &amp; review</a>
     <a class="section-link" href="#del-title">Deliveries</a>
+    <a class="section-link" href="#runtime-title">Runtime details</a>
     {#if retention}<a class="section-link" href="#ret-title">Retention</a>{/if}
-    <a class="section-link" href="#rep-title">Reports</a>
+    <a class="section-link" href="#rep-title">Logs &amp; report</a>
     <a class="section-link" href="#mon-title">Monitoring</a>
     <button disabled={busy} onclick={refreshAll}>Refresh</button>
     <button onclick={lock}>Sign out</button>
@@ -300,79 +300,6 @@
     />
   </section>
 {:else}
-  <section class="surface" aria-labelledby="runtime-title">
-    <h2 id="runtime-title">Runtime</h2>
-    <dl class="runtime-metrics">
-      <div>
-        <dt>Scheduler</dt>
-        <dd>
-          {dashboard.lifecycle.stale
-            ? 'Stale'
-            : dashboard.lifecycle.running
-              ? 'Running'
-              : 'Stopped'}
-        </dd>
-      </div>
-      <div>
-        <dt>Cycle status</dt>
-        <dd>{dashboard.lifecycle.last_status}</dd>
-      </div>
-      <div>
-        <dt>Last heartbeat</dt>
-        <dd>{formatTimestamp(dashboard.lifecycle.last_heartbeat)}</dd>
-      </div>
-      <div>
-        <dt>Last cycle started</dt>
-        <dd>{formatTimestamp(dashboard.lifecycle.last_cycle_started)}</dd>
-      </div>
-      <div>
-        <dt>Last cycle completed</dt>
-        <dd>{formatTimestamp(dashboard.lifecycle.last_cycle_completed)}</dd>
-      </div>
-      <div>
-        <dt>Next scheduled cycle</dt>
-        <dd>{formatTimestamp(dashboard.lifecycle.next_cycle_at)}</dd>
-      </div>
-      {#if dashboard.lifecycle.delay_reason}
-        <div>
-          <dt>Schedule reason</dt>
-          <dd><code>{dashboard.lifecycle.delay_reason}</code></dd>
-        </div>
-      {/if}
-      <div>
-        <dt>Refresh interval</dt>
-        <dd>
-          {dashboardPollIntervalMs(dashboard.lifecycle.last_status) / 1000}s
-        </dd>
-      </div>
-    </dl>
-    {#if dashboard.lifecycle.last_failed_error || dashboard.lifecycle.last_error}
-      <p>
-        Last error <code>
-          {dashboard.lifecycle.last_failed_error ??
-            dashboard.lifecycle.last_error}
-        </code>
-      </p>
-    {/if}
-    {#if Object.keys(dashboard.per_library_totals).length > 0}
-      <h3>Library activity</h3>
-      {#each Object.entries(dashboard.per_library_totals) as [library, counts] (library)}
-        <div class="library-runtime-row">
-          <strong>{library}</strong>
-          <span>
-            {#each Object.entries(counts).filter(([, count]) => count > 0) as [status, count] (status)}
-              <span class="library-count">
-                {count}
-                {status.replaceAll('_', ' ')}
-              </span>
-            {:else}
-              No activity recorded
-            {/each}
-          </span>
-        </div>
-      {/each}
-    {/if}
-  </section>
   <section class="surface" aria-labelledby="jobs-title">
     <h2 id="jobs-title">Jobs &amp; review queue</h2>
     <div class="filters">
@@ -614,6 +541,79 @@
     {/if}
   </section>
 
+  <section class="surface" aria-labelledby="runtime-title">
+    <h2 id="runtime-title">Runtime</h2>
+    <dl class="runtime-metrics">
+      <div>
+        <dt>Scheduler</dt>
+        <dd>
+          {dashboard.lifecycle.stale
+            ? 'Stale'
+            : dashboard.lifecycle.running
+              ? 'Running'
+              : 'Stopped'}
+        </dd>
+      </div>
+      <div>
+        <dt>Cycle status</dt>
+        <dd>{dashboard.lifecycle.last_status}</dd>
+      </div>
+      <div>
+        <dt>Last heartbeat</dt>
+        <dd>{formatTimestamp(dashboard.lifecycle.last_heartbeat)}</dd>
+      </div>
+      <div>
+        <dt>Last cycle started</dt>
+        <dd>{formatTimestamp(dashboard.lifecycle.last_cycle_started)}</dd>
+      </div>
+      <div>
+        <dt>Last cycle completed</dt>
+        <dd>{formatTimestamp(dashboard.lifecycle.last_cycle_completed)}</dd>
+      </div>
+      <div>
+        <dt>Next scheduled cycle</dt>
+        <dd>{formatTimestamp(dashboard.lifecycle.next_cycle_at)}</dd>
+      </div>
+      {#if dashboard.lifecycle.delay_reason}
+        <div>
+          <dt>Schedule reason</dt>
+          <dd><code>{dashboard.lifecycle.delay_reason}</code></dd>
+        </div>
+      {/if}
+      <div>
+        <dt>Refresh interval</dt>
+        <dd>
+          {dashboardPollIntervalMs(dashboard.lifecycle.last_status) / 1000}s
+        </dd>
+      </div>
+    </dl>
+    {#if dashboard.lifecycle.last_failed_error || dashboard.lifecycle.last_error}
+      <p>
+        Last error <code>
+          {dashboard.lifecycle.last_failed_error ??
+            dashboard.lifecycle.last_error}
+        </code>
+      </p>
+    {/if}
+    {#if Object.keys(dashboard.per_library_totals).length > 0}
+      <h3>Library activity</h3>
+      {#each Object.entries(dashboard.per_library_totals) as [library, counts] (library)}
+        <div class="library-runtime-row">
+          <strong>{library}</strong>
+          <span>
+            {#each Object.entries(counts).filter(([, count]) => count > 0) as [status, count] (status)}
+              <span class="library-count">
+                {count}
+                {status.replaceAll('_', ' ')}
+              </span>
+            {:else}
+              No activity recorded
+            {/each}
+          </span>
+        </div>
+      {/each}
+    {/if}
+  </section>
   {#if retention}
     <section class="surface" aria-labelledby="ret-title">
       <h2 id="ret-title">Retention status</h2>
@@ -642,9 +642,14 @@
 
   <section class="surface" aria-labelledby="rep-title">
     <div class="row-between">
-      <h2 id="rep-title">Sanitized JSON report</h2>
+      <h2 id="rep-title">Logs &amp; diagnostic report</h2>
       <button disabled={busy} onclick={exportReport}>Export report</button>
     </div>
+    <p>
+      Open the ComicForge container’s Logs view in Portainer, or run
+      <code>docker logs --tail 200 comicforge</code> on the host if the
+      container is named <code>comicforge</code>.
+    </p>
     {#if reportJson}
       <textarea rows="10" readonly value={reportJson}></textarea>
     {/if}
