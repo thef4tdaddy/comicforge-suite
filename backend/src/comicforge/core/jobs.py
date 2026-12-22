@@ -750,6 +750,55 @@ class JobStore:
                 )
             ]
 
+    def query_inventory(
+        self,
+        *,
+        library_id: str | None = None,
+        status: str | None = None,
+        search: str | None = None,
+        offset: int = 0,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Bounded, snapshot-consistent read-only query over local library inventory."""
+        if offset < 0 or not 1 <= limit <= 500:
+            raise ValueError("Invalid pagination bounds")
+        clauses: list[str] = []
+        params: list[Any] = []
+        if library_id:
+            clauses.append("library_id=?")
+            params.append(library_id)
+        if status:
+            clauses.append("status=?")
+            params.append(status)
+        if search and search.strip():
+            clauses.append("LOWER(relative_path) LIKE ?")
+            params.append(f"%{search.strip().casefold()}%")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect() as db:
+            db.execute("BEGIN")
+            total = db.execute(f"SELECT COUNT(*) FROM inventory {where}", params).fetchone()[0]
+            rows = db.execute(
+                f"""SELECT library_id, relative_path, status, digest, reason
+                FROM inventory {where}
+                ORDER BY library_id, relative_path LIMIT ? OFFSET ?""",
+                [*params, limit, offset],
+            ).fetchall()
+        return {
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "items": [
+                {
+                    "library_id": r["library_id"],
+                    "relative_path": r["relative_path"],
+                    "status": r["status"],
+                    "digest": r["digest"],
+                    "reason": r["reason"],
+                }
+                for r in rows
+            ],
+        }
+
     def cancel(self, job_id: str) -> Job:
         with self._connect() as db:
             db.execute(

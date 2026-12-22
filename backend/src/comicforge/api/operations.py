@@ -213,10 +213,13 @@ def operations_router(get_ops: Callable[[], OperationsService]) -> APIRouter:
         except ValidationError:
             raise HTTPException(422, "Invalid CBL export request") from None
         exporter = LibraryQueryExportService(ops.jobs, ops.settings)
-        result = exporter.export_custom_selection(
-            body.name,
-            [ConfirmedSelectionItem(**item.model_dump()) for item in body.items],
-        )
+        try:
+            result = exporter.export_custom_selection(
+                body.name,
+                [ConfirmedSelectionItem(**item.model_dump()) for item in body.items],
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
         return response({"json": result.json_payload, "cbl_xml": result.cbl_xml})
 
     return router

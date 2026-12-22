@@ -14,18 +14,36 @@ from comicforge.core.settings import SettingsStore
 from comicforge.integrations.kapowarr import KapowarrClient
 from comicforge.integrations.kavita import KavitaClient
 
-_CV_SUFFIX_RE = re.compile(r"\s*\[CV-(\d+)\]\s*$")
+_CV_SUFFIX_RE = re.compile(r"\s*\[CV-([1-9]\d*)\]\s*$")
 _MAX_EXPORT_ITEMS = 5000
+_DEFAULT_MAX_KAPOWARR_VOLUMES = 250
 
 MatchStatus = Literal["confirmed", "missing", "ambiguous"]
 
 
+def _validate_xml_text(value: str, field_name: str) -> str:
+    """Reject characters prohibited by XML 1.0 before serializing CBL output."""
+    for ch in value:
+        code = ord(ch)
+        if not (
+            code in (0x9, 0xA, 0xD)
+            or 0x20 <= code <= 0xD7FF
+            or 0xE000 <= code <= 0xFFFD
+            or 0x10000 <= code <= 0x10FFFF
+        ):
+            raise ValueError(f"Field '{field_name}' contains XML-prohibited control character")
+    return value
+
+
 def strip_cv_suffix(title: str) -> tuple[str, int | None]:
-    """Return display series title and any explicit [CV-ID] suffix without guessing."""
+    """Return display series title and any explicit positive [CV-ID] suffix without guessing."""
     match = _CV_SUFFIX_RE.search(title)
     if not match:
         return title.strip(), None
-    return title[: match.start()].strip(), int(match.group(1))
+    cv_id = int(match.group(1))
+    if cv_id <= 0:
+        return title.strip(), None
+    return title[: match.start()].strip(), cv_id
 
 
 @dataclass(frozen=True)
@@ -82,6 +100,7 @@ class ExportResult:
 
 def render_cbl_xml(name: str, entries: Sequence[ExportEntry]) -> str:
     """Render portable ComicBookLover (.cbl) XML preserving exact order and duplicates."""
+    _validate_xml_text(name, "name")
     root = ET.Element("ReadingList")
     root.set("xmlns:xsd", "http://www.w3.org/2001/XMLSchema")
     root.set("xmlns:xsi", "http://www.w3.org/2001/XMLSchema-instance")
@@ -90,10 +109,13 @@ def render_cbl_xml(name: str, entries: Sequence[ExportEntry]) -> str:
     for entry in entries:
         if entry.status != "confirmed":
             continue
+        _validate_xml_text(entry.series, "series")
+        _validate_xml_text(entry.number, "number")
         book = ET.SubElement(books, "Book")
         book.set("Series", entry.series)
         book.set("Number", entry.number)
         if entry.volume is not None:
+            _validate_xml_text(entry.volume, "volume")
             book.set("Volume", entry.volume)
         if entry.year is not None:
             book.set("Year", str(entry.year))
@@ -125,43 +147,13 @@ class LibraryQueryExportService:
         limit: int = 100,
     ) -> dict[str, Any]:
         """Paginated, read-only query over Core's local library inventory."""
-        if offset < 0 or not 1 <= limit <= 500:
-            raise ValueError("Invalid pagination bounds")
-        clauses = []
-        params: list[Any] = []
-        if library_id:
-            clauses.append("library_id=?")
-            params.append(library_id)
-        if status:
-            clauses.append("status=?")
-            params.append(status)
-        if search and search.strip():
-            clauses.append("LOWER(relative_path) LIKE ?")
-            params.append(f"%{search.strip().casefold()}%")
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self.jobs._connect() as db:
-            total = db.execute(f"SELECT COUNT(*) FROM inventory {where}", params).fetchone()[0]
-            rows = db.execute(
-                f"""SELECT library_id, relative_path, status, digest, reason
-                FROM inventory {where}
-                ORDER BY library_id, relative_path LIMIT ? OFFSET ?""",
-                [*params, limit, offset],
-            ).fetchall()
-        return {
-            "total": total,
-            "offset": offset,
-            "limit": limit,
-            "items": [
-                {
-                    "library_id": r["library_id"],
-                    "relative_path": r["relative_path"],
-                    "status": r["status"],
-                    "digest": r["digest"],
-                    "reason": r["reason"],
-                }
-                for r in rows
-            ],
-        }
+        return self.jobs.query_inventory(
+            library_id=library_id,
+            status=status,
+            search=search,
+            offset=offset,
+            limit=limit,
+        )
 
     def query_kapowarr_catalog(
         self,
@@ -170,12 +162,13 @@ class LibraryQueryExportService:
         search: str | None = None,
         offset: int = 0,
         limit: int = 100,
+        max_volumes: int = _DEFAULT_MAX_KAPOWARR_VOLUMES,
     ) -> dict[str, Any]:
         """Bounded, read-only query of confirmed Kapowarr volumes/issues/files."""
-        if offset < 0 or not 1 <= limit <= 500:
+        if offset < 0 or not 1 <= limit <= 500 or max_volumes < 1:
             raise ValueError("Invalid pagination bounds")
         needle = search.strip().casefold() if search else ""
-        records = self._index_kapowarr(client)
+        records, truncated = self._index_kapowarr(client, max_volumes=max_volumes)
         if needle:
             records = [
                 r
@@ -187,6 +180,7 @@ class LibraryQueryExportService:
             "total": len(records),
             "offset": offset,
             "limit": limit,
+            "truncated": truncated,
             "items": records[offset : offset + limit],
         }
 
@@ -203,7 +197,9 @@ class LibraryQueryExportService:
             raise ValueError("Reading list exceeds export size limit")
         name = str(info.get("title") or f"Reading List {list_id}")
 
-        kap_records = self._index_kapowarr(kapowarr_client) if kapowarr_client is not None else []
+        kap_records, _ = (
+            self._index_kapowarr(kapowarr_client) if kapowarr_client is not None else ([], False)
+        )
         by_path, by_cv_issue, by_title_issue = self._build_lookup(kap_records)
         libraries = self.settings.snapshot()["settings"]["libraries"]
 
@@ -216,7 +212,7 @@ class LibraryQueryExportService:
             chapter_id = int(raw["chapterId"]) if isinstance(raw.get("chapterId"), int) else None
             raw_file = str(raw.get("filePath") or "").strip()
 
-            matches = self._resolve_matches(
+            matches, conflict_reason = self._resolve_matches(
                 raw_file=raw_file,
                 embedded_cv=embedded_cv,
                 clean_series=clean_series,
@@ -227,7 +223,20 @@ class LibraryQueryExportService:
                 by_title_issue=by_title_issue,
             )
 
-            if len(matches) == 1:
+            if conflict_reason is not None:
+                entries.append(
+                    ExportEntry(
+                        position=idx,
+                        status="ambiguous",
+                        series=clean_series or raw_series,
+                        number=issue_num,
+                        comicvine_volume_id=embedded_cv,
+                        kavita_series_id=series_id,
+                        kavita_chapter_id=chapter_id,
+                        reason=conflict_reason,
+                    )
+                )
+            elif len(matches) == 1:
                 m = matches[0]
                 entries.append(
                     ExportEntry(
@@ -257,20 +266,17 @@ class LibraryQueryExportService:
                         reason=f"ambiguous_kapowarr_match ({len(matches)} candidates)",
                     )
                 )
-            elif kapowarr_client is None and clean_series and issue_num:
-                # Without Kapowarr enrichment, export only explicitly present Kavita/CV fields.
+            elif embedded_cv is not None and clean_series and issue_num:
+                # Explicitly identified entry with no Kapowarr match/conflict: preserve identity.
                 entries.append(
                     ExportEntry(
                         position=idx,
-                        status="confirmed" if embedded_cv is not None else "missing",
+                        status="confirmed",
                         series=clean_series,
                         number=issue_num,
                         comicvine_volume_id=embedded_cv,
                         kavita_series_id=series_id,
                         kavita_chapter_id=chapter_id,
-                        reason=None
-                        if embedded_cv is not None
-                        else "kapowarr_unavailable_unconfirmed",
                     )
                 )
             else:
@@ -283,7 +289,11 @@ class LibraryQueryExportService:
                         comicvine_volume_id=embedded_cv,
                         kavita_series_id=series_id,
                         kavita_chapter_id=chapter_id,
-                        reason="no_confirmed_kapowarr_match",
+                        reason=(
+                            "kapowarr_unavailable_unconfirmed"
+                            if kapowarr_client is None
+                            else "no_confirmed_kapowarr_match"
+                        ),
                     )
                 )
 
@@ -376,9 +386,16 @@ class LibraryQueryExportService:
         )
 
     @staticmethod
-    def _index_kapowarr(client: KapowarrClient) -> list[dict[str, Any]]:
+    def _index_kapowarr(
+        client: KapowarrClient, *, max_volumes: int | None = None
+    ) -> tuple[list[dict[str, Any]], bool]:
+        stubs = client.list_volumes()
+        truncated = False
+        if max_volumes is not None and len(stubs) > max_volumes:
+            stubs = stubs[:max_volumes]
+            truncated = True
         records: list[dict[str, Any]] = []
-        for stub in client.list_volumes():
+        for stub in stubs:
             vol = client.get_volume(int(stub["id"]))
             for issue in vol.get("issues", []):
                 files = issue.get("files", [])
@@ -396,7 +413,7 @@ class LibraryQueryExportService:
                         "filepaths": filepaths,
                     }
                 )
-        return records
+        return records, truncated
 
     @staticmethod
     def _build_lookup(records: list[dict[str, Any]]):
@@ -426,24 +443,40 @@ class LibraryQueryExportService:
         by_path: Mapping[str, list[dict[str, Any]]],
         by_cv_issue: Mapping[tuple[int, str], list[dict[str, Any]]],
         by_title_issue: Mapping[tuple[str, str], list[dict[str, Any]]],
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        issue_key = issue_num.strip().casefold()
+        path_hits: list[dict[str, Any]] = []
         if raw_file:
             if raw_file in by_path:
-                return by_path[raw_file]
-            # Translate Kavita path -> Kapowarr path via configured library roots if available.
-            path = Path(raw_file)
-            for lib in libraries:
-                kav_root = lib.get("kavita_root")
-                kap_root = lib.get("kapowarr_root")
-                if kav_root and kap_root and path.is_relative_to(Path(kav_root)):
-                    translated = str(Path(kap_root) / path.relative_to(Path(kav_root)))
-                    if translated in by_path:
-                        return by_path[translated]
-        issue_key = issue_num.strip().casefold()
-        if embedded_cv is not None and issue_key:
-            cv_hits = by_cv_issue.get((embedded_cv, issue_key), [])
-            if cv_hits:
-                return cv_hits
+                path_hits = list(by_path[raw_file])
+            else:
+                # Translate Kavita path -> Kapowarr path via configured library roots if available.
+                path = Path(raw_file)
+                for lib in libraries:
+                    kav_root = lib.get("kavita_root")
+                    kap_root = lib.get("kapowarr_root")
+                    if kav_root and kap_root and path.is_relative_to(Path(kav_root)):
+                        translated = str(Path(kap_root) / path.relative_to(Path(kav_root)))
+                        if translated in by_path:
+                            path_hits = list(by_path[translated])
+                            break
+        if path_hits:
+            if len(path_hits) == 1:
+                rec = path_hits[0]
+                rec_cv = rec.get("comicvine_id")
+                if embedded_cv is not None and rec_cv is not None and rec_cv != embedded_cv:
+                    return [], "conflicting_comicvine_identity"
+                rec_issue = str(rec.get("issue_number") or "").strip().casefold()
+                if issue_key and rec_issue and rec_issue != issue_key:
+                    return [], "conflicting_issue_number"
+            return path_hits, None
+        if embedded_cv is not None:
+            if issue_key:
+                cv_hits = by_cv_issue.get((embedded_cv, issue_key), [])
+                if cv_hits:
+                    return cv_hits, None
+            # Do not fall back to title-only lookup when an explicit CV ID is present.
+            return [], None
         if clean_series and issue_key:
-            return by_title_issue.get((clean_series.casefold(), issue_key), [])
-        return []
+            return by_title_issue.get((clean_series.casefold(), issue_key), []), None
+        return [], None

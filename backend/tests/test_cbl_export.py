@@ -3,6 +3,7 @@ import time
 import xml.etree.ElementTree as ET
 import zipfile
 
+import pytest
 from fastapi.testclient import TestClient
 
 from comicforge.api.app import create_app
@@ -53,6 +54,8 @@ def make_cbz(path):
 def test_strip_cv_suffix():
     assert strip_cv_suffix("Batman [CV-12345]") == ("Batman", 12345)
     assert strip_cv_suffix("Saga") == ("Saga", None)
+    assert strip_cv_suffix("Batman [CV-0]") == ("Batman [CV-0]", None)
+    assert strip_cv_suffix("Batman [CV-00]") == ("Batman [CV-00]", None)
 
 
 def test_kavita_reading_list_export_enrichment_order_duplicates_and_mismatches(tmp_path):
@@ -90,6 +93,19 @@ def test_kavita_reading_list_export_enrichment_order_duplicates_and_mismatches(t
                     }
                 ],
             },
+            {
+                "id": 11,
+                "title": "Saga",
+                "year": 2012,
+                "comicvine_id": 46552,
+                "issues": [
+                    {
+                        "id": 101,
+                        "issue_number": "2",
+                        "files": [{"filepath": "/kap/comics/Saga/002.cbz"}],
+                    }
+                ],
+            },
             # Two same-name volumes with different years to test ambiguity when un-suffixed.
             {
                 "id": 20,
@@ -119,25 +135,47 @@ def test_kavita_reading_list_export_enrichment_order_duplicates_and_mismatches(t
                 "chapterNumber": "1",
                 "filePath": "/kav/comics/Batman/001.cbz",
             },
-            # 2. Ambiguous same-name series (no path, no CV suffix) -> held as ambiguous!
+            # 2. Second distinct confirmed book matched via explicit CV suffix.
+            {
+                "seriesId": 4,
+                "chapterId": 44,
+                "seriesName": "Saga [CV-46552]",
+                "chapterNumber": "2",
+            },
+            # 3. Ambiguous same-name series (no path, no CV suffix) -> held as ambiguous!
             {
                 "seriesId": 2,
                 "chapterId": 22,
                 "seriesName": "X-Men",
                 "chapterNumber": "1",
             },
-            # 3. Missing from Kapowarr -> reported as missing, not silently dropped!
+            # 4. Missing from Kapowarr -> reported as missing, not silently dropped!
             {
                 "seriesId": 3,
                 "chapterId": 33,
                 "seriesName": "Unowned Special",
                 "chapterNumber": "1",
             },
-            # 4. Intentional repeated entry -> preserved in exact order!
+            # 5. Intentional repeated entry -> preserved in exact order!
             {
                 "seriesId": 1,
                 "chapterId": 11,
                 "seriesName": "Batman [CV-91273]",
+                "chapterNumber": "1",
+                "filePath": "/kav/comics/Batman/001.cbz",
+            },
+            # 6. Explicit CV suffix not in Kapowarr -> confirmed via explicit identity fallback.
+            {
+                "seriesId": 5,
+                "chapterId": 55,
+                "seriesName": "Daredevil [CV-55555]",
+                "chapterNumber": "1",
+            },
+            # 7. Path hit whose Kapowarr CV ID conflicts with explicit suffix -> ambiguous conflict.
+            {
+                "seriesId": 6,
+                "chapterId": 66,
+                "seriesName": "Batman [CV-99999]",
                 "chapterNumber": "1",
                 "filePath": "/kav/comics/Batman/001.cbz",
             },
@@ -148,21 +186,39 @@ def test_kavita_reading_list_export_enrichment_order_duplicates_and_mismatches(t
     result = service.export_kavita_reading_list(7, kavita_client=kav, kapowarr_client=kap)
 
     assert result.name == "Event Reading Order"
-    assert result.confirmed_count == 2
-    assert len(result.ambiguous_entries) == 1
-    assert result.ambiguous_entries[0].position == 2
+    assert result.confirmed_count == 4
+    assert len(result.ambiguous_entries) == 2
+    assert [e.position for e in result.ambiguous_entries] == [3, 7]
+    assert result.ambiguous_entries[1].reason == "conflicting_comicvine_identity"
     assert len(result.missing_entries) == 1
-    assert result.missing_entries[0].position == 3
-    assert [e.position for e in result.entries] == [1, 2, 3, 4]
+    assert result.missing_entries[0].position == 4
+    assert [e.position for e in result.entries] == [1, 2, 3, 4, 5, 6, 7]
+
+    expected_sequence = [
+        ("Batman", "1"),
+        ("Saga", "2"),
+        ("Batman", "1"),
+        ("Daredevil", "1"),
+    ]
+    json_confirmed_seq = [
+        (e["series"], e["number"])
+        for e in result.json_payload["entries"]
+        if e["status"] == "confirmed"
+    ]
+    assert json_confirmed_seq == expected_sequence
 
     # Verify generated CBL XML is valid, ordered, and includes ComicVine Database tags.
     xml_root = ET.fromstring(result.cbl_xml)
     assert xml_root.findtext("Name") == "Event Reading Order"
     books = xml_root.findall("./Books/Book")
-    assert len(books) == 2
-    assert books[0].attrib["Series"] == "Batman"
+    assert [(b.attrib["Series"], b.attrib["Number"]) for b in books] == expected_sequence
     assert books[0].attrib["Volume"] == "2016"
     assert books[0].find("Database").attrib == {"Name": "cv", "Series": "91273"}
+
+    # Bounded Kapowarr catalog query respects max_volumes work budget.
+    bounded = service.query_kapowarr_catalog(kap, max_volumes=1)
+    assert bounded["truncated"] is True
+    assert bounded["total"] == 1
 
 
 def test_custom_selection_and_authenticated_query_export_api(tmp_path):
@@ -218,3 +274,27 @@ def test_custom_selection_and_authenticated_query_export_api(tmp_path):
         [ConfirmedSelectionItem(series="Batman", number="")],
     )
     assert len(partial.missing_entries) == 1
+
+    # Whitespace-only name and XML-prohibited control characters return 422.
+    ws_resp = api.post(
+        "/api/ops/export/cbl",
+        headers=headers,
+        json={"name": "   ", "items": []},
+    )
+    assert ws_resp.status_code == 422
+
+    bad_xml_resp = api.post(
+        "/api/ops/export/cbl",
+        headers=headers,
+        json={
+            "name": "Bad\x0bName",
+            "items": [{"series": "Saga", "number": "1"}],
+        },
+    )
+    assert bad_xml_resp.status_code == 422
+
+    with pytest.raises(ValueError, match="XML-prohibited"):
+        svc.export_custom_selection(
+            "Valid",
+            [ConfirmedSelectionItem(series="Bad\x00Series", number="1")],
+        )
