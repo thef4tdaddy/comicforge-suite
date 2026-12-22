@@ -516,7 +516,7 @@
               · {retentionCountdown(nextRetention.due_at)}{/if}
           </p>
         </div>
-        <a class="action-link" href={`${resolve('/operations')}#ret-title`}>
+        <a class="action-link" href={resolve('/operations')}>
           View cleanup queue
         </a>
       </div>
