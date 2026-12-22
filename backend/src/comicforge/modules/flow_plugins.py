@@ -41,6 +41,8 @@ class OptimizeImagesSettings(StrictModel):
     min_savings_percent: Annotated[float, Field(ge=0.0, le=100.0)] = 5.0
     min_savings_bytes: Annotated[int, Field(ge=0)] = 65_536
     min_psnr_db: Annotated[float, Field(ge=0.0)] = 35.0
+    webp_method: Annotated[int, Field(ge=0, le=6)] = 4
+    keep_originals: bool = False
 
 
 def inspect(context: JobContext, settings: InspectSettings) -> dict:
@@ -89,7 +91,8 @@ def convert(context: JobContext, settings: ConvertSettings) -> dict:
 
 
 def optimize_images(context: JobContext, settings: OptimizeImagesSettings) -> dict:
-    profile = OptimizationProfile(**settings.model_dump())
+    profile_data = settings.model_dump(exclude={"keep_originals"})
+    profile = OptimizationProfile(**profile_data)
     if context.job.mode == "preview":
         result = optimize_archive(context.path, context.root, profile, write=False)
         return {
@@ -101,6 +104,23 @@ def optimize_images(context: JobContext, settings: OptimizeImagesSettings) -> di
             "savings_percent": result.savings_percent,
             "pages_converted": result.pages_converted,
         }
+
+    backup_path = None
+    if settings.keep_originals:
+        import shutil
+
+        originals_root = (context.state_directory / "optimize-originals").resolve()
+        candidate = (
+            originals_root / context.job.library_id / context.job.id / context.job.relative_path
+        ).resolve()
+        if not candidate.is_relative_to(originals_root):
+            raise ValueError("Unsafe original backup path")
+        candidate.parent.mkdir(parents=True, exist_ok=True)
+        tmp_backup = candidate.with_name(f".{candidate.name}.tmp")
+        shutil.copy2(context.path, tmp_backup)
+        tmp_backup.replace(candidate)
+        backup_path = candidate
+
     result = optimize_archive(
         context.path,
         context.root,
@@ -110,6 +130,8 @@ def optimize_images(context: JobContext, settings: OptimizeImagesSettings) -> di
         before_publish=context.before_publish,
     )
     if result.status == "skipped":
+        if backup_path is not None and backup_path.exists():
+            backup_path.unlink(missing_ok=True)
         return {
             "action": "skipped",
             "reason": result.reason,
@@ -136,6 +158,7 @@ def optimize_images(context: JobContext, settings: OptimizeImagesSettings) -> di
         "conversion_status": result.conversion_status,
         "optimization_status": result.optimization_status,
         "cbr_source_removed": result.cbr_source_removed,
+        "original_kept": backup_path is not None,
         "sha256": result.target_sha256,
         "bytes_before": result.bytes_before,
         "bytes_after": result.bytes_after,

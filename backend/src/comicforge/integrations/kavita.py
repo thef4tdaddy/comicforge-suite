@@ -461,6 +461,47 @@ class KavitaClient:
         except (KeyError, TypeError, ValueError):
             raise KavitaError("Invalid Keep list") from None
 
+    def reading_lists(self) -> list[dict[str, Any]]:
+        """Return read-only Kavita reading list metadata without modifying lists or progress."""
+        data = self.paged("ReadingList/lists", {"includePromoted": True})
+        result: list[dict[str, Any]] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            list_id = item.get("id")
+            if type(list_id) is not int or list_id <= 0:
+                continue
+            title = item.get("title")
+            result.append(
+                {
+                    "id": list_id,
+                    "title": str(title).strip()
+                    if isinstance(title, str) and title.strip()
+                    else f"Reading list {list_id}",
+                    "promoted": bool(item.get("promoted", False)),
+                }
+            )
+        return result
+
+    def reading_list_items(self, list_id: int) -> dict[str, Any]:
+        """Fetch one Kavita reading list and its ordered items read-only."""
+        if type(list_id) is not int or list_id <= 0:
+            raise ValueError("Kavita reading list ID must be a positive integer")
+        info, _ = self._request(f"ReadingList?readingListId={list_id}")
+        if not isinstance(info, dict) or info.get("id") != list_id:
+            raise KavitaError("Reading list unavailable")
+        items, _ = self._request(f"ReadingList/items?readingListId={list_id}")
+        if not isinstance(items, list):
+            raise KavitaError("Invalid reading list items")
+        title = info.get("title")
+        return {
+            "id": list_id,
+            "title": str(title).strip()
+            if isinstance(title, str) and title.strip()
+            else f"Reading list {list_id}",
+            "items": [item for item in items if isinstance(item, dict)],
+        }
+
     def chapter(self, chapter_id: int) -> dict[str, Any]:
         chapter, _ = self._request(f"Series/chapter?chapterId={chapter_id}")
         if not isinstance(chapter, dict) or chapter.get("id") != chapter_id:

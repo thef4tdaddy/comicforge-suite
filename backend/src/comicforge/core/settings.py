@@ -120,6 +120,46 @@ class RetentionSettings(StrictModel):
     max_deletions_per_cycle: Annotated[int, Field(ge=1, le=100)] = 5
 
 
+class OptimizeProfileSettings(StrictModel):
+    target_format: Literal["webp", "jpeg", "png", "preserve"] = "webp"
+    mode: Literal["lossy", "lossless"] = "lossless"
+    allow_lossy: bool = False
+    quality: Annotated[int, Field(ge=50, le=100)] = 85
+    cover_policy: Literal["preserve", "lossless", "same"] = "preserve"
+    preserve_dimensions: bool = True
+    skip_already_target_format: bool = True
+    min_savings_percent: Annotated[float, Field(ge=0.0, le=100.0)] = 5.0
+    min_savings_bytes: Annotated[int, Field(ge=0)] = 65_536
+    min_psnr_db: Annotated[float, Field(ge=0.0)] = 35.0
+    webp_method: Annotated[int, Field(ge=0, le=6)] = 4
+
+    @model_validator(mode="after")
+    def lossy_requires_opt_in(self):
+        if self.mode == "lossy" and not self.allow_lossy:
+            raise ValueError("Lossy optimization requires explicit allow_lossy opt-in")
+        return self
+
+
+class LibraryObserverSettings(StrictModel):
+    enabled: bool = False
+    mode: Literal["preview", "write"] = "preview"
+    write_authorized: bool = False
+    keep_originals: bool = False
+    profile: OptimizeProfileSettings = Field(default_factory=OptimizeProfileSettings)
+
+    @model_validator(mode="after")
+    def write_requires_authorization(self):
+        if self.mode == "write" and not self.write_authorized:
+            raise ValueError("Observer write mode requires explicit write_authorized confirmation")
+        return self
+
+
+class OptimizeSettings(StrictModel):
+    worker_concurrency: Annotated[int, Field(ge=1, le=4)] = 1
+    default_profile: OptimizeProfileSettings = Field(default_factory=OptimizeProfileSettings)
+    observers: dict[str, LibraryObserverSettings] = Field(default_factory=dict)
+
+
 class RuntimeSettings(StrictModel):
     libraries: Annotated[list[Library], Field(max_length=100)] = Field(default_factory=list)
     settle_seconds: Annotated[int, Field(ge=0, le=86400)] = 300
@@ -132,13 +172,18 @@ class RuntimeSettings(StrictModel):
     modules: ModuleEnablement = Field(default_factory=ModuleEnablement)
     discord_enabled: bool = False
     retention: RetentionSettings = Field(default_factory=RetentionSettings)
+    optimize: OptimizeSettings = Field(default_factory=OptimizeSettings)
     kapowarr: Integration = Field(default_factory=Integration)
     kavita: Integration = Field(default_factory=Integration)
 
     @model_validator(mode="after")
     def unique_libraries(self):
-        if len({lib.id for lib in self.libraries}) != len(self.libraries):
+        library_ids = {lib.id for lib in self.libraries}
+        if len(library_ids) != len(self.libraries):
             raise ValueError("Duplicate library ID")
+        unknown_observers = set(self.optimize.observers) - library_ids
+        if unknown_observers:
+            raise ValueError("Observer configuration references unknown library ID")
         for field in ("root", "kapowarr_root", "kavita_root"):
             roots = [
                 Path(getattr(library, field))

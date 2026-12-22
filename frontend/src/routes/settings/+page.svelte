@@ -19,6 +19,12 @@
     getAuthGeneration,
   } from '../../lib/auth';
   import {
+    defaultObserverConfig,
+    defaultOptimizeProfile,
+    type LibraryObserverConfig,
+    type OptimizeSettingsConfig,
+  } from '../../lib/optimize';
+  import {
     confirmDetectedIdentity,
     formatDiscordTestResult,
     formatIdentityStatus,
@@ -67,6 +73,7 @@
       interval_seconds: number;
       max_deletions_per_cycle: number;
     };
+    optimize?: OptimizeSettingsConfig;
     kapowarr: Integration;
     kavita: Integration;
   };
@@ -99,7 +106,8 @@
   const moduleDescriptions: Record<keyof Modules, string> = {
     forgetag: 'ForgeTag — Metadata tagging & CBR conversion (active)',
     forgeaudit: 'ForgeAudit — Opt-in retention & library checks (active)',
-    forgeoptimize: 'ForgeOptimize — Image optimization (CLI/Flow)',
+    forgeoptimize:
+      'ForgeOptimize — Image optimization (explicit batches & opt-in Observer)',
     forgelists: 'ForgeLists — Reading orders & CBL (planned)',
     forgesync: 'ForgeSync — Extended reader sync (planned)',
   };
@@ -369,6 +377,36 @@
     libraryRoot = '';
   }
 
+  function readObserverConfig(libId: string): LibraryObserverConfig {
+    return (
+      data?.settings.optimize?.observers?.[libId] ?? defaultObserverConfig()
+    );
+  }
+
+  function getObserverConfig(libId: string): LibraryObserverConfig {
+    if (!data) return defaultObserverConfig();
+    if (!data.settings.optimize) {
+      data.settings.optimize = {
+        worker_concurrency: 1,
+        default_profile: defaultOptimizeProfile(),
+        observers: {},
+      };
+    }
+    if (!data.settings.optimize.observers[libId]) {
+      data.settings.optimize.observers[libId] = defaultObserverConfig();
+    }
+    return data.settings.optimize.observers[libId];
+  }
+
+  function toggleObserver(libId: string, enabled: boolean) {
+    const obs = getObserverConfig(libId);
+    obs.enabled = enabled;
+    if (!enabled) {
+      obs.mode = 'preview';
+      obs.write_authorized = false;
+    }
+  }
+
   async function save() {
     const session = captureSession();
     if (!data) return;
@@ -385,6 +423,14 @@
     ) {
       notice = 'Volume filters must contain positive comma-separated IDs.';
       return;
+    }
+    if (data.settings.optimize?.observers) {
+      const validIds = new Set(data.settings.libraries.map((lib) => lib.id));
+      for (const id of Object.keys(data.settings.optimize.observers)) {
+        if (!validIds.has(id)) {
+          delete data.settings.optimize.observers[id];
+        }
+      }
     }
     if (
       destructiveActions.length > 0 &&
@@ -812,6 +858,108 @@
           {moduleDescriptions[module as keyof Modules]}
         </label>
       {/each}
+      {#if data.settings.modules.forgeoptimize}
+        <h3>ForgeOptimize Observer Mode</h3>
+        <p>
+          Enabling ForgeOptimize alone schedules zero jobs and starts zero
+          writes. Observer mode is a separate per-library toggle (off by
+          default) that starts in preview and requires explicit write
+          authorization.
+        </p>
+        {#if data.settings.libraries.length === 0}
+          <p>Add a library first to configure Observer mode.</p>
+        {:else}
+          {#each data.settings.libraries as lib (lib.id)}
+            <div class="observer-card">
+              <label class="check">
+                <input
+                  type="checkbox"
+                  checked={readObserverConfig(lib.id).enabled}
+                  onchange={(event) =>
+                    toggleObserver(lib.id, event.currentTarget.checked)}
+                />
+                Observer enabled for <strong>{lib.id}</strong>
+              </label>
+              {#if readObserverConfig(lib.id).enabled}
+                <label>
+                  Observer mode
+                  <select
+                    value={readObserverConfig(lib.id).mode}
+                    onchange={(event) => {
+                      const target = getObserverConfig(lib.id);
+                      const nextMode = event.currentTarget.value as
+                        'preview' | 'write';
+                      target.mode = nextMode;
+                      if (nextMode === 'preview') {
+                        target.write_authorized = false;
+                      }
+                    }}
+                  >
+                    <option value="preview">Preview only</option>
+                    <option value="write">Automatic writes (opt-in)</option>
+                  </select>
+                </label>
+                {#if readObserverConfig(lib.id).mode === 'write'}
+                  <label class="check">
+                    <input
+                      type="checkbox"
+                      checked={readObserverConfig(lib.id).write_authorized}
+                      onchange={(event) => {
+                        getObserverConfig(lib.id).write_authorized =
+                          event.currentTarget.checked;
+                      }}
+                    />
+                    Authorize automatic optimization writes for {lib.id} with the
+                    selected profile
+                  </label>
+                {/if}
+                <label>
+                  Compression profile
+                  <select
+                    value={readObserverConfig(lib.id).profile.mode}
+                    onchange={(event) => {
+                      const target = getObserverConfig(lib.id);
+                      const nextComp = event.currentTarget.value as
+                        'lossless' | 'lossy';
+                      target.profile.mode = nextComp;
+                      if (nextComp === 'lossless') {
+                        target.profile.allow_lossy = false;
+                      }
+                    }}
+                  >
+                    <option value="lossless">Lossless WebP (default)</option>
+                    <option value="lossy">Lossy WebP (opt-in)</option>
+                  </select>
+                </label>
+                {#if readObserverConfig(lib.id).profile.mode === 'lossy'}
+                  <label class="check">
+                    <input
+                      type="checkbox"
+                      checked={readObserverConfig(lib.id).profile.allow_lossy}
+                      onchange={(event) => {
+                        getObserverConfig(lib.id).profile.allow_lossy =
+                          event.currentTarget.checked;
+                      }}
+                    />
+                    Explicitly opt in to lossy compression for {lib.id}
+                  </label>
+                {/if}
+                <label class="check">
+                  <input
+                    type="checkbox"
+                    checked={readObserverConfig(lib.id).keep_originals}
+                    onchange={(event) => {
+                      getObserverConfig(lib.id).keep_originals =
+                        event.currentTarget.checked;
+                    }}
+                  />
+                  Keep original archive copies in state backup (trial runs)
+                </label>
+              {/if}
+            </div>
+          {/each}
+        {/if}
+      {/if}
     </section>
   {:else if settingsPage === 'Retention'}
     <section class="surface">

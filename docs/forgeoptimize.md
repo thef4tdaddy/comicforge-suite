@@ -95,3 +95,16 @@ ForgeOptimize is registered in `comicforge.modules.flow_plugins.builtins()` as `
   ]
 }
 ```
+
+## Explicit Selection, Batches, and Observer Mode (#151)
+
+- **Enabling ForgeOptimize alone schedules nothing:** Setting `modules.forgeoptimize = true` only exposes the ForgeOptimize controls and `/api/optimize/*` endpoints. It enqueues zero jobs and starts zero writes on its own.
+- **Explicit selection scopes:**
+  - `archives`: individual archive paths inside registered libraries.
+  - `series`: one or more series folder prefixes inside one registered library.
+  - `reading_list`: an existing Kavita reading list (read-only; uses ForgeSync when available, otherwise `KavitaClient` read-only endpoints). Items are resolved to confirmed local archive identities, deduplicated, and any missing or ambiguous matches are reported under `unresolved` without modifying Kavita lists or reading progress.
+  - `library`: explicit full-library scope for one registered library.
+  - All scopes support an optional `max_archives` cap for trial runs.
+- **Preview-first & write confirmation:** Previewing a selection reports `eligible_count`, `skipped_count`, and `unresolved_count`. Starting a write batch is a separate explicit action requiring `confirm_write=true` (and `allow_lossy=true` if lossy compression is chosen). Optional `keep_originals=true` saves pre-optimization copies inside the state directory (`archive-state/optimize-originals/...`) without cluttering comic libraries.
+- **Resumable isolated execution:** Batch progress is persisted in SQLite, supports pause/resume across restarts without repeating completed items, skips unchanged archives already processed with the same profile, defers archives with active ForgeTag jobs, and runs on a dedicated single-worker loop isolated from ForgeTag cycles while sharing Core archive locks.
+- **Per-library Observer mode:** Off by default per registered library (`optimize.observers.<library_id>`). Starts in preview; automatic writes require explicit `write_authorized=true` for that library and profile (and `allow_lossy=true` for lossy). On restart, resumes the saved queue and reconciles new settled arrivals at higher priority than remaining backfill without restarting backfill. Turning Observer mode off immediately stops new scheduling and pauses queued work while letting any active atomic write finish safely.
