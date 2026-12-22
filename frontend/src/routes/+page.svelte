@@ -436,9 +436,7 @@
         {#if dashboard.lifecycle.last_failed_error || dashboard.lifecycle.last_error}
           <p class="error-box" role="alert">
             A cycle reported a failure.
-            <a href={`${resolve('/operations')}#runtime-title`}>
-              View runtime details
-            </a>
+            <a href={resolve('/operations')}> View runtime details </a>
           </p>
         {/if}
       </section>
