@@ -4,10 +4,17 @@
 
   import { resolve } from '$app/paths';
   import { onDestroy, onMount } from 'svelte';
+  import suiteBanner from '../../../assets/branding/banner.svg';
+  import forgeCoreIcon from '../../../assets/branding/icons/forgecore.svg';
+  import forgeOptimizeIcon from '../../../assets/branding/icons/forgeoptimize.svg';
+  import forgeSyncIcon from '../../../assets/branding/icons/forgesync.svg';
   import forgeTagIcon from '../../../assets/branding/icons/forgetag.svg';
   import forgeAuditIcon from '../../../assets/branding/icons/forgeaudit.svg';
 
   const moduleBrand: Record<string, { label: string; icon: string }> = {
+    forgecore: { label: 'ForgeCore', icon: forgeCoreIcon },
+    forgeoptimize: { label: 'ForgeOptimize', icon: forgeOptimizeIcon },
+    forgesync: { label: 'ForgeSync', icon: forgeSyncIcon },
     forgetag: { label: 'ForgeTag', icon: forgeTagIcon },
     forgeaudit: { label: 'ForgeAudit', icon: forgeAuditIcon },
   };
@@ -305,6 +312,13 @@
 
   {#if !dashboard}
     <section class="panel surface" aria-label="Administrator sign-in">
+      <img
+        class="signin-banner"
+        src={suiteBanner}
+        alt="ComicForge"
+        width="1280"
+        height="360"
+      />
       <AdminSignIn
         onSignedIn={() => {
           signedIn = true;
@@ -593,6 +607,8 @@
               <div class="integration-row">
                 {#if moduleBrand[name]}<img
                     class="module-icon"
+                    width="32"
+                    height="32"
                     src={moduleBrand[name].icon}
                     alt=""
                   />{/if}
@@ -632,6 +648,13 @@
     font-weight: 700;
     letter-spacing: 0.14em;
   }
+  .signin-banner {
+    display: block;
+    width: min(100%, 36rem);
+    height: auto;
+    margin-bottom: 1rem;
+  }
+
   .module-icon {
     width: 2rem;
     height: 2rem;
