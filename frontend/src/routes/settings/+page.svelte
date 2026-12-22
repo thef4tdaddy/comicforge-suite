@@ -1248,7 +1248,17 @@
     gap: 0.5rem;
     margin-top: 1rem;
   }
+  .settings-pages button:hover {
+    border-color: #8b8eaa;
+  }
+
+  .settings-pages button:focus-visible {
+    outline: 2px solid #ffd477;
+    outline-offset: 2px;
+  }
+
   .settings-pages button[aria-pressed='true'] {
+    background: rgb(255 212 119 / 12%);
     border-color: #ffd477;
     color: #ffd477;
   }

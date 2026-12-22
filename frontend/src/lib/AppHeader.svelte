@@ -72,8 +72,34 @@
     width: 2.25rem;
     height: 2.25rem;
   }
-  a[aria-current='page'] {
+  nav {
+    gap: 0.25rem;
+  }
+  nav a {
+    padding: 0.55rem 0.8rem;
+    border: 1px solid transparent;
+    border-radius: 0.55rem;
+    font-size: 0.9rem;
+  }
+  nav a:hover {
+    background: #232741;
+    color: #ffedcb;
+  }
+  nav a[aria-current='page'] {
+    border-color: rgb(255 212 119 / 24%);
+    background: rgb(255 212 119 / 10%);
     color: #ffd477;
+  }
+  @media (max-width: 34rem) {
+    nav {
+      width: 100%;
+    }
+
+    nav a {
+      flex: 1 1 auto;
+      padding-inline: 0.45rem;
+      text-align: center;
+    }
   }
   button {
     font: inherit;

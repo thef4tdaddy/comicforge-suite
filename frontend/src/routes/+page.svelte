@@ -337,7 +337,7 @@
       </section>
     {/if}
 
-    <div class="grid">
+    <div class="grid overview">
       <section class="panel surface" aria-labelledby="scheduler-heading">
         <div class="panel-header">
           <div>
@@ -389,6 +389,13 @@
 
         {#if dashboard.lifecycle.cycle_progress && dashboard.lifecycle.cycle_progress.phase !== 'idle'}
           <div class="progress-box">
+            {#if dashboard.lifecycle.cycle_progress.phase === 'archive_planning' && dashboard.lifecycle.cycle_progress.volumes_total > 0 && dashboard.lifecycle.cycle_progress.volumes_processed <= dashboard.lifecycle.cycle_progress.volumes_total}
+              <progress
+                aria-label="Archive planning progress"
+                value={dashboard.lifecycle.cycle_progress.volumes_processed}
+                max={dashboard.lifecycle.cycle_progress.volumes_total}
+              ></progress>
+            {/if}
             <p class="progress-line">
               {formatCyclePhase(dashboard.lifecycle.cycle_progress.phase)}:
               <strong>
@@ -432,8 +439,8 @@
 
       <section class="panel surface" aria-labelledby="queue-heading">
         <p class="eyebrow">QUEUE &amp; DELIVERIES</p>
-        <h2 id="queue-heading">Job totals</h2>
-        <dl class="metrics">
+        <h2 id="queue-heading">Work queue</h2>
+        <dl class="metrics queue-metrics">
           <div>
             <dt>Queued</dt>
             <dd>{dashboard.queue_counts.queued ?? 0}</dd>
@@ -442,11 +449,19 @@
             <dt>Running</dt>
             <dd>{dashboard.queue_counts.running ?? 0}</dd>
           </div>
-          <div>
+          <div
+            class={{
+              'needs-attention': (dashboard.queue_counts.review ?? 0) > 0,
+            }}
+          >
             <dt>Review</dt>
             <dd>{dashboard.queue_counts.review ?? 0}</dd>
           </div>
-          <div>
+          <div
+            class={{
+              'needs-attention': (dashboard.queue_counts.failed ?? 0) > 0,
+            }}
+          >
             <dt>Failed</dt>
             <dd>{dashboard.queue_counts.failed ?? 0}</dd>
           </div>
@@ -458,11 +473,11 @@
             <dt>Pending deliveries</dt>
             <dd>{deliveryCounts.pending}</dd>
           </div>
-          <div>
+          <div class={{ 'needs-attention': deliveryCounts.review > 0 }}>
             <dt>Deliveries in review</dt>
             <dd>{deliveryCounts.review}</dd>
           </div>
-          <div>
+          <div class={{ 'needs-attention': deliveryCounts.failed > 0 }}>
             <dt>Failed deliveries</dt>
             <dd>{deliveryCounts.failed}</dd>
           </div>
@@ -475,10 +490,53 @@
       </section>
     </div>
 
+    <section class="panel surface" aria-labelledby="activity-heading">
+      <div class="panel-header">
+        <div>
+          <h2 id="activity-heading">Recent jobs</h2>
+        </div>
+        <a class="action-link" href={resolve('/operations')}>
+          View details in Diagnostics
+        </a>
+      </div>
+      {#if latestJobs.length === 0}
+        <p class="status-detail">No jobs recorded yet.</p>
+      {:else}
+        <ul class="activity-list">
+          {#each latestJobs as job (job.id)}
+            <li>
+              <span class="activity-title">{job.title}</span>
+              <span class="activity-meta">
+                <span
+                  class={[
+                    'pill',
+                    {
+                      ok: job.tone === 'ok',
+                      warn: job.tone === 'warn',
+                      err: job.tone === 'err',
+                    },
+                  ]}
+                >
+                  {job.outcome}
+                </span>
+                {#if job.relativeTime}
+                  <time
+                    class="muted activity-time"
+                    title={job.timestampTitle ?? undefined}
+                  >
+                    {job.relativeTime}
+                  </time>
+                {/if}
+              </span>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </section>
+
     <div class="grid">
       <section class="panel surface" aria-labelledby="integrations-heading">
-        <p class="eyebrow">INTEGRATIONS</p>
-        <h2 id="integrations-heading">Configured vs verified</h2>
+        <h2 id="integrations-heading">Integrations</h2>
         <div class="badge-list">
           {#if dashboard.integrations}
             {#each ['kapowarr', 'kavita', 'discord'] as const as svc (svc)}
@@ -528,8 +586,7 @@
       </section>
 
       <section class="panel surface" aria-labelledby="modules-heading">
-        <p class="eyebrow">MODULES</p>
-        <h2 id="modules-heading">Active capabilities</h2>
+        <h2 id="modules-heading">Modules</h2>
         {#if dashboard.modules}
           <div class="badge-list">
             {#each Object.entries(dashboard.modules).filter(([, info]) => info.implemented) as [name, mod] (name)}
@@ -565,51 +622,6 @@
         {/each}
       </section>
     {/if}
-
-    <section class="panel surface" aria-labelledby="activity-heading">
-      <div class="panel-header">
-        <div>
-          <p class="eyebrow">RECENT ACTIVITY</p>
-          <h2 id="activity-heading">Latest jobs</h2>
-        </div>
-        <a class="action-link" href={resolve('/operations')}>
-          View details in Diagnostics
-        </a>
-      </div>
-      {#if latestJobs.length === 0}
-        <p class="status-detail">No jobs recorded yet.</p>
-      {:else}
-        <ul class="activity-list">
-          {#each latestJobs as job (job.id)}
-            <li>
-              <span class="activity-title">{job.title}</span>
-              <span class="activity-meta">
-                <span
-                  class={[
-                    'pill',
-                    {
-                      ok: job.tone === 'ok',
-                      warn: job.tone === 'warn',
-                      err: job.tone === 'err',
-                    },
-                  ]}
-                >
-                  {job.outcome}
-                </span>
-                {#if job.relativeTime}
-                  <time
-                    class="muted activity-time"
-                    title={job.timestampTitle ?? undefined}
-                  >
-                    {job.relativeTime}
-                  </time>
-                {/if}
-              </span>
-            </li>
-          {/each}
-        </ul>
-      {/if}
-    </section>
   {/if}
 </div>
 
@@ -754,13 +766,13 @@
   .grid {
     display: grid;
     gap: 1.25rem;
-    grid-template-columns: repeat(auto-fit, minmax(21rem, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr));
   }
 
   .metrics {
     display: grid;
     gap: 0.8rem;
-    grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr));
     margin: 1rem 0 0;
   }
 
@@ -855,6 +867,60 @@
     flex-shrink: 0;
     text-align: right;
     white-space: nowrap;
+  }
+
+  .status-banner {
+    background: linear-gradient(115deg, #24243b, #191c31 72%);
+  }
+
+  .panel-header {
+    flex-wrap: wrap;
+  }
+
+  .queue-metrics > div {
+    padding: 0.55rem 0.65rem;
+    border-radius: 0.55rem;
+    background: #14172a;
+  }
+
+  .queue-metrics dd {
+    font-size: 1.2rem;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .queue-metrics .needs-attention {
+    background: rgb(255 212 119 / 10%);
+  }
+
+  .needs-attention :is(dt, dd) {
+    color: #ffd477;
+  }
+
+  .progress-box progress {
+    display: block;
+    width: 100%;
+    height: 0.55rem;
+    margin-bottom: 0.6rem;
+    accent-color: #ffd477;
+  }
+
+  @media (min-width: 58rem) {
+    .overview {
+      grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+    }
+  }
+
+  @media (max-width: 34rem) {
+    .activity-list li {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .activity-meta {
+      align-items: center;
+      flex-flow: row wrap;
+      gap: 0.5rem;
+      white-space: normal;
+    }
   }
 
   .activity-time {
