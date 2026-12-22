@@ -14,7 +14,7 @@ from comicforge.core.notifications.forgetag import (
     processing_embed,
     retention_embed,
 )
-from comicforge.integrations.comicvine import volume_cover_url
+from comicforge.integrations import comicvine
 
 
 def report(rows=(), scan="not_requested"):
@@ -244,12 +244,12 @@ def test_cover_lookup_is_bounded_and_rejects_untrusted_urls():
     ).encode()
     with patch("comicforge.integrations.comicvine.urllib.request.build_opener") as opener:
         opener.return_value.open.return_value = response
-        assert volume_cover_url("test-only-key", 123) == cover
-        assert volume_cover_url("test-only-key", 124) is None
+        assert comicvine._fetch_volume_cover("test-only-key", 123) == cover
+        assert comicvine._fetch_volume_cover("test-only-key", 124) is None
         response.__enter__.return_value.read.return_value = b"x" * (64 * 1024 + 1)
-        assert volume_cover_url("test-only-key", 123) is None
+        assert comicvine._fetch_volume_cover("test-only-key", 123) is None
         opener.return_value.open.side_effect = TimeoutError
-        assert volume_cover_url("test-only-key", 123) is None
+        assert comicvine._fetch_volume_cover("test-only-key", 123) is None
 
 
 def test_single_written_book_includes_optional_cover():
@@ -260,3 +260,40 @@ def test_single_written_book_includes_optional_cover():
     assert processing_embed(data, None, [])["thumbnail"] == {"url": cover}
     data["mode"] = "preview"
     assert "thumbnail" not in processing_embed(data, None, [])
+
+
+def test_cover_cache_reuses_urls_and_throttles_distinct_ids(monkeypatch):
+    cache = comicvine._CoverCache()
+    now = [100.0]
+    monkeypatch.setattr(comicvine.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(comicvine, "_CACHE_SIZE", 1)
+    url = "https://comicvine.gamespot.com/a/uploads/scale_small/example.jpg"
+    with patch.object(comicvine, "_fetch_volume_cover", return_value=url) as fetch:
+        assert cache.get("test-only-key", 123) == url
+        assert cache.get("test-only-key", 123) == url
+        assert cache.get("test-only-key", 124) is None
+        fetch.assert_called_once_with("test-only-key", 123)
+        now[0] += comicvine._REQUEST_INTERVAL
+        assert cache.get("test-only-key", 124) == url
+        assert list(cache.entries) == [124]
+        now[0] += comicvine._CACHE_TTL
+        assert cache.get("test-only-key", 124) == url
+        assert fetch.call_count == 3
+
+
+def test_cover_lookup_honors_rate_limit_retry_after(monkeypatch):
+    cache = comicvine._CoverCache()
+    now = [100.0]
+    monkeypatch.setattr(comicvine.time, "monotonic", lambda: now[0])
+    with patch.object(comicvine.urllib.request, "build_opener") as opener:
+        opener.return_value.open.side_effect = comicvine.HTTPError(
+            "https://comicvine.gamespot.com/api/", 429, "rate limit", {"Retry-After": "1800"}, None
+        )
+        assert cache.get("test-only-key", 123) is None
+        now[0] += 1799
+        assert cache.get("test-only-key", 124) is None
+        assert opener.call_count == 1
+        now[0] += 1
+        opener.return_value.open.side_effect = TimeoutError
+        assert cache.get("test-only-key", 124) is None
+        assert opener.call_count == 2
