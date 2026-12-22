@@ -240,11 +240,13 @@ def settings_router(
             if not config["enabled"] or not config["url"] or not key:
                 raise HTTPException(422, "Save an enabled Kavita connection first")
             client = KavitaClient(config["url"], key, timeout=5)
-            result = (
-                {"verified": client.verify_keep_list(list_id)}
-                if list_id is not None
-                else {"lists": client.reading_lists()}
-            )
+            if list_id is not None:
+                validated_list_id = int(list_id)
+                if validated_list_id < 1:
+                    raise HTTPException(422, "Keep list ID must be a positive integer")
+                result = {"verified": client.verify_keep_list(validated_list_id)}
+            else:
+                result = {"lists": client.reading_lists()}
             if registry.snapshot()["revision"] != snap["revision"]:
                 raise HTTPException(409, "Settings changed during the Kavita check")
             return response(result)

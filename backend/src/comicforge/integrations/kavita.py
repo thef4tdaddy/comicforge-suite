@@ -475,10 +475,16 @@ class KavitaClient:
         return self._keep_list(list_id)[1]
 
     def _keep_list(self, list_id: int) -> tuple[dict[str, Any], set[int]]:
-        info, _ = self._request(f"ReadingList?readingListId={list_id}")
-        if not isinstance(info, dict) or info.get("id") != list_id:
+        if isinstance(list_id, bool):
+            raise ValueError("Keep list ID must be a positive integer")
+        validated_id = int(list_id)
+        if validated_id < 1:
+            raise ValueError("Keep list ID must be a positive integer")
+        query = urllib.parse.urlencode({"readingListId": validated_id})
+        info, _ = self._request(f"ReadingList?{query}")
+        if not isinstance(info, dict) or info.get("id") != validated_id:
             raise KavitaError("Keep list unavailable")
-        items, _ = self._request(f"ReadingList/items?readingListId={list_id}")
+        items, _ = self._request(f"ReadingList/items?{query}")
         if not isinstance(items, list):
             raise KavitaError("Invalid Keep list")
         try:
