@@ -24,6 +24,7 @@ from comicforge.integrations.kapowarr.client import read_secret
 from comicforge.integrations.kapowarr.webhook import ImportWebhook
 from comicforge.integrations.kavita import KavitaClient
 from comicforge.modules.audit.retention import ConfirmedRetentionMapping, RetentionService
+from comicforge.modules.optimize.batches import OptimizationBatchService
 from comicforge.modules.tag.jobs import ForgeTagJobService
 from comicforge.modules.tag.reconciliation import (
     KapowarrReconciler,
@@ -110,13 +111,21 @@ class RuntimeLifecycle:
             notifier_factory=self._notifier_factory,
             clock=self._clock,
         )
+        self.optimize = OptimizationBatchService(
+            self.jobs,
+            self.settings,
+            kavita_factory=self._kavita_factory,
+            clock=self._clock,
+        )
 
         self._owner_lock = threading.Lock()
         self._cycle_lock = threading.Lock()
         self._progress_lock = threading.Lock()
         self._wake_event = threading.Event()
+        self._optimize_wake_event = threading.Event()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._optimize_thread: threading.Thread | None = None
         self._owner_id: str | None = None
         self._wake_reason: str | None = None
         self._started_once = False
@@ -170,6 +179,7 @@ class RuntimeLifecycle:
     def recover_on_startup(self) -> int:
         """Move any interrupted in-flight jobs to review; never blindly replay writes."""
         recovered = self.jobs.recover_interrupted()
+        self.optimize.recover_on_startup()
         now = self._clock()
         with self.jobs._connect() as db:
             db.execute(
@@ -200,23 +210,34 @@ class RuntimeLifecycle:
             self._thread = threading.Thread(
                 target=self._loop, name="comicforge-lifecycle", daemon=True
             )
+            self._optimize_wake_event.clear()
+            self._optimize_thread = threading.Thread(
+                target=self._optimize_loop, name="comicforge-optimize", daemon=True
+            )
             logger.info(
                 "ComicForge scheduler starting (recovered interrupted jobs: %d)",
                 recovered,
             )
             self._thread.start()
+            self._optimize_thread.start()
             return True
 
     def stop(self, *, timeout: float = 5.0) -> None:
         """Signal cooperative shutdown and wait up to timeout seconds for the loop to exit."""
         with self._owner_lock:
             thread = self._thread
+            opt_thread = self._optimize_thread
             owner_id = self._owner_id
             self._stop_event.set()
             self._wake_event.set()
+            self._optimize_wake_event.set()
         if thread is not None:
             thread.join(timeout=timeout)
+        if opt_thread is not None:
+            opt_thread.join(timeout=timeout)
         with self._owner_lock:
+            if opt_thread is None or not opt_thread.is_alive():
+                self._optimize_thread = None
             if thread is None or not thread.is_alive():
                 self._thread = None
                 self._owner_id = None
@@ -240,7 +261,15 @@ class RuntimeLifecycle:
             already_pending = self._wake_event.is_set()
             self._wake_reason = reason
             self._wake_event.set()
+            if reason == "settings_changed":
+                self._optimize_wake_event.set()
             return not already_pending
+
+    def wake_optimize(self, reason: str = "manual") -> None:
+        """Wake the independent ForgeOptimize worker loop."""
+        if not isinstance(reason, str) or not reason:
+            raise ValueError("Invalid wake reason")
+        self._optimize_wake_event.set()
 
     def current_webhook_token(self, environ: Mapping[str, str] | None = None) -> str | None:
         token = self.settings.credential("webhook_token")
@@ -1233,6 +1262,27 @@ class RuntimeLifecycle:
             self._wake_event.clear()
             return True
         return False
+
+    def _optimize_loop(self) -> None:
+        """Independent single-worker ForgeOptimize loop isolated from ForgeTag cycles."""
+        while not self._stop_event.is_set():
+            try:
+                self.optimize.reconcile_observers()
+                while not self._stop_event.is_set():
+                    outcome = self.optimize.run_next_item()
+                    if outcome is None:
+                        break
+            except Exception:
+                logger.exception("ForgeOptimize worker iteration failed")
+            if self._stop_event.is_set():
+                return
+            try:
+                poll_delay = float(self.settings.snapshot()["settings"].get("poll_seconds", 300))
+            except Exception:
+                poll_delay = 60.0
+            wait_seconds = max(5.0, min(poll_delay, 60.0))
+            if self._optimize_wake_event.wait(timeout=wait_seconds):
+                self._optimize_wake_event.clear()
 
 
 class DynamicImportWebhook:

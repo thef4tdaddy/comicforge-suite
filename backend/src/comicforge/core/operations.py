@@ -301,8 +301,19 @@ class OperationsService:
             },
             "forgeoptimize": {
                 "enabled": bool(modules_cfg["forgeoptimize"]),
-                "implemented": False,
-                "status": "planned",
+                "implemented": True,
+                "status": (
+                    "disabled"
+                    if not modules_cfg["forgeoptimize"]
+                    else (
+                        "observer_active"
+                        if any(
+                            obs.get("enabled")
+                            for obs in (cfg.get("optimize") or {}).get("observers", {}).values()
+                        )
+                        else "ready"
+                    )
+                ),
             },
             "forgelists": {
                 "enabled": bool(modules_cfg["forgelists"]),

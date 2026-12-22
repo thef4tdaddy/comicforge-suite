@@ -17,6 +17,16 @@
     type OpsJob,
     type RetentionReport,
   } from '../../lib/ops';
+  import {
+    canStartWriteBatch,
+    defaultOptimizeProfile,
+    sessionOptimizeRequest as optimizeRequest,
+    type OptimizeBatch,
+    type OptimizePreviewResult,
+    type OptimizeProfile,
+    type OptimizeReadingList,
+    type OptimizeSelectionScope,
+  } from '../../lib/optimize';
 
   let signedIn = $state(false);
   let dashboard = $state<DashboardData | null>(null);
@@ -57,6 +67,18 @@
     }
   }
   let retention = $state<RetentionReport | null>(null);
+  let optimizeBatches = $state<OptimizeBatch[]>([]);
+  let optimizeReadingLists = $state<OptimizeReadingList[]>([]);
+  let optimizeScope = $state<OptimizeSelectionScope>('archives');
+  let optimizeLibraryId = $state('');
+  let optimizeArchivesText = $state('');
+  let optimizeSeriesText = $state('');
+  let optimizeReadingListId = $state('');
+  let optimizeMaxArchives = $state('');
+  let optimizeProfile = $state<OptimizeProfile>(defaultOptimizeProfile());
+  let optimizeKeepOriginals = $state(false);
+  let optimizePreview = $state<OptimizePreviewResult | null>(null);
+  let optimizeConfirmWrite = $state(false);
   let reportJson = $state('');
   let filterLibrary = $state('');
   let filterStatus = $state('');
@@ -136,6 +158,18 @@
       jobs = jobRes.jobs;
       deliveries = delRes.deliveries;
       retention = retRes;
+      if (dash.modules?.forgeoptimize?.enabled) {
+        try {
+          const batchRes = await optimizeRequest<{ batches: OptimizeBatch[] }>(
+            '/batches',
+          );
+          if (!destroyed && reqGen === getAuthGeneration() && signedIn) {
+            optimizeBatches = batchRes.batches;
+          }
+        } catch {
+          // Keep existing batch list if optimize status is temporarily unavailable.
+        }
+      }
       schedulePoll();
     } catch (error) {
       if (destroyed || reqGen !== getAuthGeneration() || !signedIn) {
@@ -172,6 +206,132 @@
     destroyed = true;
     stopPolling();
   });
+
+  function buildOptimizePayload(mode: 'preview' | 'write') {
+    const maxVal = optimizeMaxArchives.trim()
+      ? Number(optimizeMaxArchives.trim())
+      : null;
+    const base: Record<string, unknown> = {
+      scope_type: optimizeScope,
+      mode,
+      profile: optimizeProfile,
+      max_archives: maxVal && maxVal > 0 ? maxVal : null,
+    };
+    if (optimizeLibraryId.trim()) {
+      base.library_id = optimizeLibraryId.trim();
+    }
+    if (optimizeScope === 'archives') {
+      base.archives = optimizeArchivesText
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((relative_path) => ({
+          library_id: optimizeLibraryId.trim() || null,
+          relative_path,
+        }));
+    } else if (optimizeScope === 'series') {
+      base.series = optimizeSeriesText
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean);
+    } else if (optimizeScope === 'reading_list') {
+      base.reading_list_id = Number(optimizeReadingListId.trim()) || null;
+    }
+    return base;
+  }
+
+  async function loadOptimizeReadingLists() {
+    busy = true;
+    try {
+      const res = await optimizeRequest<{
+        reading_lists: OptimizeReadingList[];
+      }>('/reading-lists');
+      optimizeReadingLists = res.reading_lists;
+      notice = `Loaded ${res.reading_lists.length} Kavita reading list(s).`;
+    } catch (error) {
+      notice =
+        error instanceof Error
+          ? error.message
+          : 'Could not load Kavita reading lists.';
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function runOptimizePreview(targetMode: 'preview' | 'write') {
+    busy = true;
+    optimizeConfirmWrite = false;
+    try {
+      optimizePreview = await optimizeRequest<OptimizePreviewResult>(
+        '/preview',
+        'POST',
+        buildOptimizePayload(targetMode),
+      );
+      notice = `Preview ready: ${optimizePreview.eligible_count} eligible, ${optimizePreview.skipped_count} skipped, ${optimizePreview.unresolved_count} unresolved.`;
+    } catch (error) {
+      notice =
+        error instanceof Error ? error.message : 'Could not preview selection.';
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function startOptimizeBatch(mode: 'preview' | 'write') {
+    if (
+      mode === 'write' &&
+      !canStartWriteBatch(
+        optimizePreview,
+        optimizeProfile,
+        optimizeConfirmWrite,
+      )
+    ) {
+      notice = 'Preview and explicitly confirm the write batch first.';
+      return;
+    }
+    busy = true;
+    try {
+      const payload = {
+        ...buildOptimizePayload(mode),
+        keep_originals: optimizeKeepOriginals,
+        confirm_write: mode === 'write' ? optimizeConfirmWrite : false,
+        expected_count: optimizePreview ? optimizePreview.eligible_count : null,
+      };
+      const batch = await optimizeRequest<OptimizeBatch>(
+        '/batches',
+        'POST',
+        payload,
+      );
+      optimizeConfirmWrite = false;
+      notice = `Started ForgeOptimize ${mode} batch (${batch.eligible_items} eligible archive(s)).`;
+      await refreshAll();
+    } catch (error) {
+      notice =
+        error instanceof Error
+          ? error.message
+          : 'Could not start optimization batch.';
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function controlOptimizeBatch(
+    batchId: string,
+    action: 'pause' | 'resume' | 'cancel',
+  ) {
+    busy = true;
+    try {
+      await optimizeRequest(`/batches/${batchId}/${action}`, 'POST');
+      notice = `Optimization batch ${action} requested.`;
+      await refreshAll();
+    } catch (error) {
+      notice =
+        error instanceof Error
+          ? error.message
+          : `Could not ${action} optimization batch.`;
+    } finally {
+      busy = false;
+    }
+  }
 
   async function cancelJob(id: string) {
     busy = true;
@@ -658,6 +818,243 @@
       <textarea rows="10" readonly value={reportJson}></textarea>
     {/if}
   </section>
+
+  {#if dashboard.modules?.forgeoptimize?.enabled}
+    <section id="optimize" class="surface">
+      <div class="row-between">
+        <h2>ForgeOptimize</h2>
+        <span>{dashboard.modules.forgeoptimize.status}</span>
+      </div>
+      <p>
+        Explicit selection and resumable batches. Preview first before starting
+        any write batch.
+      </p>
+      <div class="filters">
+        <label>
+          Selection scope
+          <select
+            bind:value={optimizeScope}
+            onchange={() => {
+              optimizePreview = null;
+              optimizeConfirmWrite = false;
+            }}
+          >
+            <option value="archives">Individual archives</option>
+            <option value="series">Series folders</option>
+            <option value="reading_list">Kavita reading list</option>
+            <option value="library">Entire library (explicit)</option>
+          </select>
+        </label>
+        {#if optimizeScope !== 'reading_list'}
+          <label>
+            Library ID
+            <input
+              type="text"
+              bind:value={optimizeLibraryId}
+              placeholder="e.g. comics"
+            />
+          </label>
+        {/if}
+        {#if optimizeScope === 'reading_list'}
+          <label>
+            Kavita reading list ID
+            <input
+              type="number"
+              min="1"
+              bind:value={optimizeReadingListId}
+              placeholder="Reading list ID"
+            />
+          </label>
+          <button onclick={loadOptimizeReadingLists} disabled={busy}>
+            Load Kavita lists
+          </button>
+          {#if optimizeReadingLists.length > 0}
+            <label>
+              Pick list
+              <select
+                onchange={(event) => {
+                  optimizeReadingListId = event.currentTarget.value;
+                }}
+              >
+                <option value="">Select…</option>
+                {#each optimizeReadingLists as item (item.id)}
+                  <option value={String(item.id)}>{item.title}</option>
+                {/each}
+              </select>
+            </label>
+          {/if}
+        {/if}
+        <label>
+          Max archives (trial cap)
+          <input
+            type="number"
+            min="1"
+            bind:value={optimizeMaxArchives}
+            placeholder="All eligible"
+          />
+        </label>
+        <label>
+          Compression
+          <select
+            value={optimizeProfile.mode}
+            onchange={(event) => {
+              const mode = event.currentTarget.value as 'lossless' | 'lossy';
+              optimizeProfile.mode = mode;
+              if (mode === 'lossless') optimizeProfile.allow_lossy = false;
+              optimizePreview = null;
+              optimizeConfirmWrite = false;
+            }}
+          >
+            <option value="lossless">Lossless WebP (default)</option>
+            <option value="lossy">Lossy WebP (opt-in)</option>
+          </select>
+        </label>
+      </div>
+      {#if optimizeScope === 'archives'}
+        <label>
+          Archive relative paths (one per line)
+          <textarea
+            rows="3"
+            bind:value={optimizeArchivesText}
+            placeholder="Series/Issue 01.cbz"></textarea>
+        </label>
+      {:else if optimizeScope === 'series'}
+        <label>
+          Series folder prefixes (one per line)
+          <textarea
+            rows="3"
+            bind:value={optimizeSeriesText}
+            placeholder="Batman"></textarea>
+        </label>
+      {/if}
+      {#if optimizeProfile.mode === 'lossy'}
+        <label class="delivery-select">
+          <input type="checkbox" bind:checked={optimizeProfile.allow_lossy} />
+          Explicitly opt in to lossy compression
+        </label>
+      {/if}
+      <label class="delivery-select">
+        <input type="checkbox" bind:checked={optimizeKeepOriginals} />
+        Keep original archive copies in state backup (trial runs)
+      </label>
+      <div class="actions">
+        <button onclick={() => runOptimizePreview('preview')} disabled={busy}>
+          Preview selection
+        </button>
+        <button onclick={() => runOptimizePreview('write')} disabled={busy}>
+          Preview for write
+        </button>
+        <button
+          onclick={() => startOptimizeBatch('preview')}
+          disabled={busy ||
+            !optimizePreview ||
+            optimizePreview.eligible_count === 0}
+        >
+          Start preview batch
+        </button>
+      </div>
+
+      {#if optimizePreview}
+        <p>
+          <strong>Scope:</strong>
+          {optimizePreview.scope_type} ·
+          <strong>Profile:</strong>
+          {optimizePreview.profile.mode}
+          {optimizePreview.profile.target_format} ·
+          <strong>Eligible:</strong>
+          {optimizePreview.eligible_count} ·
+          <strong>Skipped:</strong>
+          {optimizePreview.skipped_count} ·
+          <strong>Unresolved:</strong>
+          {optimizePreview.unresolved_count}
+        </p>
+        {#if optimizePreview.mode === 'write' && optimizePreview.eligible_count > 0}
+          <label class="delivery-select">
+            <input type="checkbox" bind:checked={optimizeConfirmWrite} />
+            Confirm write batch for {optimizePreview.eligible_count} archive(s) ({optimizePreview.scope_type},
+            {optimizePreview.profile.mode}
+            {optimizePreview.profile.target_format})
+          </label>
+          <div class="actions">
+            <button
+              class="primary"
+              onclick={() => startOptimizeBatch('write')}
+              disabled={busy ||
+                !canStartWriteBatch(
+                  optimizePreview,
+                  optimizeProfile,
+                  optimizeConfirmWrite,
+                )}
+            >
+              Start write batch
+            </button>
+          </div>
+        {/if}
+      {/if}
+
+      {#if optimizeBatches.length > 0}
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Source</th>
+                <th>Scope</th>
+                <th>Mode</th>
+                <th>Status</th>
+                <th>Progress</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each optimizeBatches as batch (batch.id)}
+                <tr>
+                  <td>{batch.source}</td>
+                  <td>
+                    {batch.scope_type}{batch.library_id
+                      ? ` (${batch.library_id})`
+                      : ''}
+                  </td>
+                  <td>{batch.mode}</td>
+                  <td>{batch.status}</td>
+                  <td>
+                    {batch.completed_items}/{batch.eligible_items} done ·
+                    {batch.queued_items} queued · {batch.skipped_items} skipped ·
+                    {batch.unresolved_items} unresolved
+                  </td>
+                  <td class="actions">
+                    {#if batch.status === 'queued' || batch.status === 'running'}
+                      <button
+                        onclick={() => controlOptimizeBatch(batch.id, 'pause')}
+                        disabled={busy}
+                      >
+                        Pause
+                      </button>
+                    {/if}
+                    {#if batch.status === 'paused'}
+                      <button
+                        onclick={() => controlOptimizeBatch(batch.id, 'resume')}
+                        disabled={busy}
+                      >
+                        Resume
+                      </button>
+                    {/if}
+                    {#if batch.status === 'queued' || batch.status === 'running' || batch.status === 'paused'}
+                      <button
+                        onclick={() => controlOptimizeBatch(batch.id, 'cancel')}
+                        disabled={busy}
+                      >
+                        Cancel
+                      </button>
+                    {/if}
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+    </section>
+  {/if}
 
   <section class="surface" aria-labelledby="mon-title">
     <h2 id="mon-title">Monitoring endpoints (Uptime Kuma)</h2>

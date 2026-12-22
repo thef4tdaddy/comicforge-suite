@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 
 from comicforge.api.auth import admin_auth_router
 from comicforge.api.operations import operations_router
+from comicforge.api.optimize import optimize_router
 from comicforge.api.settings import settings_router
 from comicforge.core.admin_auth import AdminAuth
 from comicforge.core.config import Settings
@@ -133,6 +134,7 @@ def create_app(
         settings_router(state, external, on_settings_changed=_wake_on_settings_change)
     )
     application.include_router(operations_router(get_ops))
+    application.include_router(optimize_router(get_lifecycle))
     application.mount("/hooks", _LazyWebhookMount(get_lifecycle), name="hooks")
 
     @application.get("/api/health")

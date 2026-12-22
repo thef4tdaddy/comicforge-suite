@@ -492,6 +492,27 @@ class KavitaClient:
         except (KeyError, TypeError, ValueError):
             raise KavitaError("Invalid Keep list") from None
 
+    def reading_list_items(self, list_id: int) -> dict[str, Any]:
+        """Fetch one Kavita reading list and its ordered items read-only."""
+        if isinstance(list_id, bool) or type(list_id) is not int or list_id <= 0:
+            raise ValueError("Kavita reading list ID must be a positive integer")
+        validated_id = int(list_id)
+        query = urllib.parse.urlencode({"readingListId": validated_id})
+        info, _ = self._request(f"ReadingList?{query}")
+        if not isinstance(info, dict) or info.get("id") != validated_id:
+            raise KavitaError("Reading list unavailable")
+        items, _ = self._request(f"ReadingList/items?{query}")
+        if not isinstance(items, list):
+            raise KavitaError("Invalid reading list items")
+        title = info.get("title")
+        return {
+            "id": validated_id,
+            "title": str(title).strip()
+            if isinstance(title, str) and title.strip()
+            else f"Reading list {validated_id}",
+            "items": [item for item in items if isinstance(item, dict)],
+        }
+
     def chapter(self, chapter_id: int) -> dict[str, Any]:
         chapter, _ = self._request(f"Series/chapter?chapterId={chapter_id}")
         if not isinstance(chapter, dict) or chapter.get("id") != chapter_id:
