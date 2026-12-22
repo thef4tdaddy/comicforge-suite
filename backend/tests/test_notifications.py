@@ -14,6 +14,7 @@ from comicforge.core.notifications.forgetag import (
     processing_embed,
     retention_embed,
 )
+from comicforge.integrations.comicvine import volume_cover_url
 
 
 def report(rows=(), scan="not_requested"):
@@ -227,3 +228,35 @@ def test_corrupt_state_and_raw_error_remain_private(tmp_path):
         assert send.call_count == 1
         assert "private-token" not in str(send.call_args)
         assert "private-token" not in state_file.read_text()
+
+
+def test_cover_lookup_is_bounded_and_rejects_untrusted_urls():
+    response = MagicMock()
+    cover = "https://comicvine.gamespot.com/a/uploads/scale_small/example.jpg"
+    response.__enter__.return_value.read.return_value = json.dumps(
+        {
+            "status_code": 1,
+            "results": {
+                "id": 123,
+                "image": {"small_url": "https://other.example/cover.jpg", "thumb_url": cover},
+            },
+        }
+    ).encode()
+    with patch("comicforge.integrations.comicvine.urllib.request.build_opener") as opener:
+        opener.return_value.open.return_value = response
+        assert volume_cover_url("test-only-key", 123) == cover
+        assert volume_cover_url("test-only-key", 124) is None
+        response.__enter__.return_value.read.return_value = b"x" * (64 * 1024 + 1)
+        assert volume_cover_url("test-only-key", 123) is None
+        opener.return_value.open.side_effect = TimeoutError
+        assert volume_cover_url("test-only-key", 123) is None
+
+
+def test_single_written_book_includes_optional_cover():
+    rows = [{"file": "series/issue.cbz", "status": "written"}]
+    data = report(rows)
+    cover = "https://comicvine.gamespot.com/a/uploads/scale_small/example.jpg"
+    data["series_cover_url"] = cover
+    assert processing_embed(data, None, [])["thumbnail"] == {"url": cover}
+    data["mode"] = "preview"
+    assert "thumbnail" not in processing_embed(data, None, [])

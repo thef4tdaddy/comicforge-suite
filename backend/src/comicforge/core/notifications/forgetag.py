@@ -18,7 +18,8 @@ def processing_embed(
             "❌ Processing paused",
             error,
             "error",
-            [("Next step", "Automatic retry is scheduled. Check the service logs.", False)],
+            [("Next step", "Open ComicForge Diagnostics for runtime details.", False)],
+            module="ForgeTag",
         )
 
     assert report is not None
@@ -41,7 +42,7 @@ def processing_embed(
             ]
         )
         books = "\n".join(
-            "• " + Path(row["file"]).name.replace("`", "").replace("\n", " ")[:110]
+            "• " + Path(row["file"]).stem.replace("`", "").replace("\n", " ")[:110]
             for row in changed[:4]
         )
         if len(changed) > 4:
@@ -63,12 +64,17 @@ def processing_embed(
     if preview:
         title = "🧪 Preview • " + title
         details = "No comic files changed.\n" + details
-    return embed(
+    card = embed(
         title,
         details,
         "preview" if preview else ("warning" if warning else "success"),
         fields,
+        module="ForgeTag",
     )
+    cover = report.get("series_cover_url")
+    if not preview and len(changed) == 1 and isinstance(cover, str):
+        card["thumbnail"] = {"url": cover}
+    return card
 
 
 def retention_embed(event: dict[str, object], remaining: int | None = None) -> dict[str, object]:
@@ -181,7 +187,7 @@ class ForgeTagNotificationAdapter:
                     lines.append("… and " + str(len(changed) - 8) + " more files")
             if new_attention:
                 lines.append(
-                    f"{new_attention} new items need attention; see report.json (review/unmapped)."
+                    f"{new_attention} new items need attention; open Diagnostics for review."
                 )
             connection = report.get("kavita_connection", {}).get("status", "unknown")
             scan = report.get("scan_request", "not_requested")
