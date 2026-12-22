@@ -40,8 +40,9 @@
 </script>
 
 <div class="shell">
+  <a class="skip-link" href="#main-content">Skip to content</a>
   <AppHeader {active} onLock={$adminUnlocked ? lock : undefined} />
-  <main id="main-content">
+  <main id="main-content" tabindex="-1">
     {#if active}<h1>{titles[active]}</h1>{/if}
     {#key lockRevision}
       {@render children()}
@@ -75,6 +76,18 @@
   :global(select),
   :global(textarea) {
     font: inherit;
+  }
+  .skip-link {
+    position: absolute;
+    z-index: 2;
+    inset-block-start: 0.5rem;
+    padding: 0.55rem 0.8rem;
+    border-radius: 0.4rem;
+    background: #ffd477;
+    color: #101222;
+  }
+  .skip-link:not(:focus) {
+    clip-path: inset(50%);
   }
   .shell {
     width: min(100% - 2.5rem, 72rem);
