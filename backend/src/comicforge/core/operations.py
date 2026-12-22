@@ -13,6 +13,7 @@ from comicforge.core.lifecycle import RuntimeLifecycle
 from comicforge.core.notifications.discord import DiscordNotifier
 from comicforge.core.notifications.forgetag import ForgeTagNotificationAdapter
 from comicforge.core.settings import SettingsStore
+from comicforge.integrations.comicvine import volume_cover_url
 from comicforge.integrations.delivery import DeliveryState, ExternalDeliveryService
 from comicforge.modules.tag.jobs import ForgeTagJobService
 
@@ -440,7 +441,7 @@ class OperationsService:
 
     def notify_cycle_transition(
         self,
-        files: list[dict[str, str]] | None = None,
+        files: list[dict[str, str | int]] | None = None,
         *,
         mode: str = "preview",
         scan_request: str = "not_requested",
@@ -476,5 +477,15 @@ class OperationsService:
             "scan_request": "not_requested" if mode == "preview" else scan_request,
             "kavita_connection": {"status": kavita_status},
         }
+        if mode == "write":
+            changed = [row for row in files or [] if row.get("status") in ("written", "converted")]
+            if len(changed) == 1:
+                volume_id = changed[0].get("comicvine_id")
+                if type(volume_id) is int and volume_id > 0:
+                    api_key = self.settings.credential("comicvine_api_key")
+                    if api_key:
+                        cover = volume_cover_url(api_key, volume_id)
+                        if cover:
+                            report["series_cover_url"] = cover
         adapter.update(report=report)
         return True

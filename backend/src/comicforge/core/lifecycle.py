@@ -714,7 +714,7 @@ class RuntimeLifecycle:
 
                 # In explicit write mode, promote confirmed previews to pinned write jobs,
                 # record pre-mutation delivery intents, and run only ForgeTag write/rollback jobs.
-                write_files: list[dict[str, str]] = []
+                write_files: list[dict[str, str | int]] = []
                 delivery_report = DeliveryCycleReport()
                 if mode == "write" and report.status == "completed":
                     tag_service = ForgeTagJobService(self.jobs, self.settings)
@@ -774,9 +774,14 @@ class RuntimeLifecycle:
                                 "written",
                                 "converted",
                             ):
-                                write_files.append(
-                                    {"file": done.relative_path, "status": str(done_action)}
-                                )
+                                row: dict[str, str | int] = {
+                                    "file": done.relative_path,
+                                    "status": str(done_action),
+                                }
+                                volume_id = done.payload.get("comicvine_id")
+                                if type(volume_id) is int and volume_id > 0:
+                                    row["comicvine_id"] = volume_id
+                                write_files.append(row)
                             elif done.status == "review":
                                 write_files.append({"file": done.relative_path, "status": "review"})
                     if write_files:
@@ -1098,7 +1103,7 @@ class RuntimeLifecycle:
         *,
         mode: str,
         report: ReconciliationReport,
-        write_files: list[dict[str, str]],
+        write_files: list[dict[str, str | int]],
         delivery_report: DeliveryCycleReport,
         failed: bool,
     ) -> None:

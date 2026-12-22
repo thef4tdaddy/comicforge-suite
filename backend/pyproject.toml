@@ -16,13 +16,13 @@ dependencies = [
 
 [project.optional-dependencies]
 conversion = ["libarchive-c==5.3"]
-optimize = ["pillow>=11.1,<13"]
+optimize = ["pillow>=13.0,<14"]
 dev = [
     "httpx>=0.28.1,<1",
     "libarchive-c==5.3",
-    "pillow>=11.1,<13",
-    "pytest>=8.4,<9",
-    "pytest-cov>=6.2,<7",
+    "pillow>=13.0,<14",
+    "pytest>=8.4,<10",
+    "pytest-cov>=6.2,<8",
     "ruff>=0.11,<1",
 ]
 
