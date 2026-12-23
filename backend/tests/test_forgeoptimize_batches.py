@@ -638,7 +638,6 @@ def test_write_preview_rejects_different_series_with_same_count(tmp_path: Path) 
         "library_id": "comics",
         "mode": "write",
         "profile": _small_lossless_profile(),
-        "scan_libraries": False,
     }
     preview = service.preview_selection(**selection, series=["Doom"])
     assert preview["eligible_count"] == 1

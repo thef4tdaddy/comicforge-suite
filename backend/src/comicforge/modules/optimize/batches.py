@@ -339,8 +339,10 @@ class OptimizationBatchService:
         profile_hash: str | None = None,
         mode: BatchMode = "preview",
     ) -> dict[str, dict[str, Any]]:
-        ranges = [(prefix + "/", prefix + "0") for prefix in prefixes or []]
-        clause = " OR ".join("(relative_path >= ? AND relative_path < ?)" for _ in ranges)
+        ranges = [(prefix, prefix + "/", prefix + "0") for prefix in prefixes or []]
+        clause = " OR ".join(
+            "(relative_path = ? OR (relative_path >= ? AND relative_path < ?))" for _ in ranges
+        )
         selection = f" AND ({clause})" if clause else ""
         with self.jobs._connect() as db:
             rows = db.execute(
