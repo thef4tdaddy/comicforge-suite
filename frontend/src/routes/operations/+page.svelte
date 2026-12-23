@@ -57,7 +57,7 @@
         selectedDismissible,
       );
       selectedDeliveries = [];
-      await fetchOperations(true);
+      await refreshAll();
       notice = result.dismissed
         ? `Dismissed ${result.dismissed} delivery requests.`
         : 'No selected delivery requests are still eligible for dismissal.';
@@ -114,16 +114,23 @@
       search: search.trim(),
     };
     jobPage = 0;
-    void refreshAll();
+    void loadJobPage(true);
   }
 
   function changeJobPage(delta: number) {
     jobPage += delta;
-    void refreshAll();
+    void loadJobPage(true);
   }
   let busy = $state(false);
   let notice = $state('');
   let refreshWarning = $state('');
+  let jobError = $state('');
+  let jobsLoading = $state(false);
+  let runtimeRefreshFailed = $state(false);
+  let jobRequest = 0;
+  let refreshRequest = 0;
+  let lastPanelRefresh = 0;
+  const panelRefreshIntervalMs = 30_000;
   let pendingRollbackId = $state<string | null>(null);
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let destroyed = false;
@@ -135,13 +142,64 @@
     }
   }
 
+  function sessionIsCurrent(generation: number) {
+    return !destroyed && signedIn && generation === getAuthGeneration();
+  }
+
+  function expireSession(error: unknown): boolean {
+    if (!(error instanceof OpsRequestError) || error.status !== 401)
+      return false;
+    stopPolling();
+    signedIn = false;
+    dashboard = null;
+    jobs = [];
+    deliveries = [];
+    retention = null;
+    optimizeBatches = [];
+    notice = 'Your session expired. Sign in again.';
+    return true;
+  }
+
   function schedulePoll() {
     stopPolling();
-    if (destroyed || !signedIn) return;
-    const delay = dashboardPollIntervalMs(dashboard?.lifecycle.last_status);
+    if (destroyed || !signedIn || document.hidden) return;
+    const delay = optimizeWorkspace
+      ? panelRefreshIntervalMs
+      : dashboardPollIntervalMs(dashboard?.lifecycle.last_status);
     pollTimer = setTimeout(() => {
-      void fetchOperations(true);
+      if (!dashboard || Date.now() - lastPanelRefresh >= panelRefreshIntervalMs)
+        void fetchOperations(true);
+      else void refreshRuntime();
     }, delay);
+  }
+
+  async function refreshRuntime() {
+    const generation = getAuthGeneration();
+    const request = refreshRequest;
+    try {
+      const lifecycle =
+        await opsRequest<DashboardData['lifecycle']>('/runtime');
+      if (
+        sessionIsCurrent(generation) &&
+        request === refreshRequest &&
+        dashboard
+      ) {
+        dashboard = { ...dashboard, lifecycle };
+        runtimeRefreshFailed = false;
+      }
+    } catch (error) {
+      if (sessionIsCurrent(generation) && request === refreshRequest) {
+        if (!expireSession(error)) runtimeRefreshFailed = true;
+      }
+    } finally {
+      if (sessionIsCurrent(generation) && request === refreshRequest)
+        schedulePoll();
+    }
+  }
+
+  function handleVisibilityChange() {
+    if (document.hidden) stopPolling();
+    else if (signedIn && !busy) void fetchOperations(true);
   }
 
   const monitorPaths = [
@@ -167,110 +225,123 @@
     }
   }
 
+  async function loadJobPage(reset = false) {
+    if (!signedIn) return;
+    const generation = getAuthGeneration();
+    const request = ++jobRequest;
+    const query = new SvelteURLSearchParams({
+      limit: String(jobPageSize + 1),
+      offset: String(jobPage * jobPageSize),
+    });
+    if (appliedFilters.library) query.set('library_id', appliedFilters.library);
+    if (appliedFilters.status) query.set('status', appliedFilters.status);
+    if (appliedFilters.search) query.set('search', appliedFilters.search);
+
+    if (reset) {
+      jobs = [];
+      hasMoreJobs = false;
+    }
+    jobsLoading = reset || jobsLoading;
+    jobError = '';
+    try {
+      const result = await opsRequest<{ jobs: OpsJob[] }>(`/jobs?${query}`);
+      if (!sessionIsCurrent(generation) || request !== jobRequest) return;
+      jobs = result.jobs.slice(0, jobPageSize);
+      hasMoreJobs = result.jobs.length > jobPageSize;
+    } catch (error) {
+      if (!sessionIsCurrent(generation) || request !== jobRequest) return;
+      if (!expireSession(error)) jobError = 'Could not load job history.';
+    } finally {
+      if (request === jobRequest) jobsLoading = false;
+    }
+  }
+
   async function fetchOperations(silent = false) {
     if (!signedIn) return;
-    const reqGen = getAuthGeneration();
-    if (!silent) {
-      busy = true;
-      notice = '';
+    if (silent && busy) {
+      schedulePoll();
+      return;
     }
-    try {
-      const pageAtRequest = jobPage;
-      const filtersAtRequest = appliedFilters;
-      const query = new SvelteURLSearchParams({
-        limit: String(jobPageSize + 1),
-        offset: String(pageAtRequest * jobPageSize),
-      });
-      if (filtersAtRequest.library)
-        query.set('library_id', filtersAtRequest.library);
-      if (filtersAtRequest.status) query.set('status', filtersAtRequest.status);
-      if (filtersAtRequest.search) query.set('search', filtersAtRequest.search);
+    stopPolling();
+    const generation = getAuthGeneration();
+    const request = ++refreshRequest;
+    const workspace = optimizeWorkspace;
+    lastPanelRefresh = Date.now();
+    if (!silent) busy = true;
+    if (!workspace && (!silent || (!appliedFilters.search && jobPage === 0)))
+      void loadJobPage();
 
-      const [dash, jobRes, delRes] = await Promise.allSettled([
-        opsRequest<DashboardData>('/dashboard'),
-        opsRequest<{ jobs: OpsJob[] }>(`/jobs?${query}`),
-        opsRequest<{ deliveries: OpsDelivery[] }>('/deliveries'),
+    try {
+      const [dash, delRes] = await Promise.allSettled([
+        opsRequest<DashboardData>('/dashboard?include_records=false'),
+        workspace
+          ? Promise.resolve(null)
+          : opsRequest<{ deliveries: OpsDelivery[] }>('/deliveries'),
       ]);
-      if (destroyed || reqGen !== getAuthGeneration() || !signedIn) return;
-      for (const result of [dash, jobRes, delRes]) {
-        if (
-          result.status === 'rejected' &&
-          result.reason instanceof OpsRequestError &&
-          result.reason.status === 401
-        ) {
-          throw result.reason;
-        }
-      }
+      if (!sessionIsCurrent(generation) || request !== refreshRequest) return;
+
       const missing: string[] = [];
-      if (dash.status === 'fulfilled') dashboard = dash.value;
-      else missing.push('Runtime');
-      if (jobRes.status === 'fulfilled') {
-        if (pageAtRequest === jobPage && filtersAtRequest === appliedFilters) {
-          jobs = jobRes.value.jobs.slice(0, jobPageSize);
-          hasMoreJobs = jobRes.value.jobs.length > jobPageSize;
-        }
-      } else missing.push('Jobs');
-      if (delRes.status === 'fulfilled') deliveries = delRes.value.deliveries;
-      else missing.push('Deliveries');
+      if (dash.status === 'fulfilled') {
+        dashboard = dash.value;
+        runtimeRefreshFailed = false;
+      } else {
+        if (expireSession(dash.reason)) return;
+        missing.push('Runtime');
+      }
+      if (delRes.status === 'fulfilled') {
+        if (delRes.value) deliveries = delRes.value.deliveries;
+      } else {
+        if (expireSession(delRes.reason)) return;
+        missing.push('Deliveries');
+      }
       const summary =
         dash.status === 'fulfilled' ? dash.value.retention : undefined;
       if (summary?.candidates && summary.mode) {
         retention = summary as RetentionReport;
-      } else {
+      } else if (!workspace) {
         try {
           const report = await opsRequest<RetentionReport>('/retention');
-          if (destroyed || reqGen !== getAuthGeneration() || !signedIn) return;
+          if (!sessionIsCurrent(generation) || request !== refreshRequest)
+            return;
           retention = report;
         } catch (error) {
-          if (error instanceof OpsRequestError && error.status === 401)
-            throw error;
+          if (!sessionIsCurrent(generation) || request !== refreshRequest)
+            return;
+          if (expireSession(error)) return;
           missing.push('Retention');
         }
       }
-      if (dashboard?.modules?.forgeoptimize?.enabled) {
+      if (workspace && dashboard?.modules?.forgeoptimize?.enabled) {
         try {
-          const batchRes = await optimizeRequest<{ batches: OptimizeBatch[] }>(
+          const result = await optimizeRequest<{ batches: OptimizeBatch[] }>(
             '/batches',
           );
-          if (!destroyed && reqGen === getAuthGeneration() && signedIn) {
-            optimizeBatches = batchRes.batches;
-          }
+          if (!sessionIsCurrent(generation) || request !== refreshRequest)
+            return;
+          optimizeBatches = result.batches;
         } catch {
           missing.push('ForgeOptimize');
         }
       }
-      if (!destroyed && reqGen === getAuthGeneration() && signedIn) {
+      if (sessionIsCurrent(generation) && request === refreshRequest)
         refreshWarning = missing.length
           ? `Could not refresh ${missing.join(', ')}. Showing last available results.`
           : '';
-      }
-      schedulePoll();
-    } catch (error) {
-      if (destroyed || reqGen !== getAuthGeneration() || !signedIn) {
-        return;
-      }
-      if (error instanceof OpsRequestError && error.status === 401) {
-        stopPolling();
-        signedIn = false;
-        dashboard = null;
-        jobs = [];
-        deliveries = [];
-        retention = null;
-        notice = 'Your session expired. Sign in again.';
-        return;
-      }
-      if (!silent)
-        notice = 'Could not load operations. Check your session and backend.';
-      schedulePoll();
     } finally {
-      if (!silent && !destroyed) {
-        busy = false;
+      if (request === refreshRequest) {
+        if (!silent) busy = false;
+        if (sessionIsCurrent(generation)) schedulePoll();
       }
     }
   }
 
   async function refreshAll() {
-    await fetchOperations(false);
+    await fetchOperations();
+  }
+
+  function toggleOptimizeWorkspace() {
+    optimizeWorkspace = !optimizeWorkspace;
+    void refreshAll();
   }
 
   onDestroy(() => {
@@ -467,7 +538,7 @@
     busy = true;
     try {
       await opsRequest(`/jobs/${id}/retry`, 'POST');
-      await fetchOperations(true);
+      await refreshAll();
       notice = 'Stale job cleared and fresh reconciliation queued.';
     } catch {
       notice =
@@ -482,7 +553,7 @@
     try {
       await opsRequest(`/jobs/${id}/rollback?confirm=true`, 'POST');
       pendingRollbackId = null;
-      await fetchOperations(true);
+      await refreshAll();
       notice =
         'Metadata-only rollback queued (restores ComicInfo.xml bytes only, not original archive bytes).';
     } catch {
@@ -540,6 +611,8 @@
   }
 </script>
 
+<svelte:document onvisibilitychange={handleVisibilityChange} />
+
 <svelte:head><title>Diagnostics · ComicForge</title></svelte:head>
 
 {#if signedIn}
@@ -547,7 +620,8 @@
     {#if dashboard?.modules?.forgeoptimize?.enabled}
       <button
         aria-pressed={optimizeWorkspace}
-        onclick={() => (optimizeWorkspace = !optimizeWorkspace)}
+        disabled={busy}
+        onclick={toggleOptimizeWorkspace}
       >
         {optimizeWorkspace ? 'Back to Diagnostics' : 'ForgeOptimize workspace'}
       </button>
@@ -581,7 +655,13 @@
   {#if !optimizeWorkspace}
     <section class="surface" aria-labelledby="jobs-title">
       <h2 id="jobs-title">Jobs &amp; review queue</h2>
-      <div class="filters">
+      <form
+        class="filters"
+        onsubmit={(event) => {
+          event.preventDefault();
+          applyJobFilters();
+        }}
+      >
         <label>
           Library
           <input bind:value={filterLibrary} placeholder="All libraries" />
@@ -602,27 +682,33 @@
           Search
           <input bind:value={search} placeholder="Filename or job kind" />
         </label>
-        <button disabled={busy} onclick={applyJobFilters}>Apply filters</button>
-      </div>
+        <button disabled={busy} type="submit">Apply filters</button>
+      </form>
       {#if jobPage > 0 || hasMoreJobs}
         <div class="actions" aria-label="Job history pages">
           <button
-            disabled={busy || jobPage === 0}
+            disabled={busy || jobsLoading || jobPage === 0}
             onclick={() => changeJobPage(-1)}
           >
             Previous
           </button>
           <span>Page {jobPage + 1}</span>
           <button
-            disabled={busy || !hasMoreJobs}
+            disabled={busy || jobsLoading || !hasMoreJobs}
             onclick={() => changeJobPage(1)}
           >
             Next
           </button>
         </div>
       {/if}
-      {#if jobs.length === 0}
-        <p>No jobs match the current filter.</p>
+      {#if appliedFilters.search || jobPage > 0}
+        <p>Use Refresh to update these results.</p>
+      {/if}
+      {#if jobError}<p role="status">{jobError}</p>{/if}
+      {#if jobsLoading}
+        <p role="status">Loading job history…</p>
+      {:else if jobs.length === 0}
+        {#if !jobError}<p>No jobs match the current filter.</p>{/if}
       {:else}
         <div class="table-wrap">
           <table>
@@ -841,6 +927,9 @@
     {#if dashboard}
       <section class="surface" aria-labelledby="runtime-title">
         <h2 id="runtime-title">Runtime</h2>
+        {#if runtimeRefreshFailed}<p role="status">
+            Runtime status could not be refreshed.
+          </p>{/if}
         <dl class="runtime-metrics">
           <div>
             <dt>Scheduler</dt>
@@ -879,7 +968,7 @@
             </div>
           {/if}
           <div>
-            <dt>Refresh interval</dt>
+            <dt>Runtime refresh interval</dt>
             <dd>
               {dashboardPollIntervalMs(dashboard.lifecycle.last_status) / 1000}s
             </dd>

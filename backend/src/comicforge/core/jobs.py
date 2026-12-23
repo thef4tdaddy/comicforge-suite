@@ -178,6 +178,7 @@ class JobStore:
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             elif version != SCHEMA_VERSION:
                 raise ValueError("Unsupported Core database schema")
+            db.execute("CREATE INDEX IF NOT EXISTS job_history_order ON jobs(created DESC, id)")
         os.chmod(self.path, 0o600)
 
     @contextmanager
@@ -756,25 +757,17 @@ class JobStore:
             if value:
                 conditions.append(f"{column}=?")
                 args.append(value)
-        where = " WHERE " + " AND ".join(conditions) if conditions else ""
         needle = search.strip().casefold() if search else ""
         with self._connect() as db:
-            sql = f"SELECT * FROM jobs{where} ORDER BY created DESC,id"
-            if not needle:
-                return [
-                    self._job(row)
-                    for row in db.execute(sql + " LIMIT ? OFFSET ?", (*args, limit, offset))
-                ]
-            matches = []
-            for row in db.execute(sql, args):
-                if needle in row["relative_path"].casefold() or needle in row["kind"].casefold():
-                    if offset:
-                        offset -= 1
-                        continue
-                    matches.append(self._job(row))
-                    if len(matches) == limit:
-                        break
-            return matches
+            if needle:
+                db.create_function("cf_casefold", 1, str.casefold, deterministic=True)
+                conditions.append(
+                    "(instr(cf_casefold(relative_path), ?) > 0 OR instr(cf_casefold(kind), ?) > 0)"
+                )
+                args.extend((needle, needle))
+            where = " WHERE " + " AND ".join(conditions) if conditions else ""
+            sql = f"SELECT * FROM jobs{where} ORDER BY created DESC,id LIMIT ? OFFSET ?"
+            return [self._job(row) for row in db.execute(sql, (*args, limit, offset))]
 
     def cancel(self, job_id: str) -> Job:
         with self._connect() as db:

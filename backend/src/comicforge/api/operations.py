@@ -31,8 +31,14 @@ def operations_router(get_ops: Callable[[], OperationsService]) -> APIRouter:
         return JSONResponse(value, headers={"Cache-Control": "no-store"})
 
     @router.get("/dashboard")
-    def dashboard(request: Request, details: bool = True):
-        return response(authorize(request).dashboard(details=details))
+    def dashboard(request: Request, details: bool = True, include_records: bool = True):
+        return response(
+            authorize(request).dashboard(details=details, include_records=include_records)
+        )
+
+    @router.get("/runtime")
+    def runtime(request: Request):
+        return response(authorize(request).lifecycle.status())
 
     @router.get("/jobs")
     def list_jobs(

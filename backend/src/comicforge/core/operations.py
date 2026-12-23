@@ -222,15 +222,20 @@ class OperationsService:
         rows = self.jobs.list_jobs(
             limit=limit, library_id=library_id, status=status, search=search, offset=offset
         )
-        uncertain_ids = self._uncertain_publication_job_ids()
+        uncertain_ids = self._uncertain_publication_job_ids([job.id for job in rows])
         return [_public_job(job, uncertain_job_ids=uncertain_ids) for job in rows]
 
-    def _uncertain_publication_job_ids(self) -> set[str]:
+    def _uncertain_publication_job_ids(self, job_ids: list[str]) -> set[str]:
+        if not job_ids:
+            return set()
+        placeholders = ", ".join("?" for _ in job_ids)
         with self.jobs._connect() as db:
             rows = db.execute(
-                "SELECT job_id FROM publication_events WHERE state IN ('intent','review')"
-            ).fetchall()
-        return {r["job_id"] for r in rows}
+                "SELECT job_id FROM publication_events "
+                f"WHERE job_id IN ({placeholders}) AND state IN ('intent','review')",
+                job_ids,
+            )
+            return {row["job_id"] for row in rows}
 
     def list_deliveries(
         self, *, state: DeliveryState | None = None, limit: int = 100
@@ -246,7 +251,7 @@ class OperationsService:
             result.append(item)
         return result
 
-    def dashboard(self, *, details: bool = True) -> dict[str, Any]:
+    def dashboard(self, *, details: bool = True, include_records: bool = True) -> dict[str, Any]:
         snap = self.settings.snapshot()
         cfg = snap["settings"]
         creds = snap["credentials"]
@@ -341,9 +346,9 @@ class OperationsService:
             "retention": retention_summary,
             "queue_counts": self.queue_counts(),
             "per_library_totals": self.per_library_totals() if details else {},
-            "recent_jobs": self.list_jobs(limit=25),
+            "recent_jobs": self.list_jobs(limit=25) if include_records else [],
             "pending_deliveries": self.list_deliveries(state="eligible", limit=50)
-            if details
+            if details and include_records
             else [],
         }
 
@@ -417,7 +422,7 @@ class OperationsService:
         job = self.jobs.get(job_id)
         if job.status not in ("review", "failed"):
             raise ValueError("Only review or failed jobs can be retried")
-        uncertain_ids = self._uncertain_publication_job_ids()
+        uncertain_ids = self._uncertain_publication_job_ids([job.id])
         if job.error in _UNCERTAIN_ERRORS or job.id in uncertain_ids:
             raise PermissionError(
                 "Uncertain publication cannot be blindly replayed; inspect archive first"
