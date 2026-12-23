@@ -69,22 +69,41 @@
   let retention = $state<RetentionReport | null>(null);
   let optimizeBatches = $state<OptimizeBatch[]>([]);
   let optimizeReadingLists = $state<OptimizeReadingList[]>([]);
-  let optimizeScope = $state<OptimizeSelectionScope>('archives');
+  let optimizeWorkspace = $state(false);
+  let seriesSearch = $state('');
+  let seriesFolders = $state<string[]>([]);
+  let previewRequest = $state('');
+  let optimizeScope = $state<OptimizeSelectionScope>('series');
   let optimizeLibraryId = $state('');
   let optimizeArchivesText = $state('');
   let optimizeSeriesText = $state('');
-  let optimizeReadingListId = $state('');
-  let optimizeMaxArchives = $state('');
+  let optimizeReadingListId = $state<number | undefined>();
+  let optimizeMaxArchives = $state<number | undefined>();
   let optimizeProfile = $state<OptimizeProfile>(defaultOptimizeProfile());
   let optimizeKeepOriginals = $state(false);
   let optimizePreview = $state<OptimizePreviewResult | null>(null);
   let optimizeConfirmWrite = $state(false);
+  const currentPreview = $derived(
+    optimizePreview &&
+      previewRequest ===
+        JSON.stringify([
+          buildOptimizePayload(optimizePreview.mode),
+          optimizeKeepOriginals,
+        ])
+      ? optimizePreview
+      : null,
+  );
+  $effect(() => {
+    if (!currentPreview) optimizeConfirmWrite = false;
+  });
+  const libraryIds = $derived(Object.keys(dashboard?.per_library_totals ?? {}));
   let reportJson = $state('');
   let filterLibrary = $state('');
   let filterStatus = $state('');
   let search = $state('');
   let busy = $state(false);
   let notice = $state('');
+  let refreshWarning = $state('');
   let pendingRollbackId = $state<string | null>(null);
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let destroyed = false;
@@ -98,8 +117,8 @@
 
   function schedulePoll() {
     stopPolling();
-    if (destroyed || !signedIn || !dashboard) return;
-    const delay = dashboardPollIntervalMs(dashboard.lifecycle.last_status);
+    if (destroyed || !signedIn) return;
+    const delay = dashboardPollIntervalMs(dashboard?.lifecycle.last_status);
     pollTimer = setTimeout(() => {
       void fetchOperations(true);
     }, delay);
@@ -145,20 +164,44 @@
         parts.push('search=' + encodeURIComponent(search.trim()));
       const query = parts.length ? `?${parts.join('&')}` : '';
 
-      const [dash, jobRes, delRes, retRes] = await Promise.all([
+      const [dash, jobRes, delRes] = await Promise.allSettled([
         opsRequest<DashboardData>('/dashboard'),
         opsRequest<{ jobs: OpsJob[] }>('/jobs' + query),
         opsRequest<{ deliveries: OpsDelivery[] }>('/deliveries'),
-        opsRequest<RetentionReport>('/retention'),
       ]);
-      if (destroyed || reqGen !== getAuthGeneration() || !signedIn) {
-        return;
+      if (destroyed || reqGen !== getAuthGeneration() || !signedIn) return;
+      for (const result of [dash, jobRes, delRes]) {
+        if (
+          result.status === 'rejected' &&
+          result.reason instanceof OpsRequestError &&
+          result.reason.status === 401
+        ) {
+          throw result.reason;
+        }
       }
-      dashboard = dash;
-      jobs = jobRes.jobs;
-      deliveries = delRes.deliveries;
-      retention = retRes;
-      if (dash.modules?.forgeoptimize?.enabled) {
+      const missing: string[] = [];
+      if (dash.status === 'fulfilled') dashboard = dash.value;
+      else missing.push('Runtime');
+      if (jobRes.status === 'fulfilled') jobs = jobRes.value.jobs;
+      else missing.push('Jobs');
+      if (delRes.status === 'fulfilled') deliveries = delRes.value.deliveries;
+      else missing.push('Deliveries');
+      const summary =
+        dash.status === 'fulfilled' ? dash.value.retention : undefined;
+      if (summary?.candidates && summary.mode) {
+        retention = summary as RetentionReport;
+      } else {
+        try {
+          const report = await opsRequest<RetentionReport>('/retention');
+          if (destroyed || reqGen !== getAuthGeneration() || !signedIn) return;
+          retention = report;
+        } catch (error) {
+          if (error instanceof OpsRequestError && error.status === 401)
+            throw error;
+          missing.push('Retention');
+        }
+      }
+      if (dashboard?.modules?.forgeoptimize?.enabled) {
         try {
           const batchRes = await optimizeRequest<{ batches: OptimizeBatch[] }>(
             '/batches',
@@ -167,8 +210,13 @@
             optimizeBatches = batchRes.batches;
           }
         } catch {
-          // Keep existing batch list if optimize status is temporarily unavailable.
+          missing.push('ForgeOptimize');
         }
+      }
+      if (!destroyed && reqGen === getAuthGeneration() && signedIn) {
+        refreshWarning = missing.length
+          ? `Could not refresh ${missing.join(', ')}. Showing last available results.`
+          : '';
       }
       schedulePoll();
     } catch (error) {
@@ -185,12 +233,9 @@
         notice = 'Your session expired. Sign in again.';
         return;
       }
-      if (!silent) {
-        dashboard = null;
+      if (!silent)
         notice = 'Could not load operations. Check your session and backend.';
-      } else {
-        schedulePoll();
-      }
+      schedulePoll();
     } finally {
       if (!silent && !destroyed) {
         busy = false;
@@ -208,14 +253,11 @@
   });
 
   function buildOptimizePayload(mode: 'preview' | 'write') {
-    const maxVal = optimizeMaxArchives.trim()
-      ? Number(optimizeMaxArchives.trim())
-      : null;
     const base: Record<string, unknown> = {
       scope_type: optimizeScope,
       mode,
       profile: optimizeProfile,
-      max_archives: maxVal && maxVal > 0 ? maxVal : null,
+      max_archives: optimizeMaxArchives ?? null,
     };
     if (optimizeLibraryId.trim()) {
       base.library_id = optimizeLibraryId.trim();
@@ -235,7 +277,7 @@
         .map((line) => line.trim())
         .filter(Boolean);
     } else if (optimizeScope === 'reading_list') {
-      base.reading_list_id = Number(optimizeReadingListId.trim()) || null;
+      base.reading_list_id = optimizeReadingListId ?? null;
     }
     return base;
   }
@@ -258,14 +300,44 @@
     }
   }
 
+  async function loadSeriesFolders() {
+    if (busy || !optimizeLibraryId) return;
+    const query = new URLSearchParams({
+      library_id: optimizeLibraryId,
+      search: seriesSearch,
+    });
+    busy = true;
+    try {
+      const result = await optimizeRequest<{ folders: string[] }>(
+        `/series-folders?${query}`,
+      );
+      if (
+        query.get('library_id') === optimizeLibraryId &&
+        query.get('search') === seriesSearch
+      ) {
+        seriesFolders = result.folders;
+        notice = seriesFolders.length
+          ? ''
+          : 'No observed folders match. You can enter a folder manually.';
+      }
+    } catch {
+      notice = 'Could not load series folders.';
+    } finally {
+      busy = false;
+    }
+  }
+
   async function runOptimizePreview(targetMode: 'preview' | 'write') {
     busy = true;
     optimizeConfirmWrite = false;
+    optimizePreview = null;
+    const payload = buildOptimizePayload(targetMode);
+    previewRequest = JSON.stringify([payload, optimizeKeepOriginals]);
     try {
       optimizePreview = await optimizeRequest<OptimizePreviewResult>(
         '/preview',
         'POST',
-        buildOptimizePayload(targetMode),
+        payload,
       );
       notice = `Preview ready: ${optimizePreview.eligible_count} eligible, ${optimizePreview.skipped_count} skipped, ${optimizePreview.unresolved_count} unresolved.`;
     } catch (error) {
@@ -279,11 +351,12 @@
   async function startOptimizeBatch(mode: 'preview' | 'write') {
     if (
       mode === 'write' &&
-      !canStartWriteBatch(
-        optimizePreview,
-        optimizeProfile,
-        optimizeConfirmWrite,
-      )
+      (!currentPreview?.selection_revision ||
+        !canStartWriteBatch(
+          currentPreview,
+          optimizeProfile,
+          optimizeConfirmWrite,
+        ))
     ) {
       notice = 'Preview and explicitly confirm the write batch first.';
       return;
@@ -294,7 +367,12 @@
         ...buildOptimizePayload(mode),
         keep_originals: optimizeKeepOriginals,
         confirm_write: mode === 'write' ? optimizeConfirmWrite : false,
-        expected_count: optimizePreview ? optimizePreview.eligible_count : null,
+        expected_count:
+          currentPreview?.mode === mode ? currentPreview.eligible_count : null,
+        selection_revision:
+          currentPreview?.mode === mode
+            ? currentPreview.selection_revision
+            : undefined,
       };
       const batch = await optimizeRequest<OptimizeBatch>(
         '/batches',
@@ -438,20 +516,32 @@
 
 <svelte:head><title>Diagnostics · ComicForge</title></svelte:head>
 
-{#if dashboard}
+{#if signedIn}
   <nav class="actions section-nav" aria-label="Diagnostics sections">
-    <a class="section-link" href="#jobs-title">Jobs &amp; review</a>
-    <a class="section-link" href="#del-title">Deliveries</a>
-    <a class="section-link" href="#runtime-title">Runtime details</a>
-    {#if retention}<a class="section-link" href="#ret-title">Retention</a>{/if}
-    <a class="section-link" href="#rep-title">Logs &amp; report</a>
-    <a class="section-link" href="#mon-title">Monitoring</a>
+    {#if dashboard?.modules?.forgeoptimize?.enabled}
+      <button
+        aria-pressed={optimizeWorkspace}
+        onclick={() => (optimizeWorkspace = !optimizeWorkspace)}
+      >
+        {optimizeWorkspace ? 'Back to Diagnostics' : 'ForgeOptimize workspace'}
+      </button>
+    {/if}
+    {#if !optimizeWorkspace}
+      <a class="section-link" href="#jobs-title">Jobs &amp; review</a>
+      <a class="section-link" href="#del-title">Deliveries</a>
+      <a class="section-link" href="#runtime-title">Runtime details</a>
+      {#if retention}<a class="section-link" href="#ret-title">
+          Retention
+        </a>{/if}
+      <a class="section-link" href="#rep-title">Logs &amp; report</a>
+      <a class="section-link" href="#mon-title">Monitoring</a>
+    {/if}
     <button disabled={busy} onclick={refreshAll}>Refresh</button>
     <button onclick={lock}>Sign out</button>
   </nav>
 {/if}
 
-{#if !dashboard}
+{#if !signedIn}
   <section class="surface" aria-label="Administrator sign-in">
     <AdminSignIn
       onSignedIn={() => {
@@ -461,534 +551,596 @@
     />
   </section>
 {:else}
-  <section class="surface" aria-labelledby="jobs-title">
-    <h2 id="jobs-title">Jobs &amp; review queue</h2>
-    <div class="filters">
-      <label>
-        Library
-        <input bind:value={filterLibrary} placeholder="All libraries" />
-      </label>
-      <label>
-        Status
-        <select bind:value={filterStatus}>
-          <option value="">All</option>
-          <option value="review">Review</option>
-          <option value="failed">Failed</option>
-          <option value="queued">Queued</option>
-          <option value="running">Running</option>
-          <option value="completed">Completed</option>
-          <option value="cancelled">Cancelled</option>
-        </select>
-      </label>
-      <label>
-        Search
-        <input bind:value={search} placeholder="Filename or job kind" />
-      </label>
-      <button disabled={busy} onclick={refreshAll}>Apply filters</button>
-    </div>
-    {#if jobs.length === 0}
-      <p>No jobs match the current filter.</p>
-    {:else}
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Library / File</th>
-              <th>Kind / Mode</th>
-              <th>Status</th>
-              <th>Error / Outcome</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each jobs as job (job.id)}
+  {#if refreshWarning}<p role="status">{refreshWarning}</p>{/if}
+  {#if !optimizeWorkspace}
+    <section class="surface" aria-labelledby="jobs-title">
+      <h2 id="jobs-title">Jobs &amp; review queue</h2>
+      <div class="filters">
+        <label>
+          Library
+          <input bind:value={filterLibrary} placeholder="All libraries" />
+        </label>
+        <label>
+          Status
+          <select bind:value={filterStatus}>
+            <option value="">All</option>
+            <option value="review">Review</option>
+            <option value="failed">Failed</option>
+            <option value="queued">Queued</option>
+            <option value="running">Running</option>
+            <option value="completed">Completed</option>
+            <option value="cancelled">Cancelled</option>
+          </select>
+        </label>
+        <label>
+          Search
+          <input bind:value={search} placeholder="Filename or job kind" />
+        </label>
+        <button disabled={busy} onclick={refreshAll}>Apply filters</button>
+      </div>
+      {#if jobs.length === 0}
+        <p>No jobs match the current filter.</p>
+      {:else}
+        <div class="table-wrap">
+          <table>
+            <thead>
               <tr>
-                <td><code>{job.library_id}/{job.relative_path}</code></td>
-                <td>
-                  {job.kind} ({job.mode}{#if job.settings_revision != null}, rev {job.settings_revision}{/if})
-                </td>
-                <td><strong>{job.status}</strong></td>
-                <td>
-                  {job.error ??
-                    (job.result?.action ? String(job.result.action) : '—')}
-                  {#if job.result?.backup_sha256}
-                    <br /><small>
-                      backup: {String(job.result.backup_sha256).slice(0, 12)}
-                    </small>
-                  {/if}
-                </td>
-                <td class="actions">
-                  {#if job.status === 'queued' || job.status === 'running'}
-                    <button disabled={busy} onclick={() => cancelJob(job.id)}>
-                      Cancel
-                    </button>
-                  {/if}
-                  {#if job.retry_eligible}
-                    <button disabled={busy} onclick={() => retryJob(job.id)}>
-                      Retry / Reconcile
-                    </button>
-                  {/if}
-                  {#if job.status === 'review'}
-                    <button
-                      disabled={busy}
-                      onclick={() => acknowledgeJob(job.id)}
-                    >
-                      Acknowledge (mark failed)
-                    </button>
-                  {/if}
-                  {#if job.rollback_eligible}
-                    {#if pendingRollbackId === job.id}
-                      <div class="rollback-details">
-                        <strong>Review metadata rollback</strong>
-                        <p>
-                          Restores ComicInfo.xml only. It cannot restore the
-                          original archive bytes or removed CBR files.
-                        </p>
-                        <dl>
-                          <dt>Source</dt>
-                          <dd>{job.library_id}/{job.relative_path}</dd>
-                          <dt>Write settings revision</dt>
-                          <dd>{job.settings_revision ?? 'Unavailable'}</dd>
-                          <dt>Changed fields</dt>
-                          <dd>
-                            {Array.isArray(job.result?.changed_fields)
-                              ? job.result.changed_fields.join(', ')
-                              : 'Unavailable for this write'}
-                          </dd>
-                          <dt>Expected archive SHA-256</dt>
-                          <dd>
-                            <code>
-                              {String(job.result?.sha256 ?? 'Unavailable')}
-                            </code>
-                          </dd>
-                          <dt>Metadata backup</dt>
-                          <dd>
-                            {String(job.result?.backup ?? 'Unavailable')}
-                          </dd>
-                          <dt>Backup SHA-256</dt>
-                          <dd>
-                            <code>
-                              {String(
-                                job.result?.backup_sha256 ?? 'Unavailable',
-                              )}
-                            </code>
-                          </dd>
-                        </dl>
-                      </div>
-                      <button
-                        class="primary"
-                        disabled={busy}
-                        onclick={() => confirmRollback(job.id)}
-                      >
-                        Confirm metadata-only rollback
-                      </button>
-                      <button
-                        disabled={busy}
-                        onclick={() => (pendingRollbackId = null)}
-                      >
+                <th>Library / File</th>
+                <th>Kind / Mode</th>
+                <th>Status</th>
+                <th>Error / Outcome</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each jobs as job (job.id)}
+                <tr>
+                  <td><code>{job.library_id}/{job.relative_path}</code></td>
+                  <td>
+                    {job.kind} ({job.mode}{#if job.settings_revision != null},
+                      rev {job.settings_revision}{/if})
+                  </td>
+                  <td><strong>{job.status}</strong></td>
+                  <td>
+                    {job.error ??
+                      (job.result?.action ? String(job.result.action) : '—')}
+                    {#if job.result?.backup_sha256}
+                      <br /><small>
+                        backup: {String(job.result.backup_sha256).slice(0, 12)}
+                      </small>
+                    {/if}
+                  </td>
+                  <td class="actions">
+                    {#if job.status === 'queued' || job.status === 'running'}
+                      <button disabled={busy} onclick={() => cancelJob(job.id)}>
                         Cancel
                       </button>
-                    {:else}
-                      <button
-                        disabled={busy}
-                        onclick={() => (pendingRollbackId = job.id)}
-                      >
-                        Rollback metadata
+                    {/if}
+                    {#if job.retry_eligible}
+                      <button disabled={busy} onclick={() => retryJob(job.id)}>
+                        Retry / Reconcile
                       </button>
                     {/if}
-                  {/if}
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-    {/if}
-  </section>
-
-  <section class="surface" aria-labelledby="del-title">
-    <h2 id="del-title">External refreshes &amp; scans</h2>
-    <p>
-      An <code>accepted</code> status means the remote API accepted the request; import
-      completion is not confirmed by HTTP acceptance.
-    </p>
-    {#if dismissible.length > 0}
-      <div class="actions">
-        <button
-          disabled={busy}
-          onclick={() =>
-            (selectedDeliveries = dismissible.map((delivery) => delivery.id))}
-        >
-          Select all failed and review requests
-        </button>
-        <button
-          disabled={busy || !selectedDismissible.length}
-          onclick={dismissSelected}
-        >
-          Dismiss selected ({selectedDismissible.length})
-        </button>
-      </div>
-      <p>
-        Dismissed requests stay in history and are excluded from active delivery
-        warnings.
-      </p>
-    {/if}
-    {#if deliveries.length === 0}
-      <p>No external refresh or scan deliveries recorded.</p>
-    {:else}
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Adapter</th>
-              <th>Target</th>
-              <th>State</th>
-              <th>Attempts</th>
-              <th>Error</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each deliveries as del (del.id)}
-              <tr>
-                <td>{del.adapter}</td>
-                <td><code>{del.library_id}:{del.target_key}</code></td>
-                <td>
-                  <strong>
-                    {del.dismissed_at == null ? del.state : 'dismissed'}
-                  </strong>
-                  {#if del.dismissed_at != null}<br /><small>
-                      {formatTimestamp(del.dismissed_at)}
-                    </small>{/if}
-                </td>
-                <td>{del.attempts}/{del.max_attempts}</td>
-                <td>{del.last_error ?? '—'}</td>
-                <td class="actions">
-                  {#if del.dismissed_at == null && (del.state === 'failed' || del.state === 'review')}
-                    <label class="delivery-select">
-                      <input
-                        type="checkbox"
-                        disabled={busy}
-                        bind:group={selectedDeliveries}
-                        value={del.id}
-                      />
-                      <span>
-                        Select<span class="delivery-target">
-                          {del.target_key}
-                        </span>
-                      </span>
-                    </label>
-                    <button
-                      disabled={busy}
-                      onclick={() => retryDelivery(del.id, false)}
-                    >
-                      Retry
-                    </button>
-                    {#if del.state === 'review'}
+                    {#if job.status === 'review'}
                       <button
                         disabled={busy}
-                        onclick={() => retryDelivery(del.id, true)}
+                        onclick={() => acknowledgeJob(job.id)}
                       >
-                        Rebind &amp; retry
+                        Acknowledge (mark failed)
                       </button>
                     {/if}
-                  {/if}
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-    {/if}
-  </section>
-
-  <section class="surface" aria-labelledby="runtime-title">
-    <h2 id="runtime-title">Runtime</h2>
-    <dl class="runtime-metrics">
-      <div>
-        <dt>Scheduler</dt>
-        <dd>
-          {dashboard.lifecycle.stale
-            ? 'Stale'
-            : dashboard.lifecycle.running
-              ? 'Running'
-              : 'Stopped'}
-        </dd>
-      </div>
-      <div>
-        <dt>Cycle status</dt>
-        <dd>{dashboard.lifecycle.last_status}</dd>
-      </div>
-      <div>
-        <dt>Last heartbeat</dt>
-        <dd>{formatTimestamp(dashboard.lifecycle.last_heartbeat)}</dd>
-      </div>
-      <div>
-        <dt>Last cycle started</dt>
-        <dd>{formatTimestamp(dashboard.lifecycle.last_cycle_started)}</dd>
-      </div>
-      <div>
-        <dt>Last cycle completed</dt>
-        <dd>{formatTimestamp(dashboard.lifecycle.last_cycle_completed)}</dd>
-      </div>
-      <div>
-        <dt>Next scheduled cycle</dt>
-        <dd>{formatTimestamp(dashboard.lifecycle.next_cycle_at)}</dd>
-      </div>
-      {#if dashboard.lifecycle.delay_reason}
-        <div>
-          <dt>Schedule reason</dt>
-          <dd><code>{dashboard.lifecycle.delay_reason}</code></dd>
+                    {#if job.rollback_eligible}
+                      {#if pendingRollbackId === job.id}
+                        <div class="rollback-details">
+                          <strong>Review metadata rollback</strong>
+                          <p>
+                            Restores ComicInfo.xml only. It cannot restore the
+                            original archive bytes or removed CBR files.
+                          </p>
+                          <dl>
+                            <dt>Source</dt>
+                            <dd>{job.library_id}/{job.relative_path}</dd>
+                            <dt>Write settings revision</dt>
+                            <dd>{job.settings_revision ?? 'Unavailable'}</dd>
+                            <dt>Changed fields</dt>
+                            <dd>
+                              {Array.isArray(job.result?.changed_fields)
+                                ? job.result.changed_fields.join(', ')
+                                : 'Unavailable for this write'}
+                            </dd>
+                            <dt>Expected archive SHA-256</dt>
+                            <dd>
+                              <code>
+                                {String(job.result?.sha256 ?? 'Unavailable')}
+                              </code>
+                            </dd>
+                            <dt>Metadata backup</dt>
+                            <dd>
+                              {String(job.result?.backup ?? 'Unavailable')}
+                            </dd>
+                            <dt>Backup SHA-256</dt>
+                            <dd>
+                              <code>
+                                {String(
+                                  job.result?.backup_sha256 ?? 'Unavailable',
+                                )}
+                              </code>
+                            </dd>
+                          </dl>
+                        </div>
+                        <button
+                          class="primary"
+                          disabled={busy}
+                          onclick={() => confirmRollback(job.id)}
+                        >
+                          Confirm metadata-only rollback
+                        </button>
+                        <button
+                          disabled={busy}
+                          onclick={() => (pendingRollbackId = null)}
+                        >
+                          Cancel
+                        </button>
+                      {:else}
+                        <button
+                          disabled={busy}
+                          onclick={() => (pendingRollbackId = job.id)}
+                        >
+                          Rollback metadata
+                        </button>
+                      {/if}
+                    {/if}
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
         </div>
       {/if}
-      <div>
-        <dt>Refresh interval</dt>
-        <dd>
-          {dashboardPollIntervalMs(dashboard.lifecycle.last_status) / 1000}s
-        </dd>
-      </div>
-    </dl>
-    {#if dashboard.lifecycle.last_failed_error || dashboard.lifecycle.last_error}
+    </section>
+
+    <section class="surface" aria-labelledby="del-title">
+      <h2 id="del-title">External refreshes &amp; scans</h2>
       <p>
-        Last error <code>
-          {dashboard.lifecycle.last_failed_error ??
-            dashboard.lifecycle.last_error}
-        </code>
+        An <code>accepted</code> status means the remote API accepted the request;
+        import completion is not confirmed by HTTP acceptance.
       </p>
-    {/if}
-    {#if Object.keys(dashboard.per_library_totals).length > 0}
-      <h3>Library activity</h3>
-      {#each Object.entries(dashboard.per_library_totals) as [library, counts] (library)}
-        <div class="library-runtime-row">
-          <strong>{library}</strong>
-          <span>
-            {#each Object.entries(counts).filter(([, count]) => count > 0) as [status, count] (status)}
-              <span class="library-count">
-                {count}
-                {status.replaceAll('_', ' ')}
-              </span>
-            {:else}
-              No activity recorded
-            {/each}
-          </span>
+      {#if dismissible.length > 0}
+        <div class="actions">
+          <button
+            disabled={busy}
+            onclick={() =>
+              (selectedDeliveries = dismissible.map((delivery) => delivery.id))}
+          >
+            Select all failed and review requests
+          </button>
+          <button
+            disabled={busy || !selectedDismissible.length}
+            onclick={dismissSelected}
+          >
+            Dismiss selected ({selectedDismissible.length})
+          </button>
         </div>
-      {/each}
-    {/if}
-  </section>
-  {#if retention}
-    <section class="surface" aria-labelledby="ret-title">
-      <h2 id="ret-title">Retention status</h2>
-      <p>
-        Mode: <strong>{retention.mode}</strong> · Minimum age:
-        {retention.minimum_age_days} days · History records:
-        {retention.history_records}
-      </p>
-      {#if retention.candidates.length === 0}
-        <p>No active retention candidates.</p>
+        <p>
+          Dismissed requests stay in history and are excluded from active
+          delivery warnings.
+        </p>
+      {/if}
+      {#if deliveries.length === 0}
+        <p>No external refresh or scan deliveries recorded.</p>
       {:else}
-        <ul>
-          {#each retention.candidates as item (item.candidate_key)}
-            <li>
-              <code>{item.library_id}/{item.relative_path}</code> —
-              <strong>{item.status}</strong>
-              {#if retention.mode !== 'off' && (item.status === 'countdown' || item.status === 'eligible_preview')}
-                · {retentionCountdown(item.due_at)} ({formatTimestamp(
-                  item.due_at,
-                )})
-              {/if}
-              {#if item.reason}· {item.reason}{/if}
-            </li>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Adapter</th>
+                <th>Target</th>
+                <th>State</th>
+                <th>Attempts</th>
+                <th>Error</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each deliveries as del (del.id)}
+                <tr>
+                  <td>{del.adapter}</td>
+                  <td><code>{del.library_id}:{del.target_key}</code></td>
+                  <td>
+                    <strong>
+                      {del.dismissed_at == null ? del.state : 'dismissed'}
+                    </strong>
+                    {#if del.dismissed_at != null}<br /><small>
+                        {formatTimestamp(del.dismissed_at)}
+                      </small>{/if}
+                  </td>
+                  <td>{del.attempts}/{del.max_attempts}</td>
+                  <td>{del.last_error ?? '—'}</td>
+                  <td class="actions">
+                    {#if del.dismissed_at == null && (del.state === 'failed' || del.state === 'review')}
+                      <label class="delivery-select">
+                        <input
+                          type="checkbox"
+                          disabled={busy}
+                          bind:group={selectedDeliveries}
+                          value={del.id}
+                        />
+                        <span>
+                          Select<span class="delivery-target">
+                            {del.target_key}
+                          </span>
+                        </span>
+                      </label>
+                      <button
+                        disabled={busy}
+                        onclick={() => retryDelivery(del.id, false)}
+                      >
+                        Retry
+                      </button>
+                      {#if del.state === 'review'}
+                        <button
+                          disabled={busy}
+                          onclick={() => retryDelivery(del.id, true)}
+                        >
+                          Rebind &amp; retry
+                        </button>
+                      {/if}
+                    {/if}
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+    </section>
+
+    {#if dashboard}
+      <section class="surface" aria-labelledby="runtime-title">
+        <h2 id="runtime-title">Runtime</h2>
+        <dl class="runtime-metrics">
+          <div>
+            <dt>Scheduler</dt>
+            <dd>
+              {dashboard.lifecycle.stale
+                ? 'Stale'
+                : dashboard.lifecycle.running
+                  ? 'Running'
+                  : 'Stopped'}
+            </dd>
+          </div>
+          <div>
+            <dt>Cycle status</dt>
+            <dd>{dashboard.lifecycle.last_status}</dd>
+          </div>
+          <div>
+            <dt>Last heartbeat</dt>
+            <dd>{formatTimestamp(dashboard.lifecycle.last_heartbeat)}</dd>
+          </div>
+          <div>
+            <dt>Last cycle started</dt>
+            <dd>{formatTimestamp(dashboard.lifecycle.last_cycle_started)}</dd>
+          </div>
+          <div>
+            <dt>Last cycle completed</dt>
+            <dd>{formatTimestamp(dashboard.lifecycle.last_cycle_completed)}</dd>
+          </div>
+          <div>
+            <dt>Next scheduled cycle</dt>
+            <dd>{formatTimestamp(dashboard.lifecycle.next_cycle_at)}</dd>
+          </div>
+          {#if dashboard.lifecycle.delay_reason}
+            <div>
+              <dt>Schedule reason</dt>
+              <dd><code>{dashboard.lifecycle.delay_reason}</code></dd>
+            </div>
+          {/if}
+          <div>
+            <dt>Refresh interval</dt>
+            <dd>
+              {dashboardPollIntervalMs(dashboard.lifecycle.last_status) / 1000}s
+            </dd>
+          </div>
+        </dl>
+        {#if dashboard.lifecycle.last_failed_error || dashboard.lifecycle.last_error}
+          <p>
+            Last error <code>
+              {dashboard.lifecycle.last_failed_error ??
+                dashboard.lifecycle.last_error}
+            </code>
+          </p>
+        {/if}
+        {#if Object.keys(dashboard.per_library_totals).length > 0}
+          <h3>Library activity</h3>
+          {#each Object.entries(dashboard.per_library_totals) as [library, counts] (library)}
+            <div class="library-runtime-row">
+              <strong>{library}</strong>
+              <span>
+                {#each Object.entries(counts).filter(([, count]) => count > 0) as [status, count] (status)}
+                  <span class="library-count">
+                    {count}
+                    {status.replaceAll('_', ' ')}
+                  </span>
+                {:else}
+                  No activity recorded
+                {/each}
+              </span>
+            </div>
           {/each}
-        </ul>
+        {/if}
+      </section>
+    {/if}
+    {#if retention}
+      <section class="surface" aria-labelledby="ret-title">
+        <h2 id="ret-title">Retention status</h2>
+        <p>
+          Mode: <strong>{retention.mode}</strong> · Minimum age:
+          {retention.minimum_age_days} days · History records:
+          {retention.history_records}
+        </p>
+        {#if retention.candidates.length === 0}
+          <p>No active retention candidates.</p>
+        {:else}
+          <ul>
+            {#each retention.candidates as item (item.candidate_key)}
+              <li>
+                <code>{item.library_id}/{item.relative_path}</code> —
+                <strong>{item.status}</strong>
+                {#if retention.mode !== 'off' && (item.status === 'countdown' || item.status === 'eligible_preview')}
+                  · {retentionCountdown(item.due_at)} ({formatTimestamp(
+                    item.due_at,
+                  )})
+                {/if}
+                {#if item.reason}· {item.reason}{/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </section>
+    {/if}
+
+    <section class="surface" aria-labelledby="rep-title">
+      <div class="row-between">
+        <h2 id="rep-title">Logs &amp; diagnostic report</h2>
+        <button disabled={busy} onclick={exportReport}>Export report</button>
+      </div>
+      <p>
+        Open the ComicForge container’s Logs view in Portainer, or run
+        <code>docker logs --tail 200 comicforge</code> on the host if the
+        container is named <code>comicforge</code>.
+      </p>
+      {#if reportJson}
+        <textarea rows="10" readonly value={reportJson}></textarea>
       {/if}
     </section>
   {/if}
-
-  <section class="surface" aria-labelledby="rep-title">
-    <div class="row-between">
-      <h2 id="rep-title">Logs &amp; diagnostic report</h2>
-      <button disabled={busy} onclick={exportReport}>Export report</button>
-    </div>
-    <p>
-      Open the ComicForge container’s Logs view in Portainer, or run
-      <code>docker logs --tail 200 comicforge</code> on the host if the
-      container is named <code>comicforge</code>.
-    </p>
-    {#if reportJson}
-      <textarea rows="10" readonly value={reportJson}></textarea>
-    {/if}
-  </section>
-
-  {#if dashboard.modules?.forgeoptimize?.enabled}
+  {#if dashboard?.modules?.forgeoptimize?.enabled}
     <section id="optimize" class="surface">
       <div class="row-between">
         <h2>ForgeOptimize</h2>
         <span>{dashboard.modules.forgeoptimize.status}</span>
       </div>
-      <p>
-        Explicit selection and resumable batches. Preview first before starting
-        any write batch.
-      </p>
-      <div class="filters">
-        <label>
-          Selection scope
-          <select
-            bind:value={optimizeScope}
-            onchange={() => {
-              optimizePreview = null;
-              optimizeConfirmWrite = false;
-            }}
-          >
-            <option value="archives">Individual archives</option>
-            <option value="series">Series folders</option>
-            <option value="reading_list">Kavita reading list</option>
-            <option value="library">Entire library (explicit)</option>
-          </select>
-        </label>
-        {#if optimizeScope !== 'reading_list'}
+      {#if optimizeWorkspace}
+        <div class="filters">
           <label>
-            Library ID
-            <input
-              type="text"
-              bind:value={optimizeLibraryId}
-              placeholder="e.g. comics"
-            />
+            Selection scope
+            <select
+              bind:value={optimizeScope}
+              onchange={() => {
+                optimizePreview = null;
+                optimizeConfirmWrite = false;
+              }}
+            >
+              <option value="archives">Individual archives</option>
+              <option value="series">Series folders</option>
+              <option value="reading_list">Kavita reading list</option>
+              <option value="library">Entire library (explicit)</option>
+            </select>
           </label>
-        {/if}
-        {#if optimizeScope === 'reading_list'}
-          <label>
-            Kavita reading list ID
-            <input
-              type="number"
-              min="1"
-              bind:value={optimizeReadingListId}
-              placeholder="Reading list ID"
-            />
-          </label>
-          <button onclick={loadOptimizeReadingLists} disabled={busy}>
-            Load Kavita lists
-          </button>
-          {#if optimizeReadingLists.length > 0}
+          {#if optimizeScope !== 'reading_list'}
             <label>
-              Pick list
+              Library
               <select
-                onchange={(event) => {
-                  optimizeReadingListId = event.currentTarget.value;
-                }}
+                bind:value={optimizeLibraryId}
+                onchange={() => (seriesFolders = [])}
               >
-                <option value="">Select…</option>
-                {#each optimizeReadingLists as item (item.id)}
-                  <option value={String(item.id)}>{item.title}</option>
-                {/each}
+                <option value="">Select a library</option>
+                {#each libraryIds as id (id)}<option value={id}>
+                    {id}
+                  </option>{/each}
               </select>
             </label>
           {/if}
-        {/if}
-        <label>
-          Max archives (trial cap)
-          <input
-            type="number"
-            min="1"
-            bind:value={optimizeMaxArchives}
-            placeholder="All eligible"
-          />
-        </label>
-        <label>
-          Compression
-          <select
-            value={optimizeProfile.mode}
-            onchange={(event) => {
-              const mode = event.currentTarget.value as 'lossless' | 'lossy';
-              optimizeProfile.mode = mode;
-              if (mode === 'lossless') optimizeProfile.allow_lossy = false;
-              optimizePreview = null;
-              optimizeConfirmWrite = false;
-            }}
-          >
-            <option value="lossless">Lossless WebP (default)</option>
-            <option value="lossy">Lossy WebP (opt-in)</option>
-          </select>
-        </label>
-      </div>
-      {#if optimizeScope === 'archives'}
-        <label>
-          Archive relative paths (one per line)
-          <textarea
-            rows="3"
-            bind:value={optimizeArchivesText}
-            placeholder="Series/Issue 01.cbz"></textarea>
-        </label>
-      {:else if optimizeScope === 'series'}
-        <label>
-          Series folder prefixes (one per line)
-          <textarea
-            rows="3"
-            bind:value={optimizeSeriesText}
-            placeholder="Batman"></textarea>
-        </label>
-      {/if}
-      {#if optimizeProfile.mode === 'lossy'}
-        <label class="delivery-select">
-          <input type="checkbox" bind:checked={optimizeProfile.allow_lossy} />
-          Explicitly opt in to lossy compression
-        </label>
-      {/if}
-      <label class="delivery-select">
-        <input type="checkbox" bind:checked={optimizeKeepOriginals} />
-        Keep original archive copies in state backup (trial runs)
-      </label>
-      <div class="actions">
-        <button onclick={() => runOptimizePreview('preview')} disabled={busy}>
-          Preview selection
-        </button>
-        <button onclick={() => runOptimizePreview('write')} disabled={busy}>
-          Preview for write
-        </button>
-        <button
-          onclick={() => startOptimizeBatch('preview')}
-          disabled={busy ||
-            !optimizePreview ||
-            optimizePreview.eligible_count === 0}
-        >
-          Start preview batch
-        </button>
-      </div>
-
-      {#if optimizePreview}
-        <p>
-          <strong>Scope:</strong>
-          {optimizePreview.scope_type} ·
-          <strong>Profile:</strong>
-          {optimizePreview.profile.mode}
-          {optimizePreview.profile.target_format} ·
-          <strong>Eligible:</strong>
-          {optimizePreview.eligible_count} ·
-          <strong>Skipped:</strong>
-          {optimizePreview.skipped_count} ·
-          <strong>Unresolved:</strong>
-          {optimizePreview.unresolved_count}
-        </p>
-        {#if optimizePreview.mode === 'write' && optimizePreview.eligible_count > 0}
-          <label class="delivery-select">
-            <input type="checkbox" bind:checked={optimizeConfirmWrite} />
-            Confirm write batch for {optimizePreview.eligible_count} archive(s) ({optimizePreview.scope_type},
-            {optimizePreview.profile.mode}
-            {optimizePreview.profile.target_format})
-          </label>
-          <div class="actions">
-            <button
-              class="primary"
-              onclick={() => startOptimizeBatch('write')}
-              disabled={busy ||
-                !canStartWriteBatch(
-                  optimizePreview,
-                  optimizeProfile,
-                  optimizeConfirmWrite,
-                )}
-            >
-              Start write batch
+          {#if optimizeScope === 'reading_list'}
+            <label>
+              Kavita reading list ID
+              <input
+                type="number"
+                min="1"
+                bind:value={optimizeReadingListId}
+                placeholder="Reading list ID"
+              />
+            </label>
+            <button onclick={loadOptimizeReadingLists} disabled={busy}>
+              Load Kavita lists
             </button>
+            {#if optimizeReadingLists.length > 0}
+              <label>
+                Pick list
+                <select
+                  onchange={(event) => {
+                    optimizeReadingListId =
+                      Number(event.currentTarget.value) || undefined;
+                  }}
+                >
+                  <option value="">Select…</option>
+                  {#each optimizeReadingLists as item (item.id)}
+                    <option value={String(item.id)}>{item.title}</option>
+                  {/each}
+                </select>
+              </label>
+            {/if}
+          {/if}
+          <label>
+            Max archives (trial cap)
+            <input
+              type="number"
+              min="1"
+              bind:value={optimizeMaxArchives}
+              placeholder="All eligible"
+            />
+          </label>
+          <label>
+            Compression
+            <select
+              value={optimizeProfile.mode}
+              onchange={(event) => {
+                const mode = event.currentTarget.value as 'lossless' | 'lossy';
+                optimizeProfile.mode = mode;
+                if (mode === 'lossless') optimizeProfile.allow_lossy = false;
+                optimizePreview = null;
+                optimizeConfirmWrite = false;
+              }}
+            >
+              <option value="lossless">Lossless WebP (default)</option>
+              <option value="lossy">Lossy WebP (opt-in)</option>
+            </select>
+          </label>
+        </div>
+        {#if optimizeScope === 'archives'}
+          <label>
+            Archive relative paths (one per line)
+            <textarea
+              rows="3"
+              bind:value={optimizeArchivesText}
+              placeholder="Series/Issue 01.cbz"></textarea>
+          </label>
+        {:else if optimizeScope === 'series'}
+          <label>
+            Selected folders (one per line)
+            <textarea
+              rows="3"
+              bind:value={optimizeSeriesText}
+              placeholder="Batman"></textarea>
+          </label>
+        {/if}
+        {#if optimizeScope === 'series'}
+          <div class="filters">
+            <label>
+              Find a series <input maxlength="200" bind:value={seriesSearch} />
+            </label>
+            <button
+              disabled={busy || !optimizeLibraryId}
+              onclick={loadSeriesFolders}
+            >
+              Find folders
+            </button>
+            {#if seriesFolders.length}
+              <label>
+                Folder matches
+                <select
+                  onchange={(event) => {
+                    const folder = event.currentTarget.value;
+                    if (
+                      folder &&
+                      !optimizeSeriesText.split('\n').includes(folder)
+                    ) {
+                      optimizeSeriesText = [optimizeSeriesText, folder]
+                        .filter(Boolean)
+                        .join('\n');
+                    }
+                    event.currentTarget.value = '';
+                  }}
+                >
+                  <option value="">Add a folder</option>
+                  {#each seriesFolders as folder (folder)}<option
+                      value={folder}
+                    >
+                      {folder}
+                    </option>{/each}
+                </select>
+              </label>
+            {/if}
           </div>
+        {/if}
+        {#if optimizeProfile.mode === 'lossy'}
+          <label class="delivery-select">
+            <input type="checkbox" bind:checked={optimizeProfile.allow_lossy} />
+            Explicitly opt in to lossy compression
+          </label>
+        {/if}
+        <label class="delivery-select">
+          <input type="checkbox" bind:checked={optimizeKeepOriginals} />
+          Keep original archive copies in state backup (trial runs)
+        </label>
+        <div class="actions">
+          <button onclick={() => runOptimizePreview('preview')} disabled={busy}>
+            Preview selection
+          </button>
+          <button onclick={() => runOptimizePreview('write')} disabled={busy}>
+            Preview for write
+          </button>
+          <button
+            onclick={() => startOptimizeBatch('preview')}
+            disabled={busy ||
+              !currentPreview ||
+              currentPreview.mode !== 'preview' ||
+              currentPreview.eligible_count === 0}
+          >
+            Start preview batch
+          </button>
+        </div>
+
+        {#if currentPreview}
+          {#if currentPreview.eligible.length}
+            <details>
+              <summary>Selected archives</summary>
+              <ul>
+                {#each currentPreview.eligible.slice(0, 10) as item (item.library_id + ':' + item.relative_path)}
+                  <li>{item.relative_path}</li>
+                {/each}
+              </ul>
+              {#if currentPreview.eligible_count > 10}<p>
+                  Showing the first 10 archives.
+                </p>{/if}
+            </details>
+          {/if}
+          <p>
+            <strong>Scope:</strong>
+            {currentPreview.scope_type} ·
+            <strong>Profile:</strong>
+            {currentPreview.profile.mode}
+            {currentPreview.profile.target_format} ·
+            <strong>Eligible:</strong>
+            {currentPreview.eligible_count} ·
+            <strong>Skipped:</strong>
+            {currentPreview.skipped_count} ·
+            <strong>Unresolved:</strong>
+            {currentPreview.unresolved_count}
+          </p>
+          {#if currentPreview.mode === 'write' && currentPreview.eligible_count > 0}
+            <label class="delivery-select">
+              <input type="checkbox" bind:checked={optimizeConfirmWrite} />
+              Confirm write batch for {currentPreview.eligible_count} archive(s) ({currentPreview.scope_type},
+              {currentPreview.profile.mode}
+              {currentPreview.profile.target_format})
+            </label>
+            <div class="actions">
+              <button
+                class="primary"
+                onclick={() => startOptimizeBatch('write')}
+                disabled={busy ||
+                  !currentPreview.selection_revision ||
+                  !canStartWriteBatch(
+                    currentPreview,
+                    optimizeProfile,
+                    optimizeConfirmWrite,
+                  )}
+              >
+                Start write batch
+              </button>
+            </div>
+          {/if}
         {/if}
       {/if}
 
@@ -1056,22 +1208,24 @@
     </section>
   {/if}
 
-  <section class="surface" aria-labelledby="mon-title">
-    <h2 id="mon-title">Monitoring endpoints (Uptime Kuma)</h2>
-    <p>
-      Public, unauthenticated endpoints that expose no credentials, paths, or
-      library details. Point Uptime Kuma at <code>/api/health/ready</code>
-      (HTTP 200 when ready, HTTP 503 when unhealthy or stalled).
-    </p>
-    <ul>
-      {#each monitorPaths as item (item.path)}
-        <li class="monitor-row">
-          <span>{item.label}: <code>{item.path}</code></span>
-          <button onclick={() => copyMonitorUrl(item.path)}>Copy URL</button>
-        </li>
-      {/each}
-    </ul>
-  </section>
+  {#if !optimizeWorkspace}
+    <section class="surface" aria-labelledby="mon-title">
+      <h2 id="mon-title">Monitoring endpoints (Uptime Kuma)</h2>
+      <p>
+        Public, unauthenticated endpoints that expose no credentials, paths, or
+        library details. Point Uptime Kuma at <code>/api/health/ready</code>
+        (HTTP 200 when ready, HTTP 503 when unhealthy or stalled).
+      </p>
+      <ul>
+        {#each monitorPaths as item (item.path)}
+          <li class="monitor-row">
+            <span>{item.label}: <code>{item.path}</code></span>
+            <button onclick={() => copyMonitorUrl(item.path)}>Copy URL</button>
+          </li>
+        {/each}
+      </ul>
+    </section>
+  {/if}
 {/if}
 
 <p role="status">{notice}</p>

@@ -43,6 +43,7 @@ export type OptimizePreviewResult = {
   total_candidates: number;
   deduplicated_count: number;
   eligible_count: number;
+  selection_revision?: string;
   skipped_count: number;
   unresolved_count: number;
   eligible: Array<{ library_id: string; relative_path: string }>;

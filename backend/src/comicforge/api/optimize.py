@@ -42,6 +42,7 @@ class OptimizePreviewRequest(_StrictBody):
 class OptimizeBatchCreateRequest(OptimizePreviewRequest):
     keep_originals: bool = False
     confirm_write: bool = False
+    selection_revision: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
     expected_count: Annotated[int, Field(ge=0)] | None = None
 
 
@@ -78,6 +79,20 @@ def optimize_router(get_lifecycle: Callable[[], RuntimeLifecycle]) -> APIRouter:
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
 
+    @router.get("/series-folders")
+    def series_folders(
+        request: Request,
+        library_id: Annotated[str, Query(min_length=1, max_length=128)],
+        search: Annotated[str, Query(max_length=200)] = "",
+    ):
+        lifecycle = authorize(request)
+        try:
+            return response({"folders": lifecycle.optimize.series_folders(library_id, search)})
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+
     @router.post("/preview")
     def preview_selection(body: OptimizePreviewRequest, request: Request):
         lifecycle = authorize(request)
@@ -107,6 +122,8 @@ def optimize_router(get_lifecycle: Callable[[], RuntimeLifecycle]) -> APIRouter:
     @router.post("/batches")
     def create_batch(body: OptimizeBatchCreateRequest, request: Request):
         lifecycle = authorize(request)
+        if body.mode == "write" and body.selection_revision is None:
+            raise HTTPException(422, "Preview the write selection before starting")
         try:
             batch = lifecycle.optimize.create_batch(
                 scope_type=body.scope_type,
@@ -124,6 +141,7 @@ def optimize_router(get_lifecycle: Callable[[], RuntimeLifecycle]) -> APIRouter:
                 keep_originals=body.keep_originals,
                 confirm_write=body.confirm_write,
                 expected_count=body.expected_count,
+                selection_revision=body.selection_revision,
             )
             lifecycle.wake_optimize("batch_created")
             return response(batch, status_code=201)

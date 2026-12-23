@@ -135,7 +135,7 @@
       notice = '';
     }
     try {
-      const dash = await opsRequest<DashboardData>('/dashboard');
+      const dash = await opsRequest<DashboardData>('/dashboard?details=false');
       if (destroyed || reqGen !== getAuthGeneration() || !signedIn) {
         return;
       }
@@ -444,7 +444,10 @@
         {#if dashboard.lifecycle.last_failed_error || dashboard.lifecycle.last_error}
           <p class="error-box" role="alert">
             A cycle reported a failure.
-            <a href={resolve('/operations')}> View runtime details </a>
+            <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
+            <a href={resolve('/operations') + '#runtime-title'}>
+              View runtime details
+            </a>
           </p>
         {/if}
       </section>
@@ -495,7 +498,8 @@
           </div>
         </dl>
         <div class="card-actions">
-          <a class="action-link" href={resolve('/operations')}>
+          <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
+          <a class="action-link" href={resolve('/operations') + '#jobs-title'}>
             Inspect jobs &amp; review queue
           </a>
         </div>
@@ -516,7 +520,8 @@
               · {retentionCountdown(nextRetention.due_at)}{/if}
           </p>
         </div>
-        <a class="action-link" href={resolve('/operations')}>
+        <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
+        <a class="action-link" href={resolve('/operations') + '#ret-title'}>
           View cleanup queue
         </a>
       </div>

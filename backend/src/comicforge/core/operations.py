@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Callable
 from dataclasses import asdict
@@ -149,45 +148,49 @@ class OperationsService:
             ).fetchone()
             if has_recon is not None:
                 for row in db.execute(
-                    """SELECT library_id, status, result FROM forgetag_reconciliation
-                    WHERE library_id IS NOT NULL"""
+                    """SELECT library_id, status, json_extract(result, '$.reason') AS reason,
+                    COUNT(*) AS n FROM forgetag_reconciliation
+                    WHERE library_id IS NOT NULL AND status IN ('no_op','review','failed')
+                    GROUP BY library_id, status, reason"""
                 ).fetchall():
                     lib_totals = totals.setdefault(
                         row["library_id"], {bucket: 0 for bucket in _LIBRARY_BUCKETS}
                     )
                     status = row["status"]
-                    result = json.loads(row["result"]) if row["result"] else {}
-                    reason = result.get("reason")
+                    reason = row["reason"]
                     if status == "no_op":
-                        lib_totals["unchanged"] += 1
+                        lib_totals["unchanged"] += row["n"]
                     elif status == "review":
                         if reason in ("out_of_library", "issue_has_no_files"):
-                            lib_totals["unmapped"] += 1
+                            lib_totals["unmapped"] += row["n"]
                         else:
-                            lib_totals["review"] += 1
+                            lib_totals["review"] += row["n"]
                     elif status == "failed":
-                        lib_totals["failed"] += 1
+                        lib_totals["failed"] += row["n"]
 
-            for row in db.execute("SELECT library_id, status, result FROM jobs").fetchall():
+            for row in db.execute(
+                """SELECT library_id, status, json_extract(result, '$.action') AS action,
+                COUNT(*) AS n FROM jobs WHERE status IN ('failed','review','completed')
+                GROUP BY library_id, status, action"""
+            ):
                 lib_totals = totals.setdefault(
                     row["library_id"], {bucket: 0 for bucket in _LIBRARY_BUCKETS}
                 )
                 status = row["status"]
-                result = json.loads(row["result"]) if row["result"] else {}
-                action = result.get("action")
+                action = row["action"]
                 if status == "failed":
-                    lib_totals["failed"] += 1
+                    lib_totals["failed"] += row["n"]
                 elif status == "review":
-                    lib_totals["review"] += 1
+                    lib_totals["review"] += row["n"]
                 elif status == "completed":
                     if action == "written":
-                        lib_totals["written"] += 1
+                        lib_totals["written"] += row["n"]
                     elif action == "converted":
-                        lib_totals["converted"] += 1
+                        lib_totals["converted"] += row["n"]
                     elif action in ("proposed", "conversion_required"):
-                        lib_totals["proposed"] += 1
+                        lib_totals["proposed"] += row["n"]
                     elif action == "unchanged":
-                        lib_totals["unchanged"] += 1
+                        lib_totals["unchanged"] += row["n"]
         return totals
 
     def queue_counts(self) -> dict[str, int]:
@@ -215,21 +218,9 @@ class OperationsService:
     ) -> list[dict[str, Any]]:
         if not 1 <= limit <= 500:
             raise ValueError("Invalid limit")
-        rows = self.jobs.list_jobs(limit=500)
+        rows = self.jobs.list_jobs(limit=limit, library_id=library_id, status=status, search=search)
         uncertain_ids = self._uncertain_publication_job_ids()
-        needle = search.casefold().strip() if search else ""
-        filtered = []
-        for job in rows:
-            if library_id and job.library_id != library_id:
-                continue
-            if status and job.status != status:
-                continue
-            if needle and needle not in job.relative_path.casefold() and needle not in job.kind:
-                continue
-            filtered.append(_public_job(job, uncertain_job_ids=uncertain_ids))
-            if len(filtered) >= limit:
-                break
-        return filtered
+        return [_public_job(job, uncertain_job_ids=uncertain_ids) for job in rows]
 
     def _uncertain_publication_job_ids(self) -> set[str]:
         with self.jobs._connect() as db:
@@ -252,7 +243,7 @@ class OperationsService:
             result.append(item)
         return result
 
-    def dashboard(self) -> dict[str, Any]:
+    def dashboard(self, *, details: bool = True) -> dict[str, Any]:
         snap = self.settings.snapshot()
         cfg = snap["settings"]
         creds = snap["credentials"]
@@ -346,9 +337,11 @@ class OperationsService:
             "adapters": adapters,
             "retention": retention_summary,
             "queue_counts": self.queue_counts(),
-            "per_library_totals": self.per_library_totals(),
+            "per_library_totals": self.per_library_totals() if details else {},
             "recent_jobs": self.list_jobs(limit=25),
-            "pending_deliveries": self.list_deliveries(state="eligible", limit=50),
+            "pending_deliveries": self.list_deliveries(state="eligible", limit=50)
+            if details
+            else [],
         }
 
     def export_report(self, *, limit: int = 200) -> dict[str, Any]:

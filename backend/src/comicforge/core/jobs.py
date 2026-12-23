@@ -739,16 +739,35 @@ class JobStore:
             raise KeyError("Unknown job")
         return self._job(row)
 
-    def list_jobs(self, *, limit: int = 100) -> list[Job]:
+    def list_jobs(
+        self,
+        *,
+        limit: int = 100,
+        library_id: str | None = None,
+        status: str | None = None,
+        search: str | None = None,
+    ) -> list[Job]:
         if not 1 <= limit <= 1000:
             raise ValueError("Invalid job list limit")
+        conditions = []
+        args = []
+        for column, value in (("library_id", library_id), ("status", status)):
+            if value:
+                conditions.append(f"{column}=?")
+                args.append(value)
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
+        needle = search.strip().casefold() if search else ""
         with self._connect() as db:
-            return [
-                self._job(row)
-                for row in db.execute(
-                    "SELECT * FROM jobs ORDER BY created DESC,id LIMIT ?", (limit,)
-                )
-            ]
+            sql = f"SELECT * FROM jobs{where} ORDER BY created DESC,id"
+            if not needle:
+                return [self._job(row) for row in db.execute(sql + " LIMIT ?", (*args, limit))]
+            matches = []
+            for row in db.execute(sql, args):
+                if needle in row["relative_path"].casefold() or needle in row["kind"].casefold():
+                    matches.append(self._job(row))
+                    if len(matches) == limit:
+                        break
+            return matches
 
     def cancel(self, job_id: str) -> Job:
         with self._connect() as db:
