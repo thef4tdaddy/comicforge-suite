@@ -313,13 +313,59 @@ class OptimizationBatchService:
                     self.jobs.register_library(lib_id, root)
         return libraries
 
-    def _inventory_map(self, library_id: str) -> dict[str, dict[str, Any]]:
+    def series_folders(self, library_id: str, search: str = "") -> list[str]:
+        libraries = self._require_enabled()["libraries"]
+        if not any(library["id"] == library_id for library in libraries):
+            raise ValueError("Select a registered library")
+        needle = search.strip().casefold()
+        folders: dict[str, None] = {}
+        with self.jobs._connect() as db:
+            for row in db.execute(
+                """SELECT relative_path FROM inventory WHERE library_id=?
+                AND status IN ('ready','verified','settling') ORDER BY relative_path""",
+                (library_id,),
+            ):
+                folder, separator, _ = row["relative_path"].rpartition("/")
+                if separator and needle in folder.casefold():
+                    folders[folder] = None
+                    if len(folders) == 100:
+                        break
+        return list(folders)
+
+    def _inventory_map(
+        self,
+        library_id: str,
+        prefixes: list[str] | None = None,
+        profile_hash: str | None = None,
+        mode: BatchMode = "preview",
+    ) -> dict[str, dict[str, Any]]:
+        ranges = [(prefix, prefix + "/", prefix + "0") for prefix in prefixes or []]
+        clause = " OR ".join(
+            "(relative_path = ? OR (relative_path >= ? AND relative_path < ?))" for _ in ranges
+        )
+        selection = f" AND ({clause})" if clause else ""
         with self.jobs._connect() as db:
             rows = db.execute(
-                """SELECT relative_path, fingerprint, status, digest, reason
-                FROM inventory WHERE library_id=? ORDER BY relative_path ASC""",
-                (library_id,),
+                f"""SELECT relative_path, fingerprint, status, digest, reason,
+                (SELECT fingerprint_json FROM optimize_processed AS p
+                 WHERE p.library_id=inventory.library_id AND p.relative_path=inventory.relative_path
+                 AND p.profile_hash=? AND p.mode=?) AS processed_fingerprint
+                FROM inventory WHERE library_id=?{selection} ORDER BY relative_path ASC""",
+                (
+                    profile_hash,
+                    mode,
+                    library_id,
+                    *(value for pair in ranges for value in pair),
+                ),
             ).fetchall()
+            active_tag_paths = {
+                row["relative_path"]
+                for row in db.execute(
+                    """SELECT relative_path FROM jobs WHERE library_id=?
+                    AND kind IN (?,?) AND status IN ('queued','running')""",
+                    (library_id, *FORGETAG_JOB_KINDS),
+                )
+            }
         return {
             row["relative_path"]: {
                 "relative_path": row["relative_path"],
@@ -327,6 +373,8 @@ class OptimizationBatchService:
                 "status": row["status"],
                 "digest": row["digest"],
                 "reason": row["reason"],
+                "processed_fingerprint": row["processed_fingerprint"],
+                "active_tag_job": row["relative_path"] in active_tag_paths,
             }
             for row in rows
         }
@@ -437,7 +485,16 @@ class OptimizationBatchService:
                 except (KeyError, OSError, RuntimeError, ValueError):
                     pass
 
-        inventories = {lib_id: self._inventory_map(lib_id) for lib_id in libraries_to_scan}
+        prefixes = (
+            [_normalize_series_prefix(prefix) for prefix in series]
+            if scope_type == "series" and series
+            else None
+        )
+        inventories = {
+            lib_id: self._inventory_map(lib_id, prefixes, p_hash, mode)
+            for lib_id in libraries_to_scan
+        }
+        roots = {lib_id: self.jobs.library_root(lib_id) for lib_id in libraries_to_scan}
 
         if scope_type == "library":
             assert library_id is not None
@@ -451,7 +508,7 @@ class OptimizationBatchService:
 
         elif scope_type == "series":
             assert library_id is not None and series is not None
-            prefixes = [_normalize_series_prefix(prefix) for prefix in series]
+            assert prefixes is not None
             inv = inventories.get(library_id, {})
             for prefix in prefixes:
                 matched_prefix = False
@@ -639,8 +696,7 @@ class OptimizationBatchService:
                 )
                 continue
             try:
-                root = self.jobs.library_root(lib_id)
-                fp = scheduling.fingerprint(root / rel)
+                fp = scheduling.fingerprint(roots[lib_id] / rel)
                 fp_json = _fingerprint_json(fp)
             except OSError:
                 unresolved.append(
@@ -651,7 +707,7 @@ class OptimizationBatchService:
                     }
                 )
                 continue
-            if self._is_already_processed(lib_id, rel, p_hash, mode, fp_json):
+            if inv_item["processed_fingerprint"] == fp_json:
                 skipped.append(
                     {
                         "library_id": lib_id,
@@ -673,7 +729,7 @@ class OptimizationBatchService:
                     }
                 )
                 continue
-            if self._has_active_forgetag_job(lib_id, rel):
+            if inv_item["active_tag_job"]:
                 skipped.append(
                     {
                         "library_id": lib_id,
@@ -699,10 +755,14 @@ class OptimizationBatchService:
                 }
             )
 
+        selection_revision = hashlib.sha256(
+            json.dumps([mode, p_hash, eligible], sort_keys=True).encode("utf-8")
+        ).hexdigest()
         return {
             "scope_type": scope_type,
             "library_id": library_id,
             "mode": mode,
+            "selection_revision": selection_revision,
             "profile": resolved_profile.model_dump(mode="json"),
             "profile_hash": p_hash,
             "max_archives": max_archives,
@@ -731,6 +791,7 @@ class OptimizationBatchService:
         keep_originals: bool = False,
         confirm_write: bool = False,
         expected_count: int | None = None,
+        selection_revision: str | None = None,
         scan_libraries: bool = True,
     ) -> dict[str, Any]:
         """Persist a manual ForgeOptimize batch after explicit scope and write checks."""
@@ -754,6 +815,9 @@ class OptimizationBatchService:
                 "Eligible archive count changed since preview "
                 f"({expected_count} != {preview['eligible_count']})"
             )
+
+        if selection_revision is not None and selection_revision != preview["selection_revision"]:
+            raise ValueError("Optimization selection changed. Preview it again before starting.")
 
         now = self._clock()
         batch_id = uuid.uuid4().hex

@@ -622,3 +622,32 @@ def test_observer_mode_preview_and_enrolled_writes_and_arrival_priority(tmp_path
     assert svc_restarted.run_next_item() is None
     # Unenrolled library 'manga' was never touched.
     assert _sha256(b1) == b1_orig
+
+
+def test_write_preview_rejects_different_series_with_same_count(tmp_path: Path) -> None:
+    _, _, library, _, jobs, settings = _setup_env(tmp_path)
+    _create_cbz(library / "Doom" / "Issue 01.cbz", seed=1)
+    _create_cbz(library / "Doom Patrol" / "Issue 01.cbz", seed=2)
+    _settle(jobs, "comics")
+    _save_settings(
+        settings, modules={**settings.snapshot()["settings"]["modules"], "forgeoptimize": True}
+    )
+    service = OptimizationBatchService(jobs, settings)
+    selection = {
+        "scope_type": "series",
+        "library_id": "comics",
+        "mode": "write",
+        "profile": _small_lossless_profile(),
+    }
+    preview = service.preview_selection(**selection, series=["Doom"])
+    assert preview["eligible_count"] == 1
+    assert set(service.series_folders("comics", "doom")) == {"Doom", "Doom Patrol"}
+    with pytest.raises(ValueError, match="selection changed"):
+        service.create_batch(
+            **selection,
+            series=["Doom Patrol"],
+            confirm_write=True,
+            expected_count=1,
+            selection_revision=preview["selection_revision"],
+        )
+    assert service.list_batches() == []
