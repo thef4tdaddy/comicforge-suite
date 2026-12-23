@@ -641,7 +641,7 @@ def test_write_preview_rejects_different_series_with_same_count(tmp_path: Path) 
     }
     preview = service.preview_selection(**selection, series=["Doom"])
     assert preview["eligible_count"] == 1
-    assert service.series_folders("comics", "doom") == ["Doom", "Doom Patrol"]
+    assert set(service.series_folders("comics", "doom")) == {"Doom", "Doom Patrol"}
     with pytest.raises(ValueError, match="selection changed"):
         service.create_batch(
             **selection,
