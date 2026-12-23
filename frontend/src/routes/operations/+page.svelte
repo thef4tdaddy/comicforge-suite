@@ -2,6 +2,7 @@
   import AdminSignIn from '../../lib/AdminSignIn.svelte';
   import { accountRequest } from '../../lib/session';
   import { onDestroy } from 'svelte';
+  import { SvelteURLSearchParams } from 'svelte/reactivity';
   import {
     clearAdminToken,
     dashboardPollIntervalMs,
@@ -176,7 +177,7 @@
     try {
       const pageAtRequest = jobPage;
       const filtersAtRequest = appliedFilters;
-      const query = new URLSearchParams({
+      const query = new SvelteURLSearchParams({
         limit: String(jobPageSize + 1),
         offset: String(pageAtRequest * jobPageSize),
       });
@@ -327,7 +328,7 @@
 
   async function loadSeriesFolders() {
     if (busy || !optimizeLibraryId) return;
-    const query = new URLSearchParams({
+    const query = new SvelteURLSearchParams({
       library_id: optimizeLibraryId,
       search: seriesSearch,
     });

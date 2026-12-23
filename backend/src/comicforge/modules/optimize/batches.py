@@ -347,19 +347,23 @@ class OptimizationBatchService:
                 f"""SELECT relative_path, fingerprint, status, digest, reason,
                 (SELECT fingerprint_json FROM optimize_processed AS p
                  WHERE p.library_id=inventory.library_id AND p.relative_path=inventory.relative_path
-                 AND p.profile_hash=? AND p.mode=?) AS processed_fingerprint,
-                EXISTS (SELECT 1 FROM jobs AS j
-                 WHERE j.library_id=inventory.library_id AND j.relative_path=inventory.relative_path
-                 AND j.kind IN (?,?) AND j.status IN ('queued','running')) AS active_tag_job
+                 AND p.profile_hash=? AND p.mode=?) AS processed_fingerprint
                 FROM inventory WHERE library_id=?{selection} ORDER BY relative_path ASC""",
                 (
                     profile_hash,
                     mode,
-                    *FORGETAG_JOB_KINDS,
                     library_id,
                     *(value for pair in ranges for value in pair),
                 ),
             ).fetchall()
+            active_tag_paths = {
+                row["relative_path"]
+                for row in db.execute(
+                    """SELECT relative_path FROM jobs WHERE library_id=?
+                    AND kind IN (?,?) AND status IN ('queued','running')""",
+                    (library_id, *FORGETAG_JOB_KINDS),
+                )
+            }
         return {
             row["relative_path"]: {
                 "relative_path": row["relative_path"],
@@ -368,7 +372,7 @@ class OptimizationBatchService:
                 "digest": row["digest"],
                 "reason": row["reason"],
                 "processed_fingerprint": row["processed_fingerprint"],
-                "active_tag_job": row["active_tag_job"],
+                "active_tag_job": row["relative_path"] in active_tag_paths,
             }
             for row in rows
         }
