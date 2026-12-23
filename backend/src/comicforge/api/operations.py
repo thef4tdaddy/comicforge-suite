@@ -42,12 +42,13 @@ def operations_router(get_ops: Callable[[], OperationsService]) -> APIRouter:
         | None = None,
         search: str | None = None,
         limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0, le=10_000_000),
     ):
         ops = authorize(request)
         return response(
             {
                 "jobs": ops.list_jobs(
-                    library_id=library_id, status=status, search=search, limit=limit
+                    library_id=library_id, status=status, search=search, limit=limit, offset=offset
                 )
             }
         )

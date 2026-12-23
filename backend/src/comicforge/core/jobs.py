@@ -746,8 +746,9 @@ class JobStore:
         library_id: str | None = None,
         status: str | None = None,
         search: str | None = None,
+        offset: int = 0,
     ) -> list[Job]:
-        if not 1 <= limit <= 1000:
+        if not 1 <= limit <= 1000 or offset < 0:
             raise ValueError("Invalid job list limit")
         conditions = []
         args = []
@@ -760,10 +761,16 @@ class JobStore:
         with self._connect() as db:
             sql = f"SELECT * FROM jobs{where} ORDER BY created DESC,id"
             if not needle:
-                return [self._job(row) for row in db.execute(sql + " LIMIT ?", (*args, limit))]
+                return [
+                    self._job(row)
+                    for row in db.execute(sql + " LIMIT ? OFFSET ?", (*args, limit, offset))
+                ]
             matches = []
             for row in db.execute(sql, args):
                 if needle in row["relative_path"].casefold() or needle in row["kind"].casefold():
+                    if offset:
+                        offset -= 1
+                        continue
                     matches.append(self._job(row))
                     if len(matches) == limit:
                         break

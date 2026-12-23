@@ -101,6 +101,25 @@
   let filterLibrary = $state('');
   let filterStatus = $state('');
   let search = $state('');
+  let jobPage = $state(0);
+  let appliedFilters = $state({ library: '', status: '', search: '' });
+  let hasMoreJobs = $state(false);
+  const jobPageSize = 50;
+
+  function applyJobFilters() {
+    appliedFilters = {
+      library: filterLibrary.trim(),
+      status: filterStatus,
+      search: search.trim(),
+    };
+    jobPage = 0;
+    void refreshAll();
+  }
+
+  function changeJobPage(delta: number) {
+    jobPage += delta;
+    void refreshAll();
+  }
   let busy = $state(false);
   let notice = $state('');
   let refreshWarning = $state('');
@@ -155,18 +174,20 @@
       notice = '';
     }
     try {
-      const parts: string[] = [];
-      if (filterLibrary)
-        parts.push('library_id=' + encodeURIComponent(filterLibrary));
-      if (filterStatus)
-        parts.push('status=' + encodeURIComponent(filterStatus));
-      if (search.trim())
-        parts.push('search=' + encodeURIComponent(search.trim()));
-      const query = parts.length ? `?${parts.join('&')}` : '';
+      const pageAtRequest = jobPage;
+      const filtersAtRequest = appliedFilters;
+      const query = new URLSearchParams({
+        limit: String(jobPageSize + 1),
+        offset: String(pageAtRequest * jobPageSize),
+      });
+      if (filtersAtRequest.library)
+        query.set('library_id', filtersAtRequest.library);
+      if (filtersAtRequest.status) query.set('status', filtersAtRequest.status);
+      if (filtersAtRequest.search) query.set('search', filtersAtRequest.search);
 
       const [dash, jobRes, delRes] = await Promise.allSettled([
         opsRequest<DashboardData>('/dashboard'),
-        opsRequest<{ jobs: OpsJob[] }>('/jobs' + query),
+        opsRequest<{ jobs: OpsJob[] }>(`/jobs?${query}`),
         opsRequest<{ deliveries: OpsDelivery[] }>('/deliveries'),
       ]);
       if (destroyed || reqGen !== getAuthGeneration() || !signedIn) return;
@@ -182,8 +203,12 @@
       const missing: string[] = [];
       if (dash.status === 'fulfilled') dashboard = dash.value;
       else missing.push('Runtime');
-      if (jobRes.status === 'fulfilled') jobs = jobRes.value.jobs;
-      else missing.push('Jobs');
+      if (jobRes.status === 'fulfilled') {
+        if (pageAtRequest === jobPage && filtersAtRequest === appliedFilters) {
+          jobs = jobRes.value.jobs.slice(0, jobPageSize);
+          hasMoreJobs = jobRes.value.jobs.length > jobPageSize;
+        }
+      } else missing.push('Jobs');
       if (delRes.status === 'fulfilled') deliveries = delRes.value.deliveries;
       else missing.push('Deliveries');
       const summary =
@@ -576,8 +601,25 @@
           Search
           <input bind:value={search} placeholder="Filename or job kind" />
         </label>
-        <button disabled={busy} onclick={refreshAll}>Apply filters</button>
+        <button disabled={busy} onclick={applyJobFilters}>Apply filters</button>
       </div>
+      {#if jobPage > 0 || hasMoreJobs}
+        <div class="actions" aria-label="Job history pages">
+          <button
+            disabled={busy || jobPage === 0}
+            onclick={() => changeJobPage(-1)}
+          >
+            Previous
+          </button>
+          <span>Page {jobPage + 1}</span>
+          <button
+            disabled={busy || !hasMoreJobs}
+            onclick={() => changeJobPage(1)}
+          >
+            Next
+          </button>
+        </div>
+      {/if}
       {#if jobs.length === 0}
         <p>No jobs match the current filter.</p>
       {:else}

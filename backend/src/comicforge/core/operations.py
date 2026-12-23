@@ -215,10 +215,13 @@ class OperationsService:
         status: str | None = None,
         search: str | None = None,
         limit: int = 100,
+        offset: int = 0,
     ) -> list[dict[str, Any]]:
         if not 1 <= limit <= 500:
             raise ValueError("Invalid limit")
-        rows = self.jobs.list_jobs(limit=limit, library_id=library_id, status=status, search=search)
+        rows = self.jobs.list_jobs(
+            limit=limit, library_id=library_id, status=status, search=search, offset=offset
+        )
         uncertain_ids = self._uncertain_publication_job_ids()
         return [_public_job(job, uncertain_job_ids=uncertain_ids) for job in rows]
 
