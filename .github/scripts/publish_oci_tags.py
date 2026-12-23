@@ -17,6 +17,7 @@ import argparse
 import os
 import re
 import subprocess
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -85,6 +86,33 @@ def _default_copy_oci(oci_dir: Path, tag: str, authfile: Path) -> None:
     )
 
 
+def _verify_published_digest(
+    tag: str,
+    expected_digest: str,
+    inspect_digest: Callable[[str], str | None],
+    *,
+    attempts: int = 5,
+    initial_delay: float = 1.0,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """Re-inspect a newly pushed tag, retrying briefly on transient registry propagation lag."""
+    delay = initial_delay
+    verified: str | None = None
+    for attempt in range(attempts):
+        verified = inspect_digest(tag)
+        if verified == expected_digest:
+            return
+        if verified is not None:
+            # Fail closed immediately on any actual digest mismatch.
+            break
+        if attempt + 1 < attempts:
+            sleep(delay)
+            delay *= 2
+    raise RuntimeError(
+        f"Published digest mismatch for {tag}: got {verified!r}, expected {expected_digest}"
+    )
+
+
 def publish_tags(
     *,
     oci_dir: Path,
@@ -94,6 +122,9 @@ def publish_tags(
     authfile: Path,
     inspect_digest: Callable[[str], str | None] = _default_inspect_digest,
     copy_oci: Callable[[Path, str, Path], None] = _default_copy_oci,
+    verify_attempts: int = 5,
+    verify_initial_delay: float = 1.0,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> list[str]:
     published_actions: list[str] = []
 
@@ -109,21 +140,27 @@ def publish_tags(
                 f"registry has {existing}, expected {expected_digest}"
             )
         copy_oci(oci_dir, tag, authfile)
-        verified = inspect_digest(tag)
-        if verified != expected_digest:
-            raise RuntimeError(
-                f"Published digest mismatch for {tag}: got {verified!r}, expected {expected_digest}"
-            )
+        _verify_published_digest(
+            tag,
+            expected_digest,
+            inspect_digest,
+            attempts=verify_attempts,
+            initial_delay=verify_initial_delay,
+            sleep=sleep,
+        )
         published_actions.append(f"pushed:{tag}")
 
     # Phase 2: Mutable channel tags (preview / latest) only after all immutable tags succeeded.
     for tag in mutable_tags:
         copy_oci(oci_dir, tag, authfile)
-        verified = inspect_digest(tag)
-        if verified != expected_digest:
-            raise RuntimeError(
-                f"Published digest mismatch for {tag}: got {verified!r}, expected {expected_digest}"
-            )
+        _verify_published_digest(
+            tag,
+            expected_digest,
+            inspect_digest,
+            attempts=verify_attempts,
+            initial_delay=verify_initial_delay,
+            sleep=sleep,
+        )
         published_actions.append(f"pushed:{tag}")
 
     return published_actions

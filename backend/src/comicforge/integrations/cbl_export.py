@@ -192,7 +192,14 @@ class LibraryQueryExportService:
         kapowarr_client: KapowarrClient | None = None,
     ) -> ExportResult:
         """Retrieve a Kavita reading list and enrich it with confirmed Kapowarr/CV identities."""
-        info, items = kavita_client.reading_list_items(list_id)
+        if isinstance(list_id, bool) or type(list_id) is not int or list_id <= 0:
+            raise ValueError("Kavita reading list ID must be a positive integer")
+        raw_response = kavita_client.reading_list_items(list_id)
+        if isinstance(raw_response, dict):
+            info = raw_response
+            items = list(raw_response.get("items") or [])
+        else:
+            info, items = raw_response
         if len(items) > _MAX_EXPORT_ITEMS:
             raise ValueError("Reading list exceeds export size limit")
         name = str(info.get("title") or f"Reading List {list_id}")
@@ -202,6 +209,7 @@ class LibraryQueryExportService:
         )
         by_path, by_cv_issue, by_title_issue = self._build_lookup(kap_records)
         libraries = self.settings.snapshot()["settings"]["libraries"]
+        chapter_file_cache: dict[int, str] = {}
 
         entries: list[ExportEntry] = []
         for idx, raw in enumerate(items, start=1):
@@ -211,6 +219,31 @@ class LibraryQueryExportService:
             series_id = int(raw["seriesId"]) if isinstance(raw.get("seriesId"), int) else None
             chapter_id = int(raw["chapterId"]) if isinstance(raw.get("chapterId"), int) else None
             raw_file = str(raw.get("filePath") or "").strip()
+            if (
+                not raw_file
+                and chapter_id is not None
+                and chapter_id > 0
+                and hasattr(kavita_client, "chapter")
+            ):
+                if chapter_id not in chapter_file_cache:
+                    chapter_path = ""
+                    try:
+                        chapter = kavita_client.chapter(chapter_id)
+                        files = chapter.get("files") if isinstance(chapter, dict) else None
+                        if isinstance(files, list):
+                            paths = [
+                                str(f["filePath"]).strip()
+                                for f in files
+                                if isinstance(f, dict)
+                                and isinstance(f.get("filePath"), str)
+                                and str(f["filePath"]).strip()
+                            ]
+                            if len(paths) == 1:
+                                chapter_path = paths[0]
+                    except Exception:
+                        chapter_path = ""
+                    chapter_file_cache[chapter_id] = chapter_path
+                raw_file = chapter_file_cache[chapter_id]
 
             matches, conflict_reason = self._resolve_matches(
                 raw_file=raw_file,

@@ -178,6 +178,7 @@ class JobStore:
                 db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             elif version != SCHEMA_VERSION:
                 raise ValueError("Unsupported Core database schema")
+            db.execute("CREATE INDEX IF NOT EXISTS job_history_order ON jobs(created DESC, id)")
         os.chmod(self.path, 0o600)
 
     @contextmanager
@@ -739,16 +740,34 @@ class JobStore:
             raise KeyError("Unknown job")
         return self._job(row)
 
-    def list_jobs(self, *, limit: int = 100) -> list[Job]:
-        if not 1 <= limit <= 1000:
+    def list_jobs(
+        self,
+        *,
+        limit: int = 100,
+        library_id: str | None = None,
+        status: str | None = None,
+        search: str | None = None,
+        offset: int = 0,
+    ) -> list[Job]:
+        if not 1 <= limit <= 1000 or offset < 0:
             raise ValueError("Invalid job list limit")
+        conditions = []
+        args = []
+        for column, value in (("library_id", library_id), ("status", status)):
+            if value:
+                conditions.append(f"{column}=?")
+                args.append(value)
+        needle = search.strip().casefold() if search else ""
         with self._connect() as db:
-            return [
-                self._job(row)
-                for row in db.execute(
-                    "SELECT * FROM jobs ORDER BY created DESC,id LIMIT ?", (limit,)
+            if needle:
+                db.create_function("cf_casefold", 1, str.casefold, deterministic=True)
+                conditions.append(
+                    "(instr(cf_casefold(relative_path), ?) > 0 OR instr(cf_casefold(kind), ?) > 0)"
                 )
-            ]
+                args.extend((needle, needle))
+            where = " WHERE " + " AND ".join(conditions) if conditions else ""
+            sql = f"SELECT * FROM jobs{where} ORDER BY created DESC,id LIMIT ? OFFSET ?"
+            return [self._job(row) for row in db.execute(sql, (*args, limit, offset))]
 
     def query_inventory(
         self,

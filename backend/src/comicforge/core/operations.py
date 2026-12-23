@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Callable
 from dataclasses import asdict
@@ -13,6 +12,7 @@ from comicforge.core.lifecycle import RuntimeLifecycle
 from comicforge.core.notifications.discord import DiscordNotifier
 from comicforge.core.notifications.forgetag import ForgeTagNotificationAdapter
 from comicforge.core.settings import SettingsStore
+from comicforge.integrations.comicvine import volume_cover_url
 from comicforge.integrations.delivery import DeliveryState, ExternalDeliveryService
 from comicforge.modules.tag.jobs import ForgeTagJobService
 
@@ -148,45 +148,49 @@ class OperationsService:
             ).fetchone()
             if has_recon is not None:
                 for row in db.execute(
-                    """SELECT library_id, status, result FROM forgetag_reconciliation
-                    WHERE library_id IS NOT NULL"""
+                    """SELECT library_id, status, json_extract(result, '$.reason') AS reason,
+                    COUNT(*) AS n FROM forgetag_reconciliation
+                    WHERE library_id IS NOT NULL AND status IN ('no_op','review','failed')
+                    GROUP BY library_id, status, reason"""
                 ).fetchall():
                     lib_totals = totals.setdefault(
                         row["library_id"], {bucket: 0 for bucket in _LIBRARY_BUCKETS}
                     )
                     status = row["status"]
-                    result = json.loads(row["result"]) if row["result"] else {}
-                    reason = result.get("reason")
+                    reason = row["reason"]
                     if status == "no_op":
-                        lib_totals["unchanged"] += 1
+                        lib_totals["unchanged"] += row["n"]
                     elif status == "review":
                         if reason in ("out_of_library", "issue_has_no_files"):
-                            lib_totals["unmapped"] += 1
+                            lib_totals["unmapped"] += row["n"]
                         else:
-                            lib_totals["review"] += 1
+                            lib_totals["review"] += row["n"]
                     elif status == "failed":
-                        lib_totals["failed"] += 1
+                        lib_totals["failed"] += row["n"]
 
-            for row in db.execute("SELECT library_id, status, result FROM jobs").fetchall():
+            for row in db.execute(
+                """SELECT library_id, status, json_extract(result, '$.action') AS action,
+                COUNT(*) AS n FROM jobs WHERE status IN ('failed','review','completed')
+                GROUP BY library_id, status, action"""
+            ):
                 lib_totals = totals.setdefault(
                     row["library_id"], {bucket: 0 for bucket in _LIBRARY_BUCKETS}
                 )
                 status = row["status"]
-                result = json.loads(row["result"]) if row["result"] else {}
-                action = result.get("action")
+                action = row["action"]
                 if status == "failed":
-                    lib_totals["failed"] += 1
+                    lib_totals["failed"] += row["n"]
                 elif status == "review":
-                    lib_totals["review"] += 1
+                    lib_totals["review"] += row["n"]
                 elif status == "completed":
                     if action == "written":
-                        lib_totals["written"] += 1
+                        lib_totals["written"] += row["n"]
                     elif action == "converted":
-                        lib_totals["converted"] += 1
+                        lib_totals["converted"] += row["n"]
                     elif action in ("proposed", "conversion_required"):
-                        lib_totals["proposed"] += 1
+                        lib_totals["proposed"] += row["n"]
                     elif action == "unchanged":
-                        lib_totals["unchanged"] += 1
+                        lib_totals["unchanged"] += row["n"]
         return totals
 
     def queue_counts(self) -> dict[str, int]:
@@ -211,31 +215,27 @@ class OperationsService:
         status: str | None = None,
         search: str | None = None,
         limit: int = 100,
+        offset: int = 0,
     ) -> list[dict[str, Any]]:
         if not 1 <= limit <= 500:
             raise ValueError("Invalid limit")
-        rows = self.jobs.list_jobs(limit=500)
-        uncertain_ids = self._uncertain_publication_job_ids()
-        needle = search.casefold().strip() if search else ""
-        filtered = []
-        for job in rows:
-            if library_id and job.library_id != library_id:
-                continue
-            if status and job.status != status:
-                continue
-            if needle and needle not in job.relative_path.casefold() and needle not in job.kind:
-                continue
-            filtered.append(_public_job(job, uncertain_job_ids=uncertain_ids))
-            if len(filtered) >= limit:
-                break
-        return filtered
+        rows = self.jobs.list_jobs(
+            limit=limit, library_id=library_id, status=status, search=search, offset=offset
+        )
+        uncertain_ids = self._uncertain_publication_job_ids([job.id for job in rows])
+        return [_public_job(job, uncertain_job_ids=uncertain_ids) for job in rows]
 
-    def _uncertain_publication_job_ids(self) -> set[str]:
+    def _uncertain_publication_job_ids(self, job_ids: list[str]) -> set[str]:
+        if not job_ids:
+            return set()
+        placeholders = ", ".join("?" for _ in job_ids)
         with self.jobs._connect() as db:
             rows = db.execute(
-                "SELECT job_id FROM publication_events WHERE state IN ('intent','review')"
-            ).fetchall()
-        return {r["job_id"] for r in rows}
+                "SELECT job_id FROM publication_events "
+                f"WHERE job_id IN ({placeholders}) AND state IN ('intent','review')",
+                job_ids,
+            )
+            return {row["job_id"] for row in rows}
 
     def list_deliveries(
         self, *, state: DeliveryState | None = None, limit: int = 100
@@ -251,7 +251,7 @@ class OperationsService:
             result.append(item)
         return result
 
-    def dashboard(self) -> dict[str, Any]:
+    def dashboard(self, *, details: bool = True, include_records: bool = True) -> dict[str, Any]:
         snap = self.settings.snapshot()
         cfg = snap["settings"]
         creds = snap["credentials"]
@@ -300,8 +300,19 @@ class OperationsService:
             },
             "forgeoptimize": {
                 "enabled": bool(modules_cfg["forgeoptimize"]),
-                "implemented": False,
-                "status": "planned",
+                "implemented": True,
+                "status": (
+                    "disabled"
+                    if not modules_cfg["forgeoptimize"]
+                    else (
+                        "observer_active"
+                        if any(
+                            obs.get("enabled")
+                            for obs in (cfg.get("optimize") or {}).get("observers", {}).values()
+                        )
+                        else "ready"
+                    )
+                ),
             },
             "forgelists": {
                 "enabled": bool(modules_cfg["forgelists"]),
@@ -334,9 +345,11 @@ class OperationsService:
             "adapters": adapters,
             "retention": retention_summary,
             "queue_counts": self.queue_counts(),
-            "per_library_totals": self.per_library_totals(),
-            "recent_jobs": self.list_jobs(limit=25),
-            "pending_deliveries": self.list_deliveries(state="eligible", limit=50),
+            "per_library_totals": self.per_library_totals() if details else {},
+            "recent_jobs": self.list_jobs(limit=25) if include_records else [],
+            "pending_deliveries": self.list_deliveries(state="eligible", limit=50)
+            if details and include_records
+            else [],
         }
 
     def export_report(self, *, limit: int = 200) -> dict[str, Any]:
@@ -409,7 +422,7 @@ class OperationsService:
         job = self.jobs.get(job_id)
         if job.status not in ("review", "failed"):
             raise ValueError("Only review or failed jobs can be retried")
-        uncertain_ids = self._uncertain_publication_job_ids()
+        uncertain_ids = self._uncertain_publication_job_ids([job.id])
         if job.error in _UNCERTAIN_ERRORS or job.id in uncertain_ids:
             raise PermissionError(
                 "Uncertain publication cannot be blindly replayed; inspect archive first"
@@ -429,7 +442,7 @@ class OperationsService:
 
     def notify_cycle_transition(
         self,
-        files: list[dict[str, str]] | None = None,
+        files: list[dict[str, str | int]] | None = None,
         *,
         mode: str = "preview",
         scan_request: str = "not_requested",
@@ -465,5 +478,15 @@ class OperationsService:
             "scan_request": "not_requested" if mode == "preview" else scan_request,
             "kavita_connection": {"status": kavita_status},
         }
+        if mode == "write":
+            changed = [row for row in files or [] if row.get("status") in ("written", "converted")]
+            if len(changed) == 1:
+                volume_id = changed[0].get("comicvine_id")
+                if type(volume_id) is int and volume_id > 0:
+                    api_key = self.settings.credential("comicvine_api_key")
+                    if api_key:
+                        cover = volume_cover_url(api_key, volume_id)
+                        if cover:
+                            report["series_cover_url"] = cover
         adapter.update(report=report)
         return True
