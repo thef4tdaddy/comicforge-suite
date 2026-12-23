@@ -4,6 +4,8 @@ Use this guide to validate ComicForge as a replacement for Kapowarr-Tagger. The 
 
 ## 1. Pick the build and protect your state
 
+For a new acceptance run, use the published alpha or the specific stable candidate under review. Keep its digest fixed throughout the run. The table below records the original staged rollout for comparison with older evidence.
+
 | Stage | Build to test | What to keep fixed |
 | --- | --- | --- |
 | Reconciliation performance | The preview published from the merge of [#118](https://github.com/thef4tdaddy/comicforge-suite/pull/118), or an isolated image built from its reviewed commit | Keep #119 and #120 out of this build. Test in Preview, with retention Off and a read-only comics mount. |
@@ -34,7 +36,7 @@ sudo docker logs --since 15m "$CF_CONTAINER" 2>&1
 
 On builds before #119, `/api/version` may only show the package version. Use Docker image identity and the publishing workflow for the commit. With #119, compare the footer, version response, and startup log. If recreating via Compose or Portainer, use the existing stack and its mounts and explicitly pull the intended image first. See [Deployment and rollback](deployment.md).
 
-## 2. Validate #118 on Cerebro before introducing the other patches
+## 2. Measure cold and warm reconciliation
 
 In **Settings**, confirm Preview, retention Off, ForgeTag enabled, the correct library mappings, and a successful Kapowarr connection test. Keep the existing settle and polling intervals. Open **Dashboard**, and **Operations** at `/operations` for job and review detail. The latter is called **Diagnostics** after #119.
 
@@ -82,12 +84,26 @@ Prepare copies of a valid mapped CBZ, a valid CBR, a malformed or ambiguous arch
 | Restart and failure recovery | Restart the fixture container with queued jobs or delivery retries; simulate interruption with a disposable archive. Check UI before and after waking a new cycle. | Pending work is retained. Interrupted writes with uncertain outcomes are reviewed rather than being presented as complete. There is no duplicate write or scan from an already confirmed outcome. |
 | Monitoring | Set Uptime Kuma to monitor `/api/health/ready` as documented in [Monitoring](monitoring-uptime-kuma.md). Check liveness separately. Test a normal cycle, configured idle, intentional disable, and a controlled failure using test endpoints. | Healthy or intentionally disabled readiness returns HTTP 200 where applicable. A genuine failed or stalled cycle returns 503. The process can remain live while not ready. Logs and Operations provide the reason. |
 
-## 4. Accept the later patches one at a time
+## 4. Verify the shared UX and recovery controls
 
 - **#119, UX and logs.** Check Dashboard → Diagnostics → Settings for the same header, footer, body width, headings, and responsive layout. Compare footer and startup version/commit; verify all Settings sections retain unsaved edits until saved or locked. Preview-to-Write and non-destructive conversion save normally. New source removal or retention deletion requires confirmation. Lock should clear authenticated views and discard staged values. Preview logs include debug details, stable defaults are concise, and failures remain visible. Confirm channel policy in CI without publishing a stable build just to test the log level. Repeat §2 warm-cache readings and one clean fixture write.
 - **#120, cleanup and recovery.** In the fixture instance create/reproduce failed and review deliveries plus an accepted or eligible delivery. Select and dismiss the former. The accepted/eligible item remains untouched. Dismissed items remain in history with timestamps, leave active warning counts, cannot be retried, and remain dismissed after restart. Check rollback confirmation details and repeat one metadata rollback on a disposable file. A retried old delivery that is still eligible cannot be dismissed until it is held or failed.
 
-## 5. Decide whether parity is achieved
+## 5. Alpha acceptance evidence
+
+The published GitHub tag `v0.1.0-alpha` and GHCR tag `0.1.0-alpha` resolve to source revision `a91c7495e3289a613c2186dc30a3343b24c6c7dc7c9a839127c29dcf58e137a9`. The [release workflow](https://github.com/thef4tdaddy/comicforge-suite/actions/runs/50704118304) verified OCI index digest `sha256:1561c98575643d5414482259f0a95a77a75ffd70612316e26775ab5fb52b9c28`, scanned the platform images, and smoke-tested health, build identity and the static UI for amd64 and arm64. It published the prerelease and revision tags.
+
+| Area | Verified evidence | Still to record |
+| --- | --- | --- |
+| Legacy behavior and migration | The staged [legacy reference (#25)](https://github.com/thef4tdaddy/comicforge-suite/pull/25) passed 67 tests. The tagged alpha passed 324 tests across backend and release tooling, including real legacy schema, import verification and in-place upgrade fixtures. | Confirm the operator can locate a consistent backup and restore its copied state with the matching rollback image. |
+| Reconciliation | The tagged alpha passed cold-to-warm cache, invalidation, large-snapshot and no-false-stall test fixtures. Cerebro completed the observed 347-volume integration-preview cycle. | Capture a same-digest cold/warm pair with whole-cycle duration and I/O if the previous samples cannot be tied to the candidate. |
+| Incoming processing | Cerebro operator reports confirmed automatic tagging, Discord notifications, and normal incoming comics appearing correctly in Kavita. An earlier grouping change needed a manual scan and is tracked separately in [#135](https://github.com/thef4tdaddy/comicforge-suite/issues/135). The alpha includes the grouping refresh fix from [#136](https://github.com/thef4tdaddy/comicforge-suite/pull/136). | Record the currently tested revision or digest and one tagged-file result with a verified downstream refresh. |
+| Retention and restart | The tagged app factory passed fixtures for normal mapping-provider wiring, Off/Preview safety, explicit Write, Keep and identity gates, uncertain deletion, and exact reimport after app restart. Upstreams were simulated and files were disposable. | Exercise the isolated Compose scenario with disposable upstreams for the candidate. Record the Keep item, retained Preview checksum, verified Write result, and post-restart state. |
+| UI and health | Operator reported working password sign-in and HTTP 200 readiness during planning. CI verified static UI and health routes on both architectures; alpha fixtures exercised degraded and failed readiness, webhook fallback, and retry. | Record a candidate-specific Dashboard/Settings/Diagnostics pass and the intended Uptime Kuma behavior through recovery. |
+
+Keep acceptance in [#71](https://github.com/thef4tdaddy/comicforge-suite/issues/71). A test result tied to the alpha is baseline evidence for a later build. Recheck behavior changed by the stable candidate.
+
+## 6. Decide whether parity is achieved
 
 Record the evidence for each test:
 
