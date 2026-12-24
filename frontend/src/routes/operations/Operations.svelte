@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { resolve } from '$app/paths';
   import AdminSignIn from '../../lib/AdminSignIn.svelte';
   import { accountRequest } from '../../lib/session';
   import { onDestroy } from 'svelte';
@@ -70,7 +71,8 @@
   let retention = $state<RetentionReport | null>(null);
   let optimizeBatches = $state<OptimizeBatch[]>([]);
   let optimizeReadingLists = $state<OptimizeReadingList[]>([]);
-  let { optimizeWorkspace = false }: { optimizeWorkspace?: boolean } = $props();
+  let { optimizeWorkspace = false }: { optimizeWorkspace?: boolean } =
+    $props();
   let seriesSearch = $state('');
   let seriesFolders = $state<string[]>([]);
   let previewRequest = $state('');
@@ -609,14 +611,18 @@
 <svelte:document onvisibilitychange={handleVisibilityChange} />
 
 <svelte:head>
-  <title>{optimizeWorkspace ? 'ForgeOptimize' : 'Diagnostics'} · ComicForge</title>
+  <title>
+    {optimizeWorkspace ? 'ForgeOptimize' : 'Diagnostics'} · ComicForge
+  </title>
 </svelte:head>
 
 {#if signedIn}
   <nav class="actions section-nav" aria-label="Diagnostics sections">
     {#if optimizeWorkspace}
-      <a class="section-link" href="/settings">Settings</a>
-      <a class="section-link" href="/operations#optimize">Optimization progress</a>
+      <a class="section-link" href={resolve('/settings')}>Settings</a>
+      <a class="section-link" href={`${resolve('/operations')}#optimize`}>
+        Optimization progress
+      </a>
     {:else if dashboard?.modules?.forgeoptimize?.enabled}
       <a class="section-link" href="#optimize">Optimization progress</a>
     {/if}
@@ -1271,7 +1277,9 @@
       {/if}
 
       {#if !optimizeWorkspace}
-        <a class="section-link" href="/settings/forgeoptimize">Open ForgeOptimize</a>
+        <a class="section-link" href={resolve('/settings/forgeoptimize')}>
+          Open ForgeOptimize
+        </a>
       {/if}
       {#if !optimizeWorkspace && optimizeBatches.length > 0}
         <div class="table-wrap">
