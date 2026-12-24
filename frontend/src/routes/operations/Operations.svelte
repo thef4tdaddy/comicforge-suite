@@ -77,6 +77,24 @@
   let seriesPickerOpen = $state(false);
   let seriesLoading = $state(false);
   let seriesError = $state('');
+  let libraryRestored = false;
+  const optimizeLibraryKey = 'comicforge.optimize.library';
+
+  $effect(() => {
+    if (!optimizeWorkspace || libraryRestored || !libraryIds.length) return;
+    libraryRestored = true;
+    const savedLibrary = localStorage.getItem(optimizeLibraryKey);
+    if (savedLibrary && libraryIds.includes(savedLibrary)) {
+      optimizeLibraryId = savedLibrary;
+    } else if (libraryIds.length === 1) {
+      optimizeLibraryId = libraryIds[0];
+    }
+  });
+
+  function selectOptimizeLibrary(library: string) {
+    localStorage.setItem(optimizeLibraryKey, library);
+    seriesSearch = '';
+  }
 
   $effect(() => {
     if (
@@ -1103,7 +1121,8 @@
               Library
               <select
                 bind:value={optimizeLibraryId}
-                onchange={() => (seriesSearch = '')}
+                onchange={(event) =>
+                  selectOptimizeLibrary(event.currentTarget.value)}
               >
                 <option value="">Select a library</option>
                 {#each libraryIds as id (id)}<option value={id}>
@@ -1187,43 +1206,61 @@
         {/if}
         {#if optimizeScope === 'series'}
           {#if optimizeLibraryId}
-            <details
-              open={seriesPickerOpen}
-              ontoggle={(event) =>
-                (seriesPickerOpen = event.currentTarget.open)}
-            >
-              <summary>Add series folders</summary>
-              <label>
-                Filter folders
-                <input maxlength="200" bind:value={seriesSearch} />
-              </label>
-              {#if seriesLoading}
-                <p role="status">Loading folders…</p>
-              {:else if seriesError}
-                <p role="status">{seriesError}</p>
-              {:else if seriesFolders.length}
-                <ul class="series-folder-options">
-                  {#each seriesFolders as folder (folder)}
-                    <li>
-                      <button
-                        type="button"
-                        disabled={optimizeSeriesText
-                          .split('\n')
-                          .includes(folder)}
-                        onclick={() => addSeriesFolder(folder)}
-                      >
-                        {folder}
-                      </button>
-                    </li>
-                  {/each}
-                </ul>
-                {#if seriesFolders.length === 100}
-                  <p>Showing the first 100 folders. Type to narrow the list.</p>
+            <div>
+              <div class="filters">
+                <label>
+                  Find a series
+                  <input
+                    maxlength="200"
+                    bind:value={seriesSearch}
+                    onfocus={() => (seriesPickerOpen = true)}
+                    oninput={() => (seriesPickerOpen = true)}
+                    onkeydown={(event) => {
+                      if (event.key === 'Escape') seriesPickerOpen = false;
+                    }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  aria-expanded={seriesPickerOpen}
+                  onclick={() => (seriesPickerOpen = !seriesPickerOpen)}
+                >
+                  Browse folders
+                </button>
+              </div>
+              {#if seriesPickerOpen}
+                {#if seriesLoading}
+                  <p role="status">Loading folders…</p>
+                {:else if seriesError}
+                  <p role="status">{seriesError}</p>
+                {:else if seriesFolders.length}
+                  <ul class="series-folder-options">
+                    {#each seriesFolders as folder (folder)}
+                      <li>
+                        <button
+                          type="button"
+                          disabled={optimizeSeriesText
+                            .split('\n')
+                            .includes(folder)}
+                          onclick={() => addSeriesFolder(folder)}
+                        >
+                          {folder}
+                        </button>
+                      </li>
+                    {/each}
+                  </ul>
+                  {#if seriesFolders.length === 100}
+                    <p>
+                      Showing the first 100 folders. Type to narrow the list.
+                    </p>
+                  {/if}
+                {:else}
+                  <p>
+                    No observed folders match. You can enter a folder above.
+                  </p>
                 {/if}
-              {:else}
-                <p>No observed folders match. You can enter a folder above.</p>
               {/if}
-            </details>
+            </div>
           {/if}
         {/if}
         {#if optimizeProfile.mode === 'lossy'}
