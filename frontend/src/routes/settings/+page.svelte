@@ -920,6 +920,7 @@
             </label>
           {/each}
           {#if data.settings.modules.forgeoptimize}
+            <p><a href="/settings/forgeoptimize">Open ForgeOptimize</a></p>
             <h3>ForgeOptimize Observer Mode</h3>
             <p>
               Enabling ForgeOptimize alone schedules zero jobs and starts zero
