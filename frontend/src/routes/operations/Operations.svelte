@@ -666,10 +666,16 @@
 </svelte:head>
 
 {#if signedIn}
-  <nav class="actions section-nav" aria-label="Diagnostics sections">
+  <nav
+    class="actions section-nav"
+    aria-label={optimizeWorkspace
+      ? 'ForgeOptimize actions'
+      : 'Diagnostics sections'}
+  >
     {#if optimizeWorkspace}
-      <a class="section-link" href={resolve('/settings')}>Settings</a>
-      <a class="section-link" href={resolve('/operations')}>Diagnostics</a>
+      <a class="section-link" href={resolve('/operations#optimize')}>
+        Show progress
+      </a>
     {:else if dashboard?.modules?.forgeoptimize?.enabled}
       <a class="section-link" href="#optimize">Optimization progress</a>
     {/if}
@@ -683,8 +689,10 @@
       <a class="section-link" href="#rep-title">Logs &amp; report</a>
       <a class="section-link" href="#mon-title">Monitoring</a>
     {/if}
-    <button disabled={busy} onclick={refreshAll}>Refresh</button>
-    <button onclick={lock}>Sign out</button>
+    {#if !optimizeWorkspace}
+      <button disabled={busy} onclick={refreshAll}>Refresh</button>
+      <button onclick={lock}>Sign out</button>
+    {/if}
   </nav>
 {/if}
 
