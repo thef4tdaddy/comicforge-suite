@@ -1,5 +1,6 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
+  import Settings from '../settings/Settings.svelte';
   import AdminSignIn from '../../lib/AdminSignIn.svelte';
   import { accountRequest } from '../../lib/session';
   import { onDestroy } from 'svelte';
@@ -1422,6 +1423,7 @@
         <p>No optimization batches to display.</p>
       {/if}
     </section>
+    {#if optimizeWorkspace}<Settings observerOnly />{/if}
   {:else if optimizeWorkspace && dashboard}
     <p>Enable ForgeOptimize in Settings → Modules to create a batch.</p>
   {/if}
