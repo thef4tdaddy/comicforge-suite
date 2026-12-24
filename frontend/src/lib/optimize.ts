@@ -126,6 +126,7 @@ export async function sessionOptimizeRequest<T>(
   path: string,
   method: 'GET' | 'POST' = 'GET',
   body?: unknown,
+  signal?: AbortSignal,
 ): Promise<T> {
   const gen = getAuthGeneration();
   const headers: Record<string, string> =
@@ -138,6 +139,7 @@ export async function sessionOptimizeRequest<T>(
     headers,
     body: body !== undefined ? JSON.stringify(body) : undefined,
     credentials: 'same-origin',
+    signal,
   });
   if (getAuthGeneration() !== gen) {
     throw new Error('Request cancelled due to session change');
