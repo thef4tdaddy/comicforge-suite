@@ -71,8 +71,7 @@
   let retention = $state<RetentionReport | null>(null);
   let optimizeBatches = $state<OptimizeBatch[]>([]);
   let optimizeReadingLists = $state<OptimizeReadingList[]>([]);
-  let { optimizeWorkspace = false }: { optimizeWorkspace?: boolean } =
-    $props();
+  let { optimizeWorkspace = false }: { optimizeWorkspace?: boolean } = $props();
   let seriesSearch = $state('');
   let seriesFolders = $state<string[]>([]);
   let previewRequest = $state('');
