@@ -74,6 +74,34 @@
   let { optimizeWorkspace = false }: { optimizeWorkspace?: boolean } = $props();
   let seriesSearch = $state('');
   let seriesFolders = $state<string[]>([]);
+  let seriesPickerOpen = $state(false);
+  let seriesLoading = $state(false);
+  let seriesError = $state('');
+
+  $effect(() => {
+    if (
+      !signedIn ||
+      !seriesPickerOpen ||
+      optimizeScope !== 'series' ||
+      !optimizeLibraryId
+    )
+      return;
+
+    const library = optimizeLibraryId;
+    const search = seriesSearch;
+    const controller = new AbortController();
+    seriesFolders = [];
+    seriesError = '';
+    seriesLoading = true;
+    const timer = setTimeout(
+      () => void loadSeriesFolders(library, search, controller.signal),
+      search ? 250 : 0,
+    );
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  });
   let previewRequest = $state('');
   let optimizeScope = $state<OptimizeSelectionScope>('series');
   let optimizeLibraryId = $state('');
@@ -393,31 +421,35 @@
     }
   }
 
-  async function loadSeriesFolders() {
-    if (busy || !optimizeLibraryId) return;
-    const query = new SvelteURLSearchParams({
-      library_id: optimizeLibraryId,
-      search: seriesSearch,
-    });
-    busy = true;
+  async function loadSeriesFolders(
+    library: string,
+    search: string,
+    signal: AbortSignal,
+  ) {
+    const query = new SvelteURLSearchParams({ library_id: library, search });
     try {
       const result = await optimizeRequest<{ folders: string[] }>(
         `/series-folders?${query}`,
+        'GET',
+        undefined,
+        signal,
       );
-      if (
-        query.get('library_id') === optimizeLibraryId &&
-        query.get('search') === seriesSearch
-      ) {
-        seriesFolders = result.folders;
-        notice = seriesFolders.length
-          ? ''
-          : 'No observed folders match. You can enter a folder manually.';
-      }
-    } catch {
-      notice = 'Could not load series folders.';
+      if (!signal.aborted) seriesFolders = result.folders;
+    } catch (error) {
+      if (!signal.aborted && !expireSession(error))
+        seriesError =
+          error instanceof Error
+            ? error.message
+            : 'Could not load series folders.';
     } finally {
-      busy = false;
+      if (!signal.aborted) seriesLoading = false;
     }
+  }
+
+  function addSeriesFolder(folder: string) {
+    const selected = optimizeSeriesText.split('\n');
+    if (!selected.includes(folder))
+      optimizeSeriesText = [...selected, folder].filter(Boolean).join('\n');
   }
 
   async function runOptimizePreview(targetMode: 'preview' | 'write') {
@@ -1071,7 +1103,7 @@
               Library
               <select
                 bind:value={optimizeLibraryId}
-                onchange={() => (seriesFolders = [])}
+                onchange={() => (seriesSearch = '')}
               >
                 <option value="">Select a library</option>
                 {#each libraryIds as id (id)}<option value={id}>
@@ -1154,43 +1186,45 @@
           </label>
         {/if}
         {#if optimizeScope === 'series'}
-          <div class="filters">
-            <label>
-              Find a series <input maxlength="200" bind:value={seriesSearch} />
-            </label>
-            <button
-              disabled={busy || !optimizeLibraryId}
-              onclick={loadSeriesFolders}
+          {#if optimizeLibraryId}
+            <details
+              open={seriesPickerOpen}
+              ontoggle={(event) =>
+                (seriesPickerOpen = event.currentTarget.open)}
             >
-              Find folders
-            </button>
-            {#if seriesFolders.length}
+              <summary>Add series folders</summary>
               <label>
-                Folder matches
-                <select
-                  onchange={(event) => {
-                    const folder = event.currentTarget.value;
-                    if (
-                      folder &&
-                      !optimizeSeriesText.split('\n').includes(folder)
-                    ) {
-                      optimizeSeriesText = [optimizeSeriesText, folder]
-                        .filter(Boolean)
-                        .join('\n');
-                    }
-                    event.currentTarget.value = '';
-                  }}
-                >
-                  <option value="">Add a folder</option>
-                  {#each seriesFolders as folder (folder)}<option
-                      value={folder}
-                    >
-                      {folder}
-                    </option>{/each}
-                </select>
+                Filter folders
+                <input maxlength="200" bind:value={seriesSearch} />
               </label>
-            {/if}
-          </div>
+              {#if seriesLoading}
+                <p role="status">Loading folders…</p>
+              {:else if seriesError}
+                <p role="status">{seriesError}</p>
+              {:else if seriesFolders.length}
+                <ul class="series-folder-options">
+                  {#each seriesFolders as folder (folder)}
+                    <li>
+                      <button
+                        type="button"
+                        disabled={optimizeSeriesText
+                          .split('\n')
+                          .includes(folder)}
+                        onclick={() => addSeriesFolder(folder)}
+                      >
+                        {folder}
+                      </button>
+                    </li>
+                  {/each}
+                </ul>
+                {#if seriesFolders.length === 100}
+                  <p>Showing the first 100 folders. Type to narrow the list.</p>
+                {/if}
+              {:else}
+                <p>No observed folders match. You can enter a folder above.</p>
+              {/if}
+            </details>
+          {/if}
         {/if}
         {#if optimizeProfile.mode === 'lossy'}
           <label class="delivery-select">
@@ -1370,6 +1404,11 @@
 <p role="status">{notice}</p>
 
 <style>
+  .series-folder-options {
+    max-height: 16rem;
+    overflow-y: auto;
+  }
+
   section {
     margin: 1rem 0;
   }
