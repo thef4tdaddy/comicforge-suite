@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { resolve } from '$app/paths';
   import AdminSignIn from '../../lib/AdminSignIn.svelte';
   import { accountRequest, adminActionHeaders } from '../../lib/session';
   import AdminAccount from '../../lib/AdminAccount.svelte';
@@ -920,7 +921,9 @@
             </label>
           {/each}
           {#if data.settings.modules.forgeoptimize}
-            <p><a href="/settings/forgeoptimize">Open ForgeOptimize</a></p>
+            <p>
+              <a href={resolve('/settings/forgeoptimize')}>Open ForgeOptimize</a>
+            </p>
             <h3>ForgeOptimize Observer Mode</h3>
             <p>
               Enabling ForgeOptimize alone schedules zero jobs and starts zero
