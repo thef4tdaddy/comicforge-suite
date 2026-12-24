@@ -1,5 +1,6 @@
 import { getAuthGeneration } from './auth';
 import { OpsRequestError } from './ops';
+import { adminActionHeaders } from './session';
 
 export type OptimizeProfile = {
   target_format: 'webp' | 'jpeg' | 'png' | 'preserve';
@@ -127,7 +128,8 @@ export async function sessionOptimizeRequest<T>(
   body?: unknown,
 ): Promise<T> {
   const gen = getAuthGeneration();
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> =
+    method === 'POST' ? { ...adminActionHeaders } : {};
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
   }
