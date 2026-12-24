@@ -922,7 +922,9 @@
           {/each}
           {#if data.settings.modules.forgeoptimize}
             <p>
-              <a href={resolve('/settings/forgeoptimize')}>Open ForgeOptimize</a>
+              <a href={resolve('/settings/forgeoptimize')}>
+                Open ForgeOptimize
+              </a>
             </p>
             <h3>ForgeOptimize Observer Mode</h3>
             <p>
