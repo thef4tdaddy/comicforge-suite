@@ -620,9 +620,7 @@
   <nav class="actions section-nav" aria-label="Diagnostics sections">
     {#if optimizeWorkspace}
       <a class="section-link" href={resolve('/settings')}>Settings</a>
-      <a class="section-link" href={`${resolve('/operations')}#optimize`}>
-        Optimization progress
-      </a>
+      <a class="section-link" href={resolve('/operations')}>Diagnostics</a>
     {:else if dashboard?.modules?.forgeoptimize?.enabled}
       <a class="section-link" href="#optimize">Optimization progress</a>
     {/if}
