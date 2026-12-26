@@ -16,7 +16,7 @@
   "dependencies": {
     "@sveltejs/adapter-static": "4.0.1",
     "@sveltejs/kit": "3.5.3",
-    "svelte": "5.62.0"
+    "svelte": "5.63.0"
   },
   "devDependencies": {
     "eslint": "10.17.0",
