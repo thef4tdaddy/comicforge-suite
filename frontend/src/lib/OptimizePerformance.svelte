@@ -94,7 +94,8 @@
         />
       </label>
       <p>
-        Observer reuses recent scans and picks up files already seen by ForgeCore.
+        Observer reuses recent scans and picks up files already seen by
+        ForgeCore.
       </p>
       <label>
         Pause between archives (seconds)
@@ -114,7 +115,9 @@
   {/if}
   {#if notice}<p role="status">{notice}</p>{/if}
   {#if !snapshot || notice.includes('Reload')}
-    <button type="button" disabled={busy} onclick={load}>Reload settings</button>
+    <button type="button" disabled={busy} onclick={load}>
+      Reload settings
+    </button>
   {/if}
 </section>
 
