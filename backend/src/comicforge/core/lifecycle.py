@@ -1279,8 +1279,14 @@ class RuntimeLifecycle:
     def _optimize_loop(self) -> None:
         """Independent single-worker ForgeOptimize loop isolated from ForgeTag cycles."""
         while not self._stop_event.is_set():
+            self._optimize_wake_event.clear()
+            if self._stop_event.is_set():
+                return
             try:
-                self.optimize.reconcile_observers()
+                observer = self.optimize.reconcile_observers()
+                if not observer["enabled"]:
+                    self._optimize_wake_event.wait()
+                    continue
                 while not self._stop_event.is_set():
                     outcome = self.optimize.run_next_item()
                     if outcome is None:
@@ -1294,8 +1300,7 @@ class RuntimeLifecycle:
             except Exception:
                 poll_delay = 60.0
             wait_seconds = max(5.0, min(poll_delay, 60.0))
-            if self._optimize_wake_event.wait(timeout=wait_seconds):
-                self._optimize_wake_event.clear()
+            self._optimize_wake_event.wait(timeout=wait_seconds)
 
 
 class DynamicImportWebhook:
