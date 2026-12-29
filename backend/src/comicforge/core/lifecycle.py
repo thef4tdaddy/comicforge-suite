@@ -1267,11 +1267,13 @@ class RuntimeLifecycle:
         """Independent single-worker ForgeOptimize loop isolated from ForgeTag cycles."""
         while not self._stop_event.is_set():
             try:
-                self.optimize.reconcile_observers()
+                self.optimize.reconcile_observers(inventory_max_age=300)
                 while not self._stop_event.is_set():
                     outcome = self.optimize.run_next_item()
                     if outcome is None:
                         break
+                    if self._stop_event.wait(timeout=2.0):
+                        return
             except Exception:
                 logger.exception("ForgeOptimize worker iteration failed")
             if self._stop_event.is_set():
