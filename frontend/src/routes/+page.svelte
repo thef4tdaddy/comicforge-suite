@@ -116,9 +116,8 @@
       if (!dashboard || Date.now() - lastSummaryRefresh >= summaryRefreshMs) {
         await Promise.all([refreshBackend(true), refreshDashboard(true)]);
       } else {
-        const lifecycle = await opsRequest<DashboardData['lifecycle']>(
-          '/runtime',
-        );
+        const lifecycle =
+          await opsRequest<DashboardData['lifecycle']>('/runtime');
         if (dashboard && generation === getAuthGeneration() && !destroyed) {
           dashboard = { ...dashboard, lifecycle };
           if (!document.hidden) nextRunTicker.update(lifecycle);
