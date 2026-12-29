@@ -1266,22 +1266,30 @@ class RuntimeLifecycle:
     def _optimize_loop(self) -> None:
         """Independent single-worker ForgeOptimize loop isolated from ForgeTag cycles."""
         while not self._stop_event.is_set():
+            poll_delay = 60.0
             try:
-                self.optimize.reconcile_observers(inventory_max_age=300)
+                config = self.settings.snapshot()["settings"]
+                poll_delay = float(config["poll_seconds"])
+                performance = config["optimize"]
+                self.optimize.reconcile_observers(
+                    inventory_max_age=performance["observer_scan_interval_seconds"]
+                )
+                pause = performance["archive_pause_seconds"]
+                refresh_after = self._monotonic() + 30
                 while not self._stop_event.is_set():
                     outcome = self.optimize.run_next_item()
                     if outcome is None:
                         break
-                    if self._stop_event.wait(timeout=2.0):
+                    if self._monotonic() >= refresh_after:
+                        performance = self.settings.snapshot()["settings"]["optimize"]
+                        pause = performance["archive_pause_seconds"]
+                        refresh_after = self._monotonic() + 30
+                    if pause and self._stop_event.wait(timeout=pause):
                         return
             except Exception:
                 logger.exception("ForgeOptimize worker iteration failed")
             if self._stop_event.is_set():
                 return
-            try:
-                poll_delay = float(self.settings.snapshot()["settings"].get("poll_seconds", 300))
-            except Exception:
-                poll_delay = 60.0
             wait_seconds = max(5.0, min(poll_delay, 60.0))
             if self._optimize_wake_event.wait(timeout=wait_seconds):
                 self._optimize_wake_event.clear()
