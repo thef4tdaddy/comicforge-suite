@@ -155,6 +155,8 @@ class LibraryObserverSettings(StrictModel):
 
 
 class OptimizeSettings(StrictModel):
+    observer_scan_interval_seconds: Annotated[int, Field(ge=60, le=3600)] = 300
+    archive_pause_seconds: Annotated[int, Field(ge=0, le=60)] = 2
     worker_concurrency: Annotated[int, Field(ge=1, le=4)] = 1
     default_profile: OptimizeProfileSettings = Field(default_factory=OptimizeProfileSettings)
     observers: dict[str, LibraryObserverSettings] = Field(default_factory=dict)
