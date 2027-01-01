@@ -524,7 +524,7 @@
             <!-- eslint-disable svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
             <a
               class="action-link"
-              href={resolve('/settings') + '?section=observer'}
+              href={resolve('/settings/forgeoptimize') + '?section=observer'}
             >
               Observer settings
             </a>
@@ -614,12 +614,15 @@
           <!-- eslint-disable svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
           <a
             class="catalog-card"
-            href={resolve('/settings') +
-              '?section=' +
-              (moduleStatus(module.id, dashboard.modules ?? null) ===
-                'Enabled' || module.id === 'forgecore'
-                ? module.section
-                : 'modules')}
+            href={module.id === 'forgeoptimize' &&
+            moduleStatus(module.id, dashboard.modules ?? null) === 'Enabled'
+              ? resolve('/settings/forgeoptimize') + '?section=observer'
+              : resolve('/settings') +
+                '?section=' +
+                (moduleStatus(module.id, dashboard.modules ?? null) ===
+                  'Enabled' || module.id === 'forgecore'
+                  ? module.section
+                  : 'modules')}
           >
             <img src={module.icon} width="46" height="46" alt="" />
             <span>
