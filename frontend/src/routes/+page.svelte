@@ -5,19 +5,18 @@
   import { resolve } from '$app/paths';
   import { onDestroy, onMount } from 'svelte';
   import suiteBanner from '../../../assets/branding/banner.svg';
-  import forgeCoreIcon from '../../../assets/branding/icons/forgecore.svg';
-  import forgeOptimizeIcon from '../../../assets/branding/icons/forgeoptimize.svg';
-  import forgeSyncIcon from '../../../assets/branding/icons/forgesync.svg';
-  import forgeTagIcon from '../../../assets/branding/icons/forgetag.svg';
-  import forgeAuditIcon from '../../../assets/branding/icons/forgeaudit.svg';
-
-  const moduleBrand: Record<string, { label: string; icon: string }> = {
-    forgecore: { label: 'ForgeCore', icon: forgeCoreIcon },
-    forgeoptimize: { label: 'ForgeOptimize', icon: forgeOptimizeIcon },
-    forgesync: { label: 'ForgeSync', icon: forgeSyncIcon },
-    forgetag: { label: 'ForgeTag', icon: forgeTagIcon },
-    forgeaudit: { label: 'ForgeAudit', icon: forgeAuditIcon },
-  };
+  import { modules, moduleStatus, workspaceModules } from '../lib/workspace';
+  import { sessionOptimizeRequest, type OptimizeBatch } from '../lib/optimize';
+  let batches = $state<OptimizeBatch[] | null>(null);
+  let lastBatchRefresh = 0;
+  const activeBatches = $derived(
+    batches?.filter((batch) => ['running', 'queued'].includes(batch.status)) ??
+      [],
+  );
+  const currentBatch = $derived(
+    activeBatches.find((batch) => batch.status === 'running') ??
+      activeBatches[0],
+  );
   import {
     clearAdminToken,
     dashboardPollIntervalMs,
@@ -140,6 +139,32 @@
         return;
       }
       dashboard = dash;
+      workspaceModules.set(dash.modules ?? null);
+      if (
+        dash.modules?.forgeoptimize?.enabled &&
+        Date.now() - lastBatchRefresh >= 30_000
+      ) {
+        lastBatchRefresh = Date.now();
+        void sessionOptimizeRequest<{ batches: OptimizeBatch[] }>(
+          '/batches',
+        ).then(
+          (result) => {
+            if (
+              !destroyed &&
+              reqGen === getAuthGeneration() &&
+              signedIn &&
+              dashboard?.modules?.forgeoptimize?.enabled
+            )
+              batches = result.batches;
+          },
+          () => {
+            if (!destroyed && reqGen === getAuthGeneration()) batches = null;
+          },
+        );
+      } else if (!dash.modules?.forgeoptimize?.enabled) {
+        batches = null;
+        lastBatchRefresh = 0;
+      }
       nextRunTicker.update(dash.lifecycle);
       schedulePoll();
     } catch (error) {
@@ -151,11 +176,15 @@
         nextRunTicker.stop();
         signedIn = false;
         dashboard = null;
+        workspaceModules.set(null);
+        batches = null;
         notice = 'Your session expired. Sign in again.';
         return;
       }
       if (!silent) {
         dashboard = null;
+        workspaceModules.set(null);
+        batches = null;
         nextRunTicker.update(null);
         notice = 'Could not load dashboard. Check your session and backend.';
       } else {
@@ -200,6 +229,9 @@
     clearAdminToken();
     signedIn = false;
     dashboard = null;
+    workspaceModules.set(null);
+    batches = null;
+    lastBatchRefresh = 0;
     notice = '';
   }
 
@@ -223,10 +255,34 @@
 </svelte:head>
 
 <div class="dashboard">
-  <section class="status-banner surface" aria-labelledby="status-title">
+  <div class="overview-heading">
+    <p class="muted">Library health, automation and actions in one workspace</p>
+    {#if dashboard}
+      <div class="card-actions top-actions">
+        <!-- eslint-disable svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
+        <a class="action-link" href={resolve('/operations') + '#jobs-title'}>
+          Search jobs
+        </a>
+        <!-- eslint-enable svelte/no-navigation-without-resolve -->
+        <button
+          class="action-button"
+          disabled={busy}
+          onclick={triggerReconcile}
+        >
+          Run cycle now
+        </button>
+      </div>
+    {/if}
+  </div>
+  <section
+    class={[
+      'status-banner surface',
+      { 'compact-status': dashboard && connectionState === 'connected' },
+    ]}
+    aria-labelledby="status-title"
+  >
     <div class="card-heading">
       <div>
-        <p class="eyebrow">SYSTEM STATUS</p>
         <h2 id="status-title">
           {#if connectionState === 'checking'}
             Checking backend connection…
@@ -310,8 +366,6 @@
       >
         Refresh status
       </button>
-      <a class="action-link" href={resolve('/operations')}>Diagnostics</a>
-      <a class="action-link" href={resolve('/settings')}>Settings</a>
       {#if dashboard}
         <button class="action-button" onclick={lock}>Sign out</button>
       {/if}
@@ -359,6 +413,184 @@
       </section>
     {/if}
 
+    <div class="summary-grid">
+      <section class="surface summary-card">
+        <span>Completed jobs</span><strong>
+          {(dashboard.queue_counts.completed ?? 0).toLocaleString()}
+        </strong>
+      </section>
+      <section class="surface summary-card">
+        <span>Needs review</span><strong class="warn-text">
+          {(dashboard.queue_counts.review ?? 0).toLocaleString()}
+        </strong>
+      </section>
+      <section class="surface summary-card">
+        <span>Active optimizations</span><strong class="accent">
+          {dashboard.modules?.forgeoptimize?.enabled
+            ? batches
+              ? activeBatches.length
+              : '—'
+            : 'Off'}
+        </strong>
+      </section>
+      <section class="surface summary-card">
+        <span>Kavita connection</span><strong
+          class={{
+            'ok-text':
+              dashboard.integrations?.kavita.verified &&
+              dashboard.integrations?.kavita.identity_status !== 'mismatch',
+          }}
+        >
+          {dashboard.integrations?.kavita.identity_status === 'mismatch'
+            ? 'Mismatch'
+            : dashboard.integrations?.kavita.verified
+              ? 'Verified'
+              : dashboard.integrations?.kavita.configured
+                ? 'Unverified'
+                : 'Not configured'}
+        </strong>
+      </section>
+    </div>
+    <div class="overview-main">
+      <section class="surface optimize-overview">
+        <div class="panel-header">
+          <h2>ForgeOptimize</h2>
+          <span class="observer-chip">
+            {dashboard.modules?.forgeoptimize?.enabled
+              ? dashboard.modules.forgeoptimize.status === 'observer_active'
+                ? 'Observer mode: on'
+                : 'Observer mode: off'
+              : 'Module disabled'}
+          </span>
+        </div>
+        <p class="muted">
+          Optimize your library with a reviewed selection and explicit write
+          approval.
+        </p>
+        {#if dashboard.modules?.forgeoptimize?.enabled}
+          <div class="workflow-steps">
+            <span>1 Select library</span>
+            <span> 2 Review detected changes </span>
+            <span>3 Apply safe fixes</span>
+          </div>
+          <div class="card-actions">
+            <a class="primary-button" href={resolve('/settings/forgeoptimize')}>
+              Review recommendations
+            </a>
+            <!-- eslint-disable svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
+            <a class="action-link" href={resolve('/settings') + '#observer'}>
+              Observer settings
+            </a>
+            <!-- eslint-enable svelte/no-navigation-without-resolve -->
+          </div>
+          {#if currentBatch}
+            <p class="muted">
+              Current batch: {currentBatch.completed_items} / {currentBatch.eligible_items}
+              completed
+            </p>
+            <progress
+              aria-label="Optimization batch progress"
+              value={currentBatch.completed_items}
+              max={Math.max(1, currentBatch.eligible_items)}
+            ></progress>
+          {:else}
+            <p class="muted">
+              {batches
+                ? 'No active optimization batch.'
+                : 'Optimization progress unavailable.'}
+            </p>
+          {/if}
+        {:else}
+          <!-- eslint-disable svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
+          <a class="action-link" href={resolve('/settings') + '#modules'}>
+            Manage modules
+          </a>
+          <!-- eslint-enable svelte/no-navigation-without-resolve -->
+        {/if}
+      </section>
+      <section class="panel surface" aria-labelledby="activity-heading">
+        <div class="panel-header">
+          <div>
+            <h2 id="activity-heading">Recent activity</h2>
+          </div>
+          <a class="action-link" href={resolve('/operations')}> All jobs </a>
+        </div>
+        {#if latestJobs.length === 0}
+          <p class="status-detail">No jobs recorded yet.</p>
+        {:else}
+          <ul class="activity-list">
+            {#each latestJobs.slice(0, 4) as job (job.id)}
+              <li>
+                <span class="activity-title">{job.title}</span>
+                <span class="activity-meta">
+                  <span
+                    class={[
+                      'pill',
+                      {
+                        ok: job.tone === 'ok',
+                        warn: job.tone === 'warn',
+                        err: job.tone === 'err',
+                      },
+                    ]}
+                  >
+                    {job.outcome}
+                  </span>
+                  {#if job.relativeTime}
+                    <time
+                      class="muted activity-time"
+                      title={job.timestampTitle ?? undefined}
+                    >
+                      {job.relativeTime}
+                    </time>
+                  {/if}
+                </span>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </section>
+    </div>
+    <section class="surface module-catalog" aria-labelledby="catalog-title">
+      <div class="panel-header">
+        <h2 id="catalog-title">Module catalog</h2>
+        <!-- eslint-disable svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
+        <a class="muted" href={resolve('/settings') + '#modules'}>
+          Manage module settings
+        </a>
+        <!-- eslint-enable svelte/no-navigation-without-resolve -->
+      </div>
+      <div class="catalog-grid">
+        {#each modules as module (module.id)}
+          <!-- eslint-disable svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
+          <a
+            class="catalog-card"
+            href={resolve('/settings') +
+              '#' +
+              (moduleStatus(module.id, dashboard.modules ?? null) ===
+                'Enabled' || module.id === 'forgecore'
+                ? module.section
+                : 'modules')}
+          >
+            <img src={module.icon} width="46" height="46" alt="" />
+            <span>
+              <strong>{module.label}</strong><small
+                class={{
+                  'ok-text':
+                    moduleStatus(module.id, dashboard.modules ?? null) ===
+                    'Enabled',
+                }}
+              >
+                {module.description} · {moduleStatus(
+                  module.id,
+                  dashboard.modules ?? null,
+                )}
+              </small>
+            </span>
+          </a>
+          <!-- eslint-enable svelte/no-navigation-without-resolve -->
+        {/each}
+      </div>
+    </section>
     <div class="grid overview">
       <section class="panel surface" aria-labelledby="scheduler-heading">
         <div class="panel-header">
@@ -368,13 +600,6 @@
               Cycle: {dashboard.lifecycle.last_status}
             </h2>
           </div>
-          <button
-            class="primary-button"
-            disabled={busy}
-            onclick={triggerReconcile}
-          >
-            Run cycle now
-          </button>
         </div>
 
         <dl class="metrics">
@@ -444,10 +669,11 @@
         {#if dashboard.lifecycle.last_failed_error || dashboard.lifecycle.last_error}
           <p class="error-box" role="alert">
             A cycle reported a failure.
-            <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
+            <!-- eslint-disable svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
             <a href={resolve('/operations') + '#runtime-title'}>
               View runtime details
             </a>
+            <!-- eslint-enable svelte/no-navigation-without-resolve -->
           </p>
         {/if}
       </section>
@@ -498,10 +724,11 @@
           </div>
         </dl>
         <div class="card-actions">
-          <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
+          <!-- eslint-disable svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
           <a class="action-link" href={resolve('/operations') + '#jobs-title'}>
             Inspect jobs &amp; review queue
           </a>
+          <!-- eslint-enable svelte/no-navigation-without-resolve -->
         </div>
       </section>
     </div>
@@ -520,59 +747,16 @@
               · {retentionCountdown(nextRetention.due_at)}{/if}
           </p>
         </div>
-        <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
+        <!-- eslint-disable svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
         <a class="action-link" href={resolve('/operations') + '#ret-title'}>
           View cleanup queue
         </a>
+        <!-- eslint-enable svelte/no-navigation-without-resolve -->
       </div>
       {#if dashboard.retention_mode !== 'off' && nextRetention}
         <p class="muted">
           Earliest recorded eligibility: {formatTimestamp(nextRetention.due_at)}
         </p>
-      {/if}
-    </section>
-
-    <section class="panel surface" aria-labelledby="activity-heading">
-      <div class="panel-header">
-        <div>
-          <h2 id="activity-heading">Recent jobs</h2>
-        </div>
-        <a class="action-link" href={resolve('/operations')}>
-          View details in Diagnostics
-        </a>
-      </div>
-      {#if latestJobs.length === 0}
-        <p class="status-detail">No jobs recorded yet.</p>
-      {:else}
-        <ul class="activity-list">
-          {#each latestJobs as job (job.id)}
-            <li>
-              <span class="activity-title">{job.title}</span>
-              <span class="activity-meta">
-                <span
-                  class={[
-                    'pill',
-                    {
-                      ok: job.tone === 'ok',
-                      warn: job.tone === 'warn',
-                      err: job.tone === 'err',
-                    },
-                  ]}
-                >
-                  {job.outcome}
-                </span>
-                {#if job.relativeTime}
-                  <time
-                    class="muted activity-time"
-                    title={job.timestampTitle ?? undefined}
-                  >
-                    {job.relativeTime}
-                  </time>
-                {/if}
-              </span>
-            </li>
-          {/each}
-        </ul>
       {/if}
     </section>
 
@@ -626,36 +810,13 @@
           </div>
         </div>
       </section>
-
-      <section class="panel surface" aria-labelledby="modules-heading">
-        <h2 id="modules-heading">Modules</h2>
-        {#if dashboard.modules}
-          <div class="badge-list">
-            {#each Object.entries(dashboard.modules).filter(([, info]) => info.implemented) as [name, mod] (name)}
-              <div class="integration-row">
-                {#if moduleBrand[name]}<img
-                    class="module-icon"
-                    width="32"
-                    height="32"
-                    src={moduleBrand[name].icon}
-                    alt=""
-                  />{/if}
-                <strong>{moduleBrand[name]?.label ?? name}</strong>
-                <span class={['pill', { ok: mod.enabled && mod.implemented }]}>
-                  {mod.status}
-                </span>
-              </div>
-            {/each}
-          </div>
-        {/if}
-      </section>
     </div>
   {/if}
 </div>
 
 <style>
   .eyebrow {
-    color: #b6b8cb;
+    color: #9db0c7;
     font-size: 0.7rem;
     font-weight: 700;
     letter-spacing: 0.14em;
@@ -665,11 +826,6 @@
     width: min(100%, 36rem);
     height: auto;
     margin-bottom: 1rem;
-  }
-
-  .module-icon {
-    width: 2rem;
-    height: 2rem;
   }
 
   .dashboard {
@@ -729,7 +885,7 @@
 
   .status-detail,
   .muted {
-    color: #b6b8cb;
+    color: #9db0c7;
     font-size: 0.9rem;
     line-height: 1.55;
   }
@@ -786,10 +942,10 @@
   .action-button,
   .primary-button {
     padding: 0.55rem 0.9rem;
-    border: 1px solid #555978;
+    border: 1px solid #2a3950;
     border-radius: 0.5rem;
-    background: #292d49;
-    color: #f7f3eb;
+    background: #223650;
+    color: #f0f5ff;
     cursor: pointer;
     font-size: 0.9rem;
     font-weight: 600;
@@ -797,9 +953,9 @@
   }
 
   .primary-button {
-    border-color: #ffd477;
-    background: #ffd477;
-    color: #101222;
+    border-color: #b39aff;
+    background: #b39aff;
+    color: #0a101b;
   }
 
   .grid {
@@ -846,7 +1002,7 @@
     padding: 0.18rem 0.55rem;
     border: 1px solid #4d5170;
     border-radius: 999px;
-    background: #1c2038;
+    background: #223650;
     color: #d3d4df;
     font-size: 0.78rem;
   }
@@ -909,7 +1065,130 @@
   }
 
   .status-banner {
-    background: linear-gradient(115deg, #24243b, #191c31 72%);
+    background: #172338;
+  }
+  .compact-status {
+    order: 10;
+  }
+  .overview-heading {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+  .overview-heading p,
+  .top-actions {
+    margin: 0;
+  }
+  .summary-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 1rem;
+  }
+  .summary-card {
+    display: grid;
+    align-content: center;
+    gap: 0.65rem;
+    min-height: 7rem;
+  }
+  .summary-card span {
+    font-size: 0.78rem;
+    color: #9db0c7;
+  }
+  .summary-card strong {
+    font-size: clamp(1.2rem, 2vw, 1.65rem);
+    overflow-wrap: anywhere;
+  }
+  .warn-text {
+    color: #f6b85c;
+  }
+  .accent {
+    color: #b39aff;
+  }
+  .ok-text {
+    color: #a6ff00 !important;
+  }
+  .overview-main {
+    display: grid;
+    grid-template-columns: minmax(0, 2.7fr) minmax(0, 1fr);
+    gap: 1rem;
+  }
+  .observer-chip {
+    padding: 0.4rem 0.65rem;
+    border-radius: 0.5rem;
+    font-size: 0.75rem;
+    background: #223650;
+  }
+  .workflow-steps {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.75rem;
+    margin: 1.25rem 0;
+  }
+  .workflow-steps span,
+  .catalog-card {
+    background: #223650;
+    border-radius: 0.55rem;
+    color: #f0f5ff;
+    text-decoration: none;
+    padding: 0.8rem;
+  }
+  .workflow-steps span {
+    min-height: 4rem;
+    display: flex;
+    align-items: center;
+    font-size: 0.85rem;
+    font-weight: 600;
+  }
+  .optimize-overview progress {
+    width: 100%;
+    height: 0.5rem;
+    accent-color: #b39aff;
+  }
+  .catalog-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.75rem;
+    margin-top: 1rem;
+  }
+  .catalog-card {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+  }
+  .catalog-card img {
+    flex: none;
+    object-fit: contain;
+  }
+  .catalog-card span {
+    min-width: 0;
+    display: grid;
+    gap: 0.25rem;
+  }
+  .catalog-card small {
+    color: #9db0c7;
+    font-size: 0.75rem;
+  }
+  .catalog-card:hover {
+    background: #2a3950;
+  }
+  @media (max-width: 1100px) {
+    .overview-main {
+      grid-template-columns: 1fr;
+    }
+    .catalog-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+  @media (max-width: 760px) {
+    .summary-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .workflow-steps,
+    .catalog-grid {
+      grid-template-columns: 1fr;
+    }
   }
 
   .panel-header {
@@ -919,7 +1198,7 @@
   .queue-metrics > div {
     padding: 0.55rem 0.65rem;
     border-radius: 0.55rem;
-    background: #14172a;
+    background: #101a2a;
   }
 
   .queue-metrics dd {
@@ -940,7 +1219,7 @@
     width: 100%;
     height: 0.55rem;
     margin-bottom: 0.6rem;
-    accent-color: #ffd477;
+    accent-color: #b39aff;
   }
 
   @media (min-width: 58rem) {
