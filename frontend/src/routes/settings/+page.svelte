@@ -21,7 +21,8 @@
   const settingsPage = $derived(
     typeof window !== 'undefined'
       ? (settingsPages.find(
-          (section) => '#' + sectionSlug(section) === page.url.hash,
+          (section) =>
+            sectionSlug(section) === page.url.searchParams.get('section'),
         ) ?? 'Libraries')
       : 'Libraries',
   );
@@ -762,11 +763,11 @@
     <nav class="settings-pages" aria-label="Settings sections">
       {#each settingsPages as section (section)}
         {#if section !== 'Observer' || data.settings.modules.forgeoptimize || settingsPage === 'Observer'}
-          <!-- eslint-disable svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
+          <!-- eslint-disable svelte/no-navigation-without-resolve -- query appended to resolved route -->
           <a
             class="settings-tab"
             aria-current={settingsPage === section ? 'page' : undefined}
-            href={resolve('/settings') + '#' + sectionSlug(section)}
+            href={resolve('/settings') + '?section=' + sectionSlug(section)}
           >
             {section === 'Observer' ? 'ForgeOptimize Observer' : section}
           </a>
@@ -947,8 +948,8 @@
               </a>
             </p>
             <p>
-              <!-- eslint-disable svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
-              <a href={resolve('/settings') + '#observer'}>
+              <!-- eslint-disable svelte/no-navigation-without-resolve -- query appended to resolved route -->
+              <a href={resolve('/settings') + '?section=observer'}>
                 Configure ForgeOptimize Observer
               </a>
               <!-- eslint-enable svelte/no-navigation-without-resolve -->
