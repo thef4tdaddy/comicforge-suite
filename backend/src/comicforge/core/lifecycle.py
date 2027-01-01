@@ -6,6 +6,7 @@ import hashlib
 import inspect
 import logging
 import os
+import sqlite3
 import threading
 import time
 import uuid
@@ -132,6 +133,7 @@ class RuntimeLifecycle:
         self._logged_settings_revision: int | None = None
         self._reported_stalled_cycle: float | None = None
         self._started_at: float | None = None
+        self._idle_heartbeat: float | None = None
         self._cycle_progress: dict[str, Any] = {
             "phase": "idle",
             "volumes_processed": 0,
@@ -201,6 +203,7 @@ class RuntimeLifecycle:
             self._wake_reason = "startup"
             self._started_once = True
             self._started_at = self._clock()
+            self._idle_heartbeat = None
             recovered = self.recover_on_startup()
             with self.jobs._connect() as db:
                 db.execute(
@@ -313,6 +316,16 @@ class RuntimeLifecycle:
                 (now,),
             )
 
+    def _record_idle_heartbeat(self) -> None:
+        self._idle_heartbeat = self._clock()
+
+    def _last_heartbeat(self, row: sqlite3.Row | None) -> float | None:
+        persisted = row["last_heartbeat"] if row else None
+        idle = self._idle_heartbeat
+        if row and self._owner_id and row["owner_id"] == self._owner_id and idle is not None:
+            return idle if persisted is None else max(idle, persisted)
+        return persisted
+
     def _set_progress(
         self,
         *,
@@ -373,7 +386,7 @@ class RuntimeLifecycle:
         with self._progress_lock:
             progress = dict(self._cycle_progress)
         is_running = self.running
-        last_heartbeat = row["last_heartbeat"] if row else None
+        last_heartbeat = self._last_heartbeat(row)
         last_status = row["last_status"] if row else "idle"
         stale = bool(
             is_running and (last_heartbeat is None or (now - last_heartbeat) > self._stale_seconds)
@@ -409,10 +422,10 @@ class RuntimeLifecycle:
         try:
             with self.jobs._connect() as db:
                 row = db.execute("SELECT * FROM runtime_lifecycle WHERE singleton=1").fetchone()
-                failed_deliveries = db.execute(
-                    """SELECT COUNT(*) FROM external_deliveries
-                    WHERE dismissed_at IS NULL AND state IN ('failed','review')"""
-                ).fetchone()[0]
+                failed_delivery = db.execute(
+                    """SELECT 1 FROM external_deliveries
+                    WHERE dismissed_at IS NULL AND state IN ('failed','review') LIMIT 1"""
+                ).fetchone()
                 ret_row = db.execute(
                     "SELECT status FROM retention_last_run WHERE singleton=1"
                 ).fetchone()
@@ -429,7 +442,7 @@ class RuntimeLifecycle:
                 },
             )
 
-        last_heartbeat = row["last_heartbeat"] if row else None
+        last_heartbeat = self._last_heartbeat(row)
         last_cycle_started = row["last_cycle_started"] if row else None
         last_status = row["last_status"] if row else "idle"
         is_running = self.running
@@ -513,7 +526,7 @@ class RuntimeLifecycle:
             if last_status == "disabled"
             else ("running" if is_running else "not_started")
         )
-        degraded = failed_deliveries > 0 or ret_last_status in ("review", "skipped")
+        degraded = failed_delivery is not None or ret_last_status in ("review", "skipped")
         overall = "degraded" if degraded else "ok"
         return (
             200,
@@ -1252,7 +1265,7 @@ class RuntimeLifecycle:
                 outcome.delay_seconds,
                 stopping=self._stop_event.is_set,
                 wait=self._wait_for_wake,
-                heartbeat=self.heartbeat,
+                heartbeat=self._record_idle_heartbeat,
                 healthy=outcome.status != "failed",
                 monotonic=self._monotonic,
             )
@@ -1266,14 +1279,20 @@ class RuntimeLifecycle:
     def _optimize_loop(self) -> None:
         """Independent single-worker ForgeOptimize loop isolated from ForgeTag cycles."""
         while not self._stop_event.is_set():
+            self._optimize_wake_event.clear()
+            if self._stop_event.is_set():
+                return
             poll_delay = 60.0
             try:
                 config = self.settings.snapshot()["settings"]
                 poll_delay = float(config["poll_seconds"])
                 performance = config["optimize"]
-                self.optimize.reconcile_observers(
+                observer = self.optimize.reconcile_observers(
                     inventory_max_age=performance["observer_scan_interval_seconds"]
                 )
+                if not observer["enabled"]:
+                    self._optimize_wake_event.wait()
+                    continue
                 pause = performance["archive_pause_seconds"]
                 refresh_after = self._monotonic() + 30
                 while not self._stop_event.is_set():
@@ -1291,8 +1310,7 @@ class RuntimeLifecycle:
             if self._stop_event.is_set():
                 return
             wait_seconds = max(5.0, min(poll_delay, 60.0))
-            if self._optimize_wake_event.wait(timeout=wait_seconds):
-                self._optimize_wake_event.clear()
+            self._optimize_wake_event.wait(timeout=wait_seconds)
 
 
 class DynamicImportWebhook:
