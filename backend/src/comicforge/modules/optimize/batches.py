@@ -420,6 +420,7 @@ class OptimizationBatchService:
         profile: OptimizeProfileSettings | Mapping[str, Any] | None = None,
         max_archives: int | None = None,
         scan_libraries: bool = True,
+        inventory_max_age: float = 0,
     ) -> dict[str, Any]:
         """Preview an explicit ForgeOptimize selection without enqueueing or writing anything."""
         cfg = self._require_enabled()
@@ -481,7 +482,9 @@ class OptimizationBatchService:
         if scan_libraries:
             for lib_id in sorted(libraries_to_scan):
                 try:
-                    self.jobs.scan_library(lib_id, settle=settle, return_items=False)
+                    self.jobs.scan_library(
+                        lib_id, settle=settle, return_items=False, max_age=inventory_max_age
+                    )
                 except (KeyError, OSError, RuntimeError, ValueError):
                     pass
 
@@ -793,6 +796,7 @@ class OptimizationBatchService:
         expected_count: int | None = None,
         selection_revision: str | None = None,
         scan_libraries: bool = True,
+        inventory_max_age: float = 0,
     ) -> dict[str, Any]:
         """Persist a manual ForgeOptimize batch after explicit scope and write checks."""
         if mode == "write" and confirm_write is not True:
@@ -809,6 +813,7 @@ class OptimizationBatchService:
             profile=profile,
             max_archives=max_archives,
             scan_libraries=scan_libraries,
+            inventory_max_age=inventory_max_age,
         )
         if expected_count is not None and expected_count != preview["eligible_count"]:
             raise ValueError(
@@ -1087,7 +1092,9 @@ class OptimizationBatchService:
                 recovered += 1
         return recovered
 
-    def reconcile_observers(self, *, scan_libraries: bool = True) -> dict[str, Any]:
+    def reconcile_observers(
+        self, *, scan_libraries: bool = True, inventory_max_age: float = 0
+    ) -> dict[str, Any]:
         """Reconcile per-library Observer mode toggles, backfill, and new arrivals.
 
         - Enabling ForgeOptimize alone schedules nothing.
@@ -1158,11 +1165,13 @@ class OptimizationBatchService:
             p_hash = profile_fingerprint(obs.profile)
             if scan_libraries:
                 try:
-                    self.jobs.scan_library(lib_id, settle=settle, return_items=False)
+                    self.jobs.scan_library(
+                        lib_id, settle=settle, return_items=False, max_age=inventory_max_age
+                    )
                 except (KeyError, OSError, RuntimeError, ValueError):
                     continue
 
-            inv = self._inventory_map(lib_id)
+            inv = self._inventory_map(lib_id, profile_hash=p_hash, mode=obs.mode)
             with self.jobs._connect() as db:
                 state = db.execute(
                     "SELECT * FROM optimize_observer_state WHERE library_id=?", (lib_id,)
@@ -1194,35 +1203,37 @@ class OptimizationBatchService:
 
             priority = _PRIORITY_OBSERVER_BACKFILL if needs_backfill else _PRIORITY_OBSERVER_ARRIVAL
 
+            existing_items = {}
+            if batch_id is not None:
+                with self.jobs._connect() as db:
+                    existing_items = {
+                        row["relative_path"]: row
+                        for row in db.execute(
+                            """SELECT relative_path, status, source_fingerprint
+                            FROM optimize_batch_items WHERE batch_id=? AND library_id=?""",
+                            (batch_id, lib_id),
+                        )
+                    }
+
             new_items: list[tuple[str, str]] = []
             for rel, item in inv.items():
-                if item["status"] not in ("ready", "verified"):
+                stored_fp = item["fingerprint"]
+                if item["status"] not in ("ready", "verified") or not stored_fp:
                     continue
-                if self._has_active_forgetag_job(lib_id, rel):
+                if item["active_tag_job"]:
                     continue
-                try:
-                    root = self.jobs.library_root(lib_id)
-                    fp_json = _fingerprint_json(scheduling.fingerprint(root / rel))
-                except OSError:
+                fp_json = _fingerprint_json(scheduling.Fingerprint(**json.loads(stored_fp)))
+                if item["processed_fingerprint"] == fp_json:
                     continue
-                if self._is_already_processed(lib_id, rel, p_hash, obs.mode, fp_json):
+                already = existing_items.get(rel)
+                if already is not None and (
+                    already["status"] in ("queued", "running")
+                    or (
+                        already["status"] in ("completed", "skipped")
+                        and already["source_fingerprint"] == fp_json
+                    )
+                ):
                     continue
-                # Skip if already queued/running in the active observer batch with same fingerprint.
-                if batch_id is not None:
-                    with self.jobs._connect() as db:
-                        already = db.execute(
-                            """SELECT status, source_fingerprint FROM optimize_batch_items
-                            WHERE batch_id=? AND library_id=? AND relative_path=?""",
-                            (batch_id, lib_id, rel),
-                        ).fetchone()
-                    if already is not None and (
-                        already["status"] in ("queued", "running")
-                        or (
-                            already["status"] in ("completed", "skipped")
-                            and already["source_fingerprint"] == fp_json
-                        )
-                    ):
-                        continue
                 new_items.append((rel, fp_json))
 
             if new_items:
