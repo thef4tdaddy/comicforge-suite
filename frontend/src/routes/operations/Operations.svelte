@@ -623,7 +623,7 @@
   <nav class="actions section-nav" aria-label="Diagnostics sections">
     {#if optimizeWorkspace}
       <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
-      <a class="section-link" href={resolve('/settings') + '#observer'}>
+      <a class="section-link" href={resolve('/settings') + '?section=observer'}>
         Observer settings
       </a>
       <a class="section-link" href={resolve('/operations')}>Diagnostics</a>
