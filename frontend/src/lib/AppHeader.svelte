@@ -12,7 +12,13 @@
     connection: string;
   } = $props();
   const enabled = $derived(enabledModules($workspaceModules));
-  const hash = $derived(typeof window !== 'undefined' ? page.url.hash : '');
+  const section = $derived(
+    typeof window !== 'undefined' ? page.url.searchParams.get('section') : null,
+  );
+  const jobsView = $derived(
+    typeof window !== 'undefined' &&
+      page.url.searchParams.get('view') === 'jobs',
+  );
 </script>
 
 <svelte:head><link rel="icon" href={logo} type="image/svg+xml" /></svelte:head>
@@ -30,21 +36,22 @@
     >
       Overview
     </a>
-    <!-- eslint-disable svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
+    <!-- eslint-disable svelte/no-navigation-without-resolve -- query appended to resolved route -->
     <a
-      href={resolve('/settings') + '#libraries'}
-      aria-current={active === 'settings' && (!hash || hash === '#libraries')
+      href={resolve('/settings') + '?section=libraries'}
+      aria-current={active === 'settings' &&
+      (!section || section === 'libraries')
         ? 'page'
         : undefined}
     >
       Library
     </a>
     <!-- eslint-enable svelte/no-navigation-without-resolve -->
-    <!-- eslint-disable svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
+    <!-- eslint-disable svelte/no-navigation-without-resolve -- query appended to resolved route -->
     <a
       class="modules-label"
-      href={resolve('/settings') + '#modules'}
-      aria-current={active === 'settings' && hash === '#modules'
+      href={resolve('/settings') + '?section=modules'}
+      aria-current={active === 'settings' && section === 'modules'
         ? 'page'
         : undefined}
     >
@@ -67,11 +74,10 @@
               />{module.label}
             </a>
           {:else}
-            <!-- eslint-disable svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
+            <!-- eslint-disable svelte/no-navigation-without-resolve -- query appended to resolved route -->
             <a
-              href={resolve('/settings') + '#' + module.section}
-              aria-current={active === 'settings' &&
-              hash === '#' + module.section
+              href={resolve('/settings') + '?section=' + module.section}
+              aria-current={active === 'settings' && section === module.section
                 ? 'page'
                 : undefined}
             >
@@ -87,21 +93,17 @@
         {/each}
       </div>
     {/if}
-    <!-- eslint-disable svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
+    <!-- eslint-disable svelte/no-navigation-without-resolve -- query appended to resolved route -->
     <a
-      href={resolve('/operations') + '#jobs-title'}
-      aria-current={active === 'diagnostics' && hash === '#jobs-title'
-        ? 'page'
-        : undefined}
+      href={resolve('/operations') + '?view=jobs'}
+      aria-current={active === 'diagnostics' && jobsView ? 'page' : undefined}
     >
       Activity &amp; jobs
     </a>
     <!-- eslint-enable svelte/no-navigation-without-resolve -->
     <a
       href={resolve('/operations')}
-      aria-current={active === 'diagnostics' && hash !== '#jobs-title'
-        ? 'page'
-        : undefined}
+      aria-current={active === 'diagnostics' && !jobsView ? 'page' : undefined}
     >
       Diagnostics
     </a>
@@ -113,8 +115,8 @@
     </strong>
     <div>
       <a href={resolve('/settings')}>Settings</a> ·
-      <!-- eslint-disable svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
-      <a href={resolve('/settings') + '#account'}>Account</a>
+      <!-- eslint-disable svelte/no-navigation-without-resolve -- query appended to resolved route -->
+      <a href={resolve('/settings') + '?section=account'}>Account</a>
       <!-- eslint-enable svelte/no-navigation-without-resolve -->
     </div>
   </div>
