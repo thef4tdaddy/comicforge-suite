@@ -1,5 +1,6 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
+  import OptimizePerformance from '../../lib/OptimizePerformance.svelte';
   import AdminSignIn from '../../lib/AdminSignIn.svelte';
   import { accountRequest } from '../../lib/session';
   import { onDestroy } from 'svelte';
@@ -1368,6 +1369,10 @@
 {/if}
 
 <p role="status">{notice}</p>
+
+{#if signedIn && optimizeWorkspace && dashboard?.modules?.forgeoptimize?.enabled}
+  <OptimizePerformance />
+{/if}
 
 <style>
   section {

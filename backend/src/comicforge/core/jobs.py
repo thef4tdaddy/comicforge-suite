@@ -149,6 +149,7 @@ class JobStore:
         self.path = self.directory / "core.sqlite3"
         self.archive_state = self.directory / "archive-state"
         self.clock = clock
+        self._recent_scans: dict[str, tuple[float, float, bool]] = {}
         self._settings_credential_reader: Callable[[sqlite3.Connection, str], str | None] | None = (
             None
         )
@@ -307,12 +308,14 @@ class JobStore:
         settle: float = 300,
         inspect: bool = False,
         return_items: bool = True,
+        max_age: float = 0,
         stopping: Callable[[], bool] | None = None,
     ) -> list[InventoryItem]:
         """Stage read-only observations, then publish a complete scan atomically.
 
         The scheduler uses return_items=False. Returning all inventory items is
         retained for callers that explicitly need the compatibility list.
+        max_age lets callers reuse a recent completed scan from this store.
         """
         if not math.isfinite(settle) or settle < 0:
             raise ValueError("Invalid settling interval")
@@ -320,6 +323,17 @@ class JobStore:
         def check_cancelled() -> None:
             if stopping is not None and stopping():
                 raise RuntimeError("Inventory scan cancelled")
+
+        check_cancelled()
+        recent = self._recent_scans.get(library_id)
+        if recent is not None and max_age > 0:
+            completed_at, previous_settle, inspected = recent
+            if (
+                time.monotonic() - completed_at < max_age
+                and previous_settle == settle
+                and (not inspect or inspected)
+            ):
+                return self.inventory(library_id) if return_items else []
 
         now = self.clock()
         with self._connect() as db:
@@ -400,7 +414,12 @@ class JobStore:
                 FROM inventory_scan_stage WHERE 1
                 ON CONFLICT(library_id,relative_path) DO UPDATE SET
                 fingerprint=excluded.fingerprint, first_seen=excluded.first_seen,
-                status=excluded.status,digest=excluded.digest,reason=excluded.reason""",
+                status=excluded.status,digest=excluded.digest,reason=excluded.reason
+                WHERE inventory.fingerprint IS NOT excluded.fingerprint
+                   OR inventory.first_seen IS NOT excluded.first_seen
+                   OR inventory.status IS NOT excluded.status
+                   OR inventory.digest IS NOT excluded.digest
+                   OR inventory.reason IS NOT excluded.reason""",
                 (library_id,),
             )
             db.execute(
@@ -412,6 +431,7 @@ class JobStore:
                 (library_id,),
             )
             check_cancelled()
+        self._recent_scans[library_id] = (time.monotonic(), settle, inspect)
         return self.inventory(library_id) if return_items else []
 
     def inventory_batch(
