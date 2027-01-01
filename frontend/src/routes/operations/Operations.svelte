@@ -1,5 +1,6 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
+  import { workspaceModules } from '../../lib/workspace';
   import AdminSignIn from '../../lib/AdminSignIn.svelte';
   import { accountRequest } from '../../lib/session';
   import { onDestroy } from 'svelte';
@@ -153,6 +154,7 @@
     stopPolling();
     signedIn = false;
     dashboard = null;
+    workspaceModules.set(null);
     jobs = [];
     deliveries = [];
     retention = null;
@@ -284,6 +286,7 @@
       const missing: string[] = [];
       if (dash.status === 'fulfilled') {
         dashboard = dash.value;
+        workspaceModules.set(dash.value.modules ?? null);
         runtimeRefreshFailed = false;
       } else {
         if (expireSession(dash.reason)) return;
@@ -599,6 +602,7 @@
     clearAdminToken();
     signedIn = false;
     dashboard = null;
+    workspaceModules.set(null);
     jobs = [];
     deliveries = [];
     retention = null;
@@ -618,7 +622,10 @@
 {#if signedIn}
   <nav class="actions section-nav" aria-label="Diagnostics sections">
     {#if optimizeWorkspace}
-      <a class="section-link" href={resolve('/settings')}>Settings</a>
+      <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
+      <a class="section-link" href={resolve('/settings') + '#observer'}>
+        Observer settings
+      </a>
       <a class="section-link" href={resolve('/operations')}>Diagnostics</a>
     {:else if dashboard?.modules?.forgeoptimize?.enabled}
       <a class="section-link" href="#optimize">Optimization progress</a>
