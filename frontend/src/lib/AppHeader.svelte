@@ -1,117 +1,244 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
+  import { page } from '$app/state';
   import logo from '../../../assets/comicforge.svg';
+  import { enabledModules, workspaceModules } from './workspace';
 
   let {
     active,
-    onLock,
+    connection,
   }: {
-    active: 'dashboard' | 'diagnostics' | 'settings' | null;
-    onLock?: () => void;
+    active: 'dashboard' | 'diagnostics' | 'settings' | 'optimize' | null;
+    connection: string;
   } = $props();
+  const enabled = $derived(enabledModules($workspaceModules));
+  const section = $derived(
+    typeof window !== 'undefined' ? page.url.searchParams.get('section') : null,
+  );
+  const jobsView = $derived(
+    typeof window !== 'undefined' &&
+      page.url.searchParams.get('view') === 'jobs',
+  );
 </script>
 
 <svelte:head><link rel="icon" href={logo} type="image/svg+xml" /></svelte:head>
 
 <header>
   <a class="brand" href={resolve('/')}>
-    <img src={logo} alt="" />
+    <img src={logo} alt="" width="48" height="48" />
     ComicForge
   </a>
   <nav aria-label="Primary">
+    <p class="label">Workspace</p>
     <a
       href={resolve('/')}
       aria-current={active === 'dashboard' ? 'page' : undefined}
     >
-      Dashboard
+      Overview
     </a>
+    <!-- eslint-disable svelte/no-navigation-without-resolve -- query appended to resolved route -->
+    <a
+      href={resolve('/settings') + '?section=libraries'}
+      aria-current={active === 'settings' &&
+      (!section || section === 'libraries')
+        ? 'page'
+        : undefined}
+    >
+      Library
+    </a>
+    <!-- eslint-enable svelte/no-navigation-without-resolve -->
+    <!-- eslint-disable svelte/no-navigation-without-resolve -- query appended to resolved route -->
+    <a
+      class="modules-label"
+      href={resolve('/settings') + '?section=modules'}
+      aria-current={active === 'settings' && section === 'modules'
+        ? 'page'
+        : undefined}
+    >
+      Modules
+    </a>
+    <!-- eslint-enable svelte/no-navigation-without-resolve -->
+    {#if enabled.length}
+      <div class="nested">
+        {#each enabled as module (module.id)}
+          {#if module.id === 'forgeoptimize'}
+            <a
+              href={resolve('/settings/forgeoptimize')}
+              aria-current={active === 'optimize' ? 'page' : undefined}
+            >
+              <img
+                src={module.icon}
+                alt=""
+                width="26"
+                height="26"
+              />{module.label}
+            </a>
+          {:else}
+            <!-- eslint-disable svelte/no-navigation-without-resolve -- query appended to resolved route -->
+            <a
+              href={resolve('/settings') + '?section=' + module.section}
+              aria-current={active === 'settings' && section === module.section
+                ? 'page'
+                : undefined}
+            >
+              <img
+                src={module.icon}
+                alt=""
+                width="26"
+                height="26"
+              />{module.label}
+            </a>
+            <!-- eslint-enable svelte/no-navigation-without-resolve -->
+          {/if}
+        {/each}
+      </div>
+    {/if}
+    <!-- eslint-disable svelte/no-navigation-without-resolve -- query appended to resolved route -->
+    <a
+      href={resolve('/operations') + '?view=jobs'}
+      aria-current={active === 'diagnostics' && jobsView ? 'page' : undefined}
+    >
+      Activity &amp; jobs
+    </a>
+    <!-- eslint-enable svelte/no-navigation-without-resolve -->
     <a
       href={resolve('/operations')}
-      aria-current={active === 'diagnostics' ? 'page' : undefined}
+      aria-current={active === 'diagnostics' && !jobsView ? 'page' : undefined}
     >
       Diagnostics
     </a>
-    <a
-      href={resolve('/settings')}
-      aria-current={active === 'settings' ? 'page' : undefined}
-    >
-      Settings
-    </a>
-    {#if onLock}<button onclick={onLock}>Lock</button>{/if}
+    <a href={resolve('/settings')}>Settings</a>
   </nav>
+  <div class="footer-status">
+    <strong class={{ connected: connection === 'System connected' }}>
+      {connection}
+    </strong>
+    <div>
+      <a href={resolve('/settings')}>Settings</a> ·
+      <!-- eslint-disable svelte/no-navigation-without-resolve -- query appended to resolved route -->
+      <a href={resolve('/settings') + '?section=account'}>Account</a>
+      <!-- eslint-enable svelte/no-navigation-without-resolve -->
+    </div>
+  </div>
 </header>
 
 <style>
   header {
-    min-height: 4.75rem;
+    position: sticky;
+    top: 0;
+    align-self: start;
+    height: 100dvh;
+    overflow-y: auto;
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 0.75rem;
-    padding-block: 0.75rem;
-    border-bottom: 1px solid #363951;
+    flex-direction: column;
+    gap: 1.2rem;
+    padding: 1.1rem 0.85rem;
+    background: #101a2a;
   }
-  nav,
   .brand {
     display: flex;
     align-items: center;
-    flex-wrap: wrap;
-    gap: 0.8rem;
+    gap: 0.75rem;
+    color: #f0f5ff;
+    font-size: 1.12rem;
+    font-weight: 650;
+    padding: 0 0.25rem;
   }
   a {
-    color: #b6b8cb;
     text-decoration: none;
-    font-weight: 650;
-  }
-  .brand {
-    color: #ffedcb;
-    font-size: 1.15rem;
-  }
-  img {
-    width: 2.25rem;
-    height: 2.25rem;
+    color: #9db0c7;
   }
   nav {
-    gap: 0.25rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+  }
+  .label {
+    margin: 0.7rem 0.65rem 0.3rem;
+    font-size: 0.68rem;
+    text-transform: uppercase;
+    color: #9db0c7;
+    font-weight: 650;
   }
   nav a {
-    padding: 0.55rem 0.8rem;
-    border: 1px solid transparent;
+    min-height: 2.45rem;
+    padding: 0.65rem 0.9rem;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
     border-radius: 0.55rem;
-    font-size: 0.9rem;
+    font-size: 0.84rem;
   }
-  nav a:hover {
-    background: #232741;
-    color: #ffedcb;
+  nav a:hover,
+  nav a[aria-current='page'] {
+    background: #223650;
+    color: #f0f5ff;
   }
   nav a[aria-current='page'] {
-    border-color: rgb(255 212 119 / 24%);
-    background: rgb(255 212 119 / 10%);
-    color: #ffd477;
+    font-weight: 650;
   }
-  @media (max-width: 34rem) {
+  nav .modules-label {
+    color: #b39aff;
+    font-weight: 650;
+  }
+  .nested {
+    padding-left: 0.8rem;
+    display: grid;
+    gap: 0.15rem;
+  }
+  .nested a {
+    min-height: 2rem;
+    padding: 0.25rem 0.4rem;
+    color: #f0f5ff;
+  }
+  .nested img,
+  .brand img {
+    flex: none;
+    object-fit: contain;
+  }
+  .footer-status {
+    margin-top: auto;
+    padding: 0.85rem;
+    border-radius: 0.75rem;
+    background: #172338;
+    font-size: 0.78rem;
+    color: #9db0c7;
+  }
+  .footer-status strong {
+    display: block;
+    margin-bottom: 0.35rem;
+  }
+  .footer-status .connected {
+    color: #a6ff00;
+  }
+  a:focus-visible {
+    outline: 2px solid #b39aff;
+    outline-offset: 3px;
+  }
+  @media (max-width: 760px) {
+    header {
+      position: static;
+      height: auto;
+      gap: 0.5rem;
+      padding: 0.75rem;
+    }
     nav {
-      width: 100%;
+      flex-direction: row;
+      flex-wrap: wrap;
+      align-items: center;
     }
-
+    .label,
+    .footer-status {
+      display: none;
+    }
+    .nested {
+      display: flex;
+      flex-wrap: wrap;
+      padding: 0;
+    }
     nav a {
-      flex: 1 1 auto;
-      padding-inline: 0.45rem;
-      text-align: center;
+      padding: 0.45rem 0.65rem;
+      min-height: 2rem;
     }
-  }
-  button {
-    font: inherit;
-    color: #ffedcb;
-    background: #232741;
-    border: 1px solid #555978;
-    border-radius: 0.45rem;
-    padding: 0.35rem 0.7rem;
-    cursor: pointer;
-  }
-  :is(a, button):focus-visible {
-    outline: 2px solid #ffd477;
-    outline-offset: 4px;
   }
 </style>

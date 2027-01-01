@@ -1,12 +1,13 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
+  import { page } from '$app/state';
+  import { workspaceModules, settingsModuleStates } from '../../lib/workspace';
   import { onMount } from 'svelte';
 
   let { observerOnly = false }: { observerOnly?: boolean } = $props();
 
   onMount(() => {
     if (!observerOnly) return;
-    settingsPage = 'ForgeOptimize';
     signedIn = true;
     void load();
   });
@@ -23,8 +24,17 @@
     'Import / export',
     'Account',
   ] as const;
-  let settingsPage = $state<(typeof settingsPages)[number] | 'ForgeOptimize'>(
-    'Libraries',
+  const sectionSlug = (section: (typeof settingsPages)[number]) =>
+    section === 'Import / export' ? 'import-export' : section.toLowerCase();
+  const settingsPage = $derived(
+    observerOnly
+      ? 'ForgeOptimize'
+      : typeof window !== 'undefined'
+        ? (settingsPages.find(
+            (section) =>
+              sectionSlug(section) === page.url.searchParams.get('section'),
+          ) ?? 'Libraries')
+        : 'Libraries',
   );
   import { onDestroy } from 'svelte';
   import {
@@ -371,6 +381,7 @@
       const snapshot = (await response.json()) as Snapshot;
       if (!session.current()) return;
       data = snapshot;
+      workspaceModules.set(settingsModuleStates(snapshot.settings.modules));
       savedSettings = JSON.stringify(data.settings);
       pending = {};
       volumeIds = {};
@@ -381,6 +392,7 @@
     } catch {
       if (!session.current()) return;
       data = null;
+      if (!observerOnly) workspaceModules.set(null);
       notice = 'Could not load settings. Check your session and backend.';
     } finally {
       if (session.current()) busy = false;
@@ -481,6 +493,7 @@
       const snapshot = (await response.json()) as Snapshot;
       if (!session.current()) return;
       data = snapshot;
+      workspaceModules.set(settingsModuleStates(snapshot.settings.modules));
       savedSettings = JSON.stringify(data.settings);
       pending = {};
       volumeIds = {};
@@ -702,6 +715,7 @@
     }
     clearAdminToken();
     data = null;
+    workspaceModules.set(null);
     savedSettings = '';
     keepLists = [];
     verifiedKeep = null;
@@ -755,19 +769,21 @@
       </ul>
     </section>
   {/if}
-  <div class:settings-layout={!observerOnly}>
+  <div class={{ 'settings-layout': !observerOnly }}>
     {#if !observerOnly}<nav
         class="settings-pages"
         aria-label="Settings sections"
       >
-        {#each settingsPages as page (page)}
-          <button
-            aria-pressed={settingsPage === page ||
-              (page === 'Modules' && settingsPage === 'ForgeOptimize')}
-            onclick={() => (settingsPage = page)}
+        {#each settingsPages as section (section)}
+          <!-- eslint-disable svelte/no-navigation-without-resolve -- query appended to resolved route -->
+          <a
+            class="settings-tab"
+            aria-current={settingsPage === section ? 'page' : undefined}
+            href={resolve('/settings') + '?section=' + sectionSlug(section)}
           >
-            {page}
-          </button>
+            {section}
+          </a>
+          <!-- eslint-enable svelte/no-navigation-without-resolve -->
         {/each}
         <button onclick={lock}>Sign out</button>
       </nav>{/if}
@@ -937,26 +953,32 @@
                 {moduleDescriptions[module as keyof Modules]}
               </label>
               {#if module === 'forgetag'}
-                <button
-                  type="button"
-                  onclick={() => (settingsPage = 'Processing')}
+                <!-- eslint-disable svelte/no-navigation-without-resolve -- query appended to resolved route -->
+                <a
+                  class="module-action"
+                  href={resolve('/settings') + '?section=processing'}
                 >
                   Processing settings
-                </button>
+                </a>
+                <!-- eslint-enable svelte/no-navigation-without-resolve -->
               {:else if module === 'forgeaudit'}
-                <button
-                  type="button"
-                  onclick={() => (settingsPage = 'Retention')}
+                <!-- eslint-disable svelte/no-navigation-without-resolve -- query appended to resolved route -->
+                <a
+                  class="module-action"
+                  href={resolve('/settings') + '?section=retention'}
                 >
                   Retention settings
-                </button>
+                </a>
+                <!-- eslint-enable svelte/no-navigation-without-resolve -->
               {:else if module === 'forgesync'}
-                <button
-                  type="button"
-                  onclick={() => (settingsPage = 'Integrations')}
+                <!-- eslint-disable svelte/no-navigation-without-resolve -- query appended to resolved route -->
+                <a
+                  class="module-action"
+                  href={resolve('/settings') + '?section=integrations'}
                 >
                   Integration settings
-                </button>
+                </a>
+                <!-- eslint-enable svelte/no-navigation-without-resolve -->
               {:else if module === 'forgeoptimize' && enabled}
                 <a
                   class="module-action"
@@ -1480,7 +1502,7 @@
           </div>
         </section>
       {/if}
-      <div class="settings-save-bar" class:observer-save={observerOnly}>
+      <div class={['settings-save-bar', { 'observer-save': observerOnly }]}>
         {#if destructiveActions.length > 0}
           <div class="identity-box warn">
             <strong>Confirm destructive changes before saving:</strong>
@@ -1587,7 +1609,7 @@
       flex-direction: column;
     }
 
-    .settings-pages button {
+    .settings-pages :is(button, .settings-tab) {
       text-align: left;
     }
   }
@@ -1598,19 +1620,19 @@
     gap: 0.5rem;
     margin-top: 1rem;
   }
-  .settings-pages button:hover {
+  .settings-pages :is(button, .settings-tab):hover {
     border-color: #8b8eaa;
   }
 
-  .settings-pages button:focus-visible {
+  .settings-pages :is(button, .settings-tab):focus-visible {
     outline: 2px solid #ffd477;
     outline-offset: 2px;
   }
 
-  .settings-pages button[aria-pressed='true'] {
-    background: rgb(255 212 119 / 12%);
-    border-color: #ffd477;
-    color: #ffd477;
+  .settings-pages .settings-tab[aria-current='page'] {
+    background: #223650;
+    border-color: #b39aff;
+    color: #b39aff;
   }
   section {
     margin: 1rem 0;
@@ -1779,5 +1801,17 @@
     border: 1px solid #373a55;
     border-radius: 0.9rem;
     background: #171a30;
+  }
+  .settings-tab {
+    display: block;
+    text-decoration: none;
+    padding: 0.55rem 0.75rem;
+    border-radius: 0.5rem;
+    color: #9db0c7;
+    background: #223650;
+    border: 1px solid transparent;
+  }
+  .settings-tab[aria-current='page'] {
+    font-weight: 650;
   }
 </style>

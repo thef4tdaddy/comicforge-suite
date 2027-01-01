@@ -1,5 +1,7 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
+  import { page } from '$app/state';
+  import { workspaceModules } from '../../lib/workspace';
   import OptimizePerformance from '../../lib/OptimizePerformance.svelte';
   import Settings from '../settings/Settings.svelte';
   import AdminSignIn from '../../lib/AdminSignIn.svelte';
@@ -74,6 +76,16 @@
   let optimizeBatches = $state<OptimizeBatch[]>([]);
   let optimizeReadingLists = $state<OptimizeReadingList[]>([]);
   let { optimizeWorkspace = false }: { optimizeWorkspace?: boolean } = $props();
+  let observerSection = $state<HTMLDivElement>();
+  $effect(() => {
+    if (
+      optimizeWorkspace &&
+      observerSection &&
+      page.url.searchParams.get('section') === 'observer'
+    ) {
+      observerSection.scrollIntoView({ block: 'start' });
+    }
+  });
   let seriesSearch = $state('');
   let seriesFolders = $state<string[]>([]);
   let seriesPickerOpen = $state(false);
@@ -201,6 +213,7 @@
     stopPolling();
     signedIn = false;
     dashboard = null;
+    workspaceModules.set(null);
     jobs = [];
     deliveries = [];
     retention = null;
@@ -332,6 +345,7 @@
       const missing: string[] = [];
       if (dash.status === 'fulfilled') {
         dashboard = dash.value;
+        workspaceModules.set(dash.value.modules ?? null);
         runtimeRefreshFailed = false;
       } else {
         if (expireSession(dash.reason)) return;
@@ -651,6 +665,7 @@
     clearAdminToken();
     signedIn = false;
     dashboard = null;
+    workspaceModules.set(null);
     jobs = [];
     deliveries = [];
     retention = null;
@@ -1424,7 +1439,9 @@
         <p>No optimization batches to display.</p>
       {/if}
     </section>
-    {#if optimizeWorkspace}<Settings observerOnly />{/if}
+    {#if optimizeWorkspace}<div bind:this={observerSection}>
+        <Settings observerOnly />
+      </div>{/if}
   {:else if optimizeWorkspace && dashboard}
     <p>Enable ForgeOptimize in Settings → Modules to create a batch.</p>
   {/if}
