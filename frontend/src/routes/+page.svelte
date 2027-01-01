@@ -81,6 +81,9 @@
   let nextRunLabel = $state('');
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let destroyed = false;
+  let polling = false;
+  let lastSummaryRefresh = 0;
+  const summaryRefreshMs = 30_000;
   const nextRunTicker = createNextRunTicker((label) => {
     nextRunLabel = label;
   });
@@ -94,11 +97,48 @@
 
   function schedulePoll() {
     stopPolling();
-    if (destroyed || !signedIn || !dashboard) return;
+    if (destroyed || !signedIn || !dashboard || document.hidden) return;
     const delay = dashboardPollIntervalMs(dashboard.lifecycle.last_status);
-    pollTimer = setTimeout(() => {
-      void Promise.all([refreshBackend(true), refreshDashboard(true)]);
-    }, delay);
+    pollTimer = setTimeout(() => void pollDashboard(), delay);
+  }
+
+  async function pollDashboard() {
+    if (!signedIn || destroyed || document.hidden || polling) return;
+    if (busy) {
+      schedulePoll();
+      return;
+    }
+
+    polling = true;
+    const generation = getAuthGeneration();
+    try {
+      if (!dashboard || Date.now() - lastSummaryRefresh >= summaryRefreshMs) {
+        await Promise.all([refreshBackend(true), refreshDashboard(true)]);
+      } else {
+        const lifecycle =
+          await opsRequest<DashboardData['lifecycle']>('/runtime');
+        if (dashboard && generation === getAuthGeneration() && !destroyed) {
+          dashboard = { ...dashboard, lifecycle };
+          if (!document.hidden) nextRunTicker.update(lifecycle);
+        }
+      }
+    } catch {
+      // Retry through the full dashboard path, which handles session expiry.
+      lastSummaryRefresh = 0;
+    } finally {
+      polling = false;
+      schedulePoll();
+    }
+  }
+
+  function handleVisibilityChange() {
+    if (document.hidden) {
+      stopPolling();
+      nextRunTicker.stop();
+    } else if (signedIn) {
+      if (dashboard) nextRunTicker.update(dashboard.lifecycle);
+      void pollDashboard();
+    }
   }
 
   async function refreshBackend(silent = false) {
@@ -139,8 +179,11 @@
         return;
       }
       dashboard = dash;
+      lastSummaryRefresh = Date.now();
+      if (!document.hidden) nextRunTicker.update(dash.lifecycle);
       workspaceModules.set(dash.modules ?? null);
       if (
+        !document.hidden &&
         dash.modules?.forgeoptimize?.enabled &&
         Date.now() - lastBatchRefresh >= 30_000
       ) {
@@ -165,7 +208,6 @@
         batches = null;
         lastBatchRefresh = 0;
       }
-      nextRunTicker.update(dash.lifecycle);
       schedulePoll();
     } catch (error) {
       if (destroyed || reqGen !== getAuthGeneration() || !signedIn) {
@@ -245,6 +287,8 @@
     nextRunTicker.stop();
   });
 </script>
+
+<svelte:document onvisibilitychange={handleVisibilityChange} />
 
 <svelte:head>
   <title>ComicForge — Operational Dashboard</title>
