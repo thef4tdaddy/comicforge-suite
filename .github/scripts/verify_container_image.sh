@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+contains_text() {
+  # Read the entire stream so pipefail can distinguish a real producer error.
+  grep --fixed-strings -- "$1" >/dev/null
+}
+
 if [ "$#" -lt 2 ] || [ "$#" -gt 4 ]; then
   echo "usage: $0 IMAGE_REF PLATFORM [EXPECTED_CONFIG_DIGEST] [OCI_PLATFORM_DIR]" >&2
   exit 1
@@ -71,7 +76,7 @@ echo "Runtime image (${PLATFORM}): ${IMAGE_SIZE_MIB} MiB (${IMAGE_SIZE_BYTES} by
 
 # Verify no /wheels layer was committed in image history.
 if docker history --no-trunc --format '{{.CreatedBy}}' "$IMAGE" \
-    | grep --fixed-strings --quiet 'COPY /wheels /wheels'; then
+    | contains_text 'COPY /wheels /wheels'; then
   echo "Forbidden /wheels COPY layer present in runtime image history" >&2
   exit 1
 fi
@@ -116,11 +121,16 @@ import importlib.util
 import comicforge
 import fastapi
 import libarchive
+import PIL
+import PIL.features
 import pydantic
 import uvicorn
 from comicforge.modules.optimize.cbr import plan_conversion
+from comicforge.modules.optimize.images import optimize_archive
 
 assert plan_conversion is not None
+assert optimize_archive is not None
+assert PIL.features.check(\"webp\"), \"Pillow WebP support missing\"
 for forbidden_pkg in (\"pytest\", \"pytest_cov\", \"coverage\", \"ruff\", \"httpx\"):
     if importlib.util.find_spec(forbidden_pkg) is not None:
         raise SystemExit(f\"Forbidden dev Python package present: {forbidden_pkg}\")
@@ -143,7 +153,7 @@ wait_for_live() {
   local port="$1"
   for _ in $(seq 1 45); do
     if curl --fail --silent "http://127.0.0.1:${port}/api/health/live" \
-        | grep --fixed-strings --quiet '"status":"ok"'; then
+        | contains_text '"status":"ok"'; then
       return 0
     fi
     sleep 1
@@ -156,23 +166,23 @@ wait_for_live "$DEFAULT_PORT"
 
 echo "=== Checking health/readiness contract, version, and static UI (${PLATFORM}) ==="
 curl --fail --silent "http://127.0.0.1:${DEFAULT_PORT}/api/health/live" \
-  | grep --fixed-strings --quiet '"status":"ok"'
+  | contains_text '"status":"ok"'
 
 # Readiness must be HTTP 200 with ready:true (status may be ok or degraded when idle/unconfigured).
 READY_BODY="$(curl --fail --silent --write-out '\n%{http_code}' "http://127.0.0.1:${DEFAULT_PORT}/api/health/ready")"
 READY_CODE="$(echo "$READY_BODY" | tail -n1)"
 test "$READY_CODE" = "200"
-echo "$READY_BODY" | grep --fixed-strings --quiet '"ready":true'
+echo "$READY_BODY" | contains_text '"ready":true'
 
 HEALTH_CODE="$(curl --silent --output /dev/null --write-out '%{http_code}' "http://127.0.0.1:${DEFAULT_PORT}/api/health")"
 test "$HEALTH_CODE" = "200"
 
 curl --fail --silent "http://127.0.0.1:${DEFAULT_PORT}/api/version" \
-  | grep --fixed-strings --quiet '"name":"ComicForge"'
+  | contains_text '"name":"ComicForge"'
 curl --fail --silent "http://127.0.0.1:${DEFAULT_PORT}/" \
-  | grep --fixed-strings --quiet "ComicForge"
+  | contains_text "ComicForge"
 curl --fail --silent "http://127.0.0.1:${DEFAULT_PORT}/settings" \
-  | grep --fixed-strings --quiet "ComicForge"
+  | contains_text "ComicForge"
 
 NOT_FOUND_CODE="$(curl --silent --output /dev/null --write-out '%{http_code}' \
   "http://127.0.0.1:${DEFAULT_PORT}/api/nonexistent-smoke-route")"
@@ -189,12 +199,12 @@ test -n "$ADMIN_TOKEN"
 curl --fail --silent \
   -H "Authorization: Bearer ${ADMIN_TOKEN}" \
   "http://127.0.0.1:${DEFAULT_PORT}/api/settings" \
-  | grep --fixed-strings --quiet '"revision"'
+  | contains_text '"revision"'
 
 curl --fail --silent \
   -H "Authorization: Bearer ${ADMIN_TOKEN}" \
   "http://127.0.0.1:${DEFAULT_PORT}/api/settings/export" \
-  | grep --fixed-strings --quiet '"schema_version":1'
+  | contains_text '"schema_version":1'
 
 echo "=== Waiting for Docker HEALTHCHECK (${PLATFORM}) ==="
 for _ in $(seq 1 30); do
@@ -223,7 +233,7 @@ test "$(docker exec "$CUSTOM_CONTAINER" id -u)" = "$CUSTOM_UID"
 test "$(docker exec "$CUSTOM_CONTAINER" id -g)" = "$CUSTOM_GID"
 
 curl --fail --silent "http://127.0.0.1:${CUSTOM_PORT}/api/health/ready" \
-  | grep --fixed-strings --quiet '"ready":true'
+  | contains_text '"ready":true'
 
 CUSTOM_UNAUTH_CODE="$(curl --silent --output /dev/null --write-out '%{http_code}' \
   "http://127.0.0.1:${CUSTOM_PORT}/api/settings")"
@@ -235,7 +245,7 @@ test -n "$CUSTOM_TOKEN"
 curl --fail --silent \
   -H "Authorization: Bearer ${CUSTOM_TOKEN}" \
   "http://127.0.0.1:${CUSTOM_PORT}/api/settings" \
-  | grep --fixed-strings --quiet '"revision"'
+  | contains_text '"revision"'
 
 echo "=== Verifying readiness returns HTTP 503 when state storage is unavailable (${PLATFORM}) ==="
 mkdir -p "$WORK_DIR/config-unhealthy"

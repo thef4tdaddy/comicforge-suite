@@ -358,7 +358,8 @@ def test_container_build_uses_bind_mount_wheels_and_includes_frontend_and_conver
     assert "npm ci" in dockerfile
     assert "npm run build" in dockerfile
     assert "libarchive13" in dockerfile
-    assert "comicforge-suite[conversion]" in dockerfile
+    assert "comicforge-suite[conversion,optimize]" in dockerfile
+    assert ".[conversion,optimize]" in dockerfile
     assert "comicforge.api.container:create_container_app" in dockerfile
     assert (
         "RUN --mount=type=bind,from=build,source=/wheels,target=/wheels" in dockerfile
@@ -403,6 +404,10 @@ def test_scan_and_smoke_scripts_pin_trivy_and_check_503_readiness() -> None:
         "ruff",
         "node",
         "npm",
+        "libarchive",
+        "plan_conversion",
+        "optimize_archive",
+        'PIL.features.check(\\"webp\\")',
         "/api/health/live",
         "/api/health/ready",
         "/api/settings",

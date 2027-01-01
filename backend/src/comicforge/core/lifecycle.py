@@ -6,6 +6,7 @@ import hashlib
 import inspect
 import logging
 import os
+import sqlite3
 import threading
 import time
 import uuid
@@ -24,6 +25,7 @@ from comicforge.integrations.kapowarr.client import read_secret
 from comicforge.integrations.kapowarr.webhook import ImportWebhook
 from comicforge.integrations.kavita import KavitaClient
 from comicforge.modules.audit.retention import ConfirmedRetentionMapping, RetentionService
+from comicforge.modules.optimize.batches import OptimizationBatchService
 from comicforge.modules.tag.jobs import ForgeTagJobService
 from comicforge.modules.tag.reconciliation import (
     KapowarrReconciler,
@@ -110,19 +112,28 @@ class RuntimeLifecycle:
             notifier_factory=self._notifier_factory,
             clock=self._clock,
         )
+        self.optimize = OptimizationBatchService(
+            self.jobs,
+            self.settings,
+            kavita_factory=self._kavita_factory,
+            clock=self._clock,
+        )
 
         self._owner_lock = threading.Lock()
         self._cycle_lock = threading.Lock()
         self._progress_lock = threading.Lock()
         self._wake_event = threading.Event()
+        self._optimize_wake_event = threading.Event()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._optimize_thread: threading.Thread | None = None
         self._owner_id: str | None = None
         self._wake_reason: str | None = None
         self._started_once = False
         self._logged_settings_revision: int | None = None
         self._reported_stalled_cycle: float | None = None
         self._started_at: float | None = None
+        self._idle_heartbeat: float | None = None
         self._cycle_progress: dict[str, Any] = {
             "phase": "idle",
             "volumes_processed": 0,
@@ -170,6 +181,7 @@ class RuntimeLifecycle:
     def recover_on_startup(self) -> int:
         """Move any interrupted in-flight jobs to review; never blindly replay writes."""
         recovered = self.jobs.recover_interrupted()
+        self.optimize.recover_on_startup()
         now = self._clock()
         with self.jobs._connect() as db:
             db.execute(
@@ -191,6 +203,7 @@ class RuntimeLifecycle:
             self._wake_reason = "startup"
             self._started_once = True
             self._started_at = self._clock()
+            self._idle_heartbeat = None
             recovered = self.recover_on_startup()
             with self.jobs._connect() as db:
                 db.execute(
@@ -200,23 +213,34 @@ class RuntimeLifecycle:
             self._thread = threading.Thread(
                 target=self._loop, name="comicforge-lifecycle", daemon=True
             )
+            self._optimize_wake_event.clear()
+            self._optimize_thread = threading.Thread(
+                target=self._optimize_loop, name="comicforge-optimize", daemon=True
+            )
             logger.info(
                 "ComicForge scheduler starting (recovered interrupted jobs: %d)",
                 recovered,
             )
             self._thread.start()
+            self._optimize_thread.start()
             return True
 
     def stop(self, *, timeout: float = 5.0) -> None:
         """Signal cooperative shutdown and wait up to timeout seconds for the loop to exit."""
         with self._owner_lock:
             thread = self._thread
+            opt_thread = self._optimize_thread
             owner_id = self._owner_id
             self._stop_event.set()
             self._wake_event.set()
+            self._optimize_wake_event.set()
         if thread is not None:
             thread.join(timeout=timeout)
+        if opt_thread is not None:
+            opt_thread.join(timeout=timeout)
         with self._owner_lock:
+            if opt_thread is None or not opt_thread.is_alive():
+                self._optimize_thread = None
             if thread is None or not thread.is_alive():
                 self._thread = None
                 self._owner_id = None
@@ -240,7 +264,15 @@ class RuntimeLifecycle:
             already_pending = self._wake_event.is_set()
             self._wake_reason = reason
             self._wake_event.set()
+            if reason == "settings_changed":
+                self._optimize_wake_event.set()
             return not already_pending
+
+    def wake_optimize(self, reason: str = "manual") -> None:
+        """Wake the independent ForgeOptimize worker loop."""
+        if not isinstance(reason, str) or not reason:
+            raise ValueError("Invalid wake reason")
+        self._optimize_wake_event.set()
 
     def current_webhook_token(self, environ: Mapping[str, str] | None = None) -> str | None:
         token = self.settings.credential("webhook_token")
@@ -283,6 +315,16 @@ class RuntimeLifecycle:
                 "UPDATE runtime_lifecycle SET last_heartbeat=? WHERE singleton=1",
                 (now,),
             )
+
+    def _record_idle_heartbeat(self) -> None:
+        self._idle_heartbeat = self._clock()
+
+    def _last_heartbeat(self, row: sqlite3.Row | None) -> float | None:
+        persisted = row["last_heartbeat"] if row else None
+        idle = self._idle_heartbeat
+        if row and self._owner_id and row["owner_id"] == self._owner_id and idle is not None:
+            return idle if persisted is None else max(idle, persisted)
+        return persisted
 
     def _set_progress(
         self,
@@ -344,7 +386,7 @@ class RuntimeLifecycle:
         with self._progress_lock:
             progress = dict(self._cycle_progress)
         is_running = self.running
-        last_heartbeat = row["last_heartbeat"] if row else None
+        last_heartbeat = self._last_heartbeat(row)
         last_status = row["last_status"] if row else "idle"
         stale = bool(
             is_running and (last_heartbeat is None or (now - last_heartbeat) > self._stale_seconds)
@@ -380,10 +422,10 @@ class RuntimeLifecycle:
         try:
             with self.jobs._connect() as db:
                 row = db.execute("SELECT * FROM runtime_lifecycle WHERE singleton=1").fetchone()
-                failed_deliveries = db.execute(
-                    """SELECT COUNT(*) FROM external_deliveries
-                    WHERE dismissed_at IS NULL AND state IN ('failed','review')"""
-                ).fetchone()[0]
+                failed_delivery = db.execute(
+                    """SELECT 1 FROM external_deliveries
+                    WHERE dismissed_at IS NULL AND state IN ('failed','review') LIMIT 1"""
+                ).fetchone()
                 ret_row = db.execute(
                     "SELECT status FROM retention_last_run WHERE singleton=1"
                 ).fetchone()
@@ -400,7 +442,7 @@ class RuntimeLifecycle:
                 },
             )
 
-        last_heartbeat = row["last_heartbeat"] if row else None
+        last_heartbeat = self._last_heartbeat(row)
         last_cycle_started = row["last_cycle_started"] if row else None
         last_status = row["last_status"] if row else "idle"
         is_running = self.running
@@ -484,7 +526,7 @@ class RuntimeLifecycle:
             if last_status == "disabled"
             else ("running" if is_running else "not_started")
         )
-        degraded = failed_deliveries > 0 or ret_last_status in ("review", "skipped")
+        degraded = failed_delivery is not None or ret_last_status in ("review", "skipped")
         overall = "degraded" if degraded else "ok"
         return (
             200,
@@ -685,7 +727,7 @@ class RuntimeLifecycle:
 
                 # In explicit write mode, promote confirmed previews to pinned write jobs,
                 # record pre-mutation delivery intents, and run only ForgeTag write/rollback jobs.
-                write_files: list[dict[str, str]] = []
+                write_files: list[dict[str, str | int]] = []
                 delivery_report = DeliveryCycleReport()
                 if mode == "write" and report.status == "completed":
                     tag_service = ForgeTagJobService(self.jobs, self.settings)
@@ -745,9 +787,14 @@ class RuntimeLifecycle:
                                 "written",
                                 "converted",
                             ):
-                                write_files.append(
-                                    {"file": done.relative_path, "status": str(done_action)}
-                                )
+                                row: dict[str, str | int] = {
+                                    "file": done.relative_path,
+                                    "status": str(done_action),
+                                }
+                                volume_id = done.payload.get("comicvine_id")
+                                if type(volume_id) is int and volume_id > 0:
+                                    row["comicvine_id"] = volume_id
+                                write_files.append(row)
                             elif done.status == "review":
                                 write_files.append({"file": done.relative_path, "status": "review"})
                     if write_files:
@@ -1069,7 +1116,7 @@ class RuntimeLifecycle:
         *,
         mode: str,
         report: ReconciliationReport,
-        write_files: list[dict[str, str]],
+        write_files: list[dict[str, str | int]],
         delivery_report: DeliveryCycleReport,
         failed: bool,
     ) -> None:
@@ -1218,7 +1265,7 @@ class RuntimeLifecycle:
                 outcome.delay_seconds,
                 stopping=self._stop_event.is_set,
                 wait=self._wait_for_wake,
-                heartbeat=self.heartbeat,
+                heartbeat=self._record_idle_heartbeat,
                 healthy=outcome.status != "failed",
                 monotonic=self._monotonic,
             )
@@ -1228,6 +1275,42 @@ class RuntimeLifecycle:
             self._wake_event.clear()
             return True
         return False
+
+    def _optimize_loop(self) -> None:
+        """Independent single-worker ForgeOptimize loop isolated from ForgeTag cycles."""
+        while not self._stop_event.is_set():
+            self._optimize_wake_event.clear()
+            if self._stop_event.is_set():
+                return
+            poll_delay = 60.0
+            try:
+                config = self.settings.snapshot()["settings"]
+                poll_delay = float(config["poll_seconds"])
+                performance = config["optimize"]
+                observer = self.optimize.reconcile_observers(
+                    inventory_max_age=performance["observer_scan_interval_seconds"]
+                )
+                if not observer["enabled"]:
+                    self._optimize_wake_event.wait()
+                    continue
+                pause = performance["archive_pause_seconds"]
+                refresh_after = self._monotonic() + 30
+                while not self._stop_event.is_set():
+                    outcome = self.optimize.run_next_item()
+                    if outcome is None:
+                        break
+                    if self._monotonic() >= refresh_after:
+                        performance = self.settings.snapshot()["settings"]["optimize"]
+                        pause = performance["archive_pause_seconds"]
+                        refresh_after = self._monotonic() + 30
+                    if pause and self._stop_event.wait(timeout=pause):
+                        return
+            except Exception:
+                logger.exception("ForgeOptimize worker iteration failed")
+            if self._stop_event.is_set():
+                return
+            wait_seconds = max(5.0, min(poll_delay, 60.0))
+            self._optimize_wake_event.wait(timeout=wait_seconds)
 
 
 class DynamicImportWebhook:

@@ -338,3 +338,59 @@ def test_public_job_exposes_title_issue_and_timestamps(tmp_path):
     assert by_id[fallback_job.id]["title"] is None
     assert by_id[fallback_job.id]["issue_number"] is None
     assert isinstance(by_id[fallback_job.id]["created_at"], float)
+
+
+def test_job_search_filters_full_history_before_paging(tmp_path):
+    state = tmp_path / "state"
+    root = tmp_path / "library"
+    make_cbz(root / "source.cbz")
+    app = create_app(state_directory=state)
+    api = TestClient(app)
+    headers = unlock(api, state)
+    jobs = app.state.get_ops().jobs
+    jobs.register_library("comics", root)
+    source = jobs.enqueue("comics", "source.cbz", "forgetag.preview", {})
+    with jobs._connect() as db:
+        db.executemany(
+            """INSERT INTO jobs
+            (id, library_id, relative_path, resource, kind, mode, payload, expected,
+             status, created, available, updated, max_attempts)
+            SELECT ?, library_id, ?, resource, kind, mode, payload, expected,
+                   ?, ?, available, updated, max_attempts FROM jobs WHERE id=?""",
+            [
+                ("match-a", "Straße%_01.cbz", "failed", 1, source.id),
+                ("match-b", "Straße%_02.cbz", "failed", 1, source.id),
+                ("wrong-status", "Straße%_03.cbz", "completed", 2, source.id),
+                ("wildcard-decoy", "StraßeXX04.cbz", "failed", 3, source.id),
+            ]
+            + [(f"new-{n}", "different.cbz", "failed", n + 4, source.id) for n in range(525)],
+        )
+    params = {"library_id": "comics", "status": "failed", "search": "STRASSE%_", "limit": 1}
+    for offset, expected in enumerate(("match-a", "match-b")):
+        response = api.get("/api/ops/jobs", headers=headers, params={**params, "offset": offset})
+        assert response.status_code == 200
+        assert [job["id"] for job in response.json()["jobs"]] == [expected]
+
+
+def test_runtime_and_diagnostics_dashboard_skip_duplicate_records(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    app = create_app(state_directory=state)
+    api = TestClient(app)
+    headers = unlock(api, state)
+    ops = app.state.get_ops()
+
+    def unexpected_query(*args, **kwargs):
+        raise AssertionError("Refresh loaded records it does not display")
+
+    monkeypatch.setattr(ops, "list_jobs", unexpected_query)
+    monkeypatch.setattr(ops, "list_deliveries", unexpected_query)
+    assert api.get("/api/ops/runtime").status_code == 401
+    dashboard = api.get("/api/ops/dashboard?include_records=false", headers=headers).json()
+    assert dashboard["recent_jobs"] == []
+    assert dashboard["pending_deliveries"] == []
+
+    monkeypatch.setattr(ops, "dashboard", unexpected_query)
+    runtime = api.get("/api/ops/runtime", headers=headers)
+    assert runtime.status_code == 200
+    assert runtime.headers["Cache-Control"] == "no-store"
+    assert runtime.json()["last_status"] == dashboard["lifecycle"]["last_status"]
