@@ -478,7 +478,10 @@
               Review recommendations
             </a>
             <!-- eslint-disable svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
-            <a class="action-link" href={resolve('/settings') + '#observer'}>
+            <a
+              class="action-link"
+              href={resolve('/settings') + '?section=observer'}
+            >
               Observer settings
             </a>
             <!-- eslint-enable svelte/no-navigation-without-resolve -->
@@ -502,7 +505,10 @@
           {/if}
         {:else}
           <!-- eslint-disable svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
-          <a class="action-link" href={resolve('/settings') + '#modules'}>
+          <a
+            class="action-link"
+            href={resolve('/settings') + '?section=modules'}
+          >
             Manage modules
           </a>
           <!-- eslint-enable svelte/no-navigation-without-resolve -->
@@ -554,7 +560,7 @@
       <div class="panel-header">
         <h2 id="catalog-title">Module catalog</h2>
         <!-- eslint-disable svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
-        <a class="muted" href={resolve('/settings') + '#modules'}>
+        <a class="muted" href={resolve('/settings') + '?section=modules'}>
           Manage module settings
         </a>
         <!-- eslint-enable svelte/no-navigation-without-resolve -->
@@ -565,7 +571,7 @@
           <a
             class="catalog-card"
             href={resolve('/settings') +
-              '#' +
+              '?section=' +
               (moduleStatus(module.id, dashboard.modules ?? null) ===
                 'Enabled' || module.id === 'forgecore'
                 ? module.section
