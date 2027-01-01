@@ -1,21 +1,29 @@
 name: Container build validation
 
 on:
-  pull_request:
+  push:
     branches:
-      - develop
       - main
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch to build (for a PR, enter its head branch)'
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: container-validation-${{ github.event.pull_request.number || github.ref }}
+  group: container-validation-${{ inputs.branch || github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Select Git object format
         shell: bash
@@ -25,9 +33,36 @@ jobs:
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/heads/{0}', inputs.branch) || github.ref }}
           persist-credentials: false
       - name: Verify checked out commit
+        if: github.event_name == 'push'
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-      - name: Build, verify, scan, and smoke-test both architectures without publishing
+      - name: Record build revision
+        id: revision
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Build, verify, scan, and smoke-test both architectures
+        id: validate
         uses: ./.github/actions/validate-container
+        with:
+          build-args: |
+            COMICFORGE_BUILD_REVISION=${{ steps.revision.outputs.sha }}
+            COMICFORGE_BUILD_CHANNEL=test
+      - name: Log in to GHCR
+        if: github.event_name == 'workflow_dispatch'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish tested image under a commit tag
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          OCI_DIR: ${{ steps.validate.outputs.oci_dir }}
+          EXPECTED_DIGEST: ${{ steps.validate.outputs.digest }}
+          IMAGE: ghcr.io/${{ github.repository }}:test-sha-${{ steps.revision.outputs.sha }}
+        run: |
+          python .github/scripts/publish_oci_tags.py \
+            --oci-dir "$OCI_DIR" --expected-digest "$EXPECTED_DIGEST" \
+            --immutable-tag "$IMAGE"
+          echo "Image: \`$IMAGE\`" >> "$GITHUB_STEP_SUMMARY"

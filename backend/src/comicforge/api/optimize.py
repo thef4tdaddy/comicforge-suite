@@ -110,6 +110,7 @@ def optimize_router(get_lifecycle: Callable[[], RuntimeLifecycle]) -> APIRouter:
                 mode=body.mode,
                 profile=body.profile,
                 max_archives=body.max_archives,
+                inventory_max_age=60,
             )
             return response(result)
         except PermissionError as exc:
@@ -138,6 +139,7 @@ def optimize_router(get_lifecycle: Callable[[], RuntimeLifecycle]) -> APIRouter:
                 mode=body.mode,
                 profile=body.profile,
                 max_archives=body.max_archives,
+                inventory_max_age=60,
                 keep_originals=body.keep_originals,
                 confirm_write=body.confirm_write,
                 expected_count=body.expected_count,
