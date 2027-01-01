@@ -414,7 +414,12 @@ class JobStore:
                 FROM inventory_scan_stage WHERE 1
                 ON CONFLICT(library_id,relative_path) DO UPDATE SET
                 fingerprint=excluded.fingerprint, first_seen=excluded.first_seen,
-                status=excluded.status,digest=excluded.digest,reason=excluded.reason""",
+                status=excluded.status,digest=excluded.digest,reason=excluded.reason
+                WHERE inventory.fingerprint IS NOT excluded.fingerprint
+                   OR inventory.first_seen IS NOT excluded.first_seen
+                   OR inventory.status IS NOT excluded.status
+                   OR inventory.digest IS NOT excluded.digest
+                   OR inventory.reason IS NOT excluded.reason""",
                 (library_id,),
             )
             db.execute(
