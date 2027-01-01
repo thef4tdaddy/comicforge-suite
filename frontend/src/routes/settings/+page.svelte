@@ -1,5 +1,7 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
+  import { page } from '$app/state';
+  import { workspaceModules, settingsModuleStates } from '../../lib/workspace';
   import AdminSignIn from '../../lib/AdminSignIn.svelte';
   import { accountRequest, adminActionHeaders } from '../../lib/session';
   import AdminAccount from '../../lib/AdminAccount.svelte';
@@ -10,10 +12,19 @@
     'Integrations',
     'Notifications',
     'Modules',
+    'Observer',
     'Import / export',
     'Account',
   ] as const;
-  let settingsPage = $state<(typeof settingsPages)[number]>('Libraries');
+  const sectionSlug = (section: (typeof settingsPages)[number]) =>
+    section === 'Import / export' ? 'import-export' : section.toLowerCase();
+  const settingsPage = $derived(
+    typeof window !== 'undefined'
+      ? (settingsPages.find(
+          (section) => '#' + sectionSlug(section) === page.url.hash,
+        ) ?? 'Libraries')
+      : 'Libraries',
+  );
   import { onDestroy } from 'svelte';
   import {
     DEFAULT_DOCKER_WEBHOOK_BASE,
@@ -359,6 +370,7 @@
       const snapshot = (await response.json()) as Snapshot;
       if (!session.current()) return;
       data = snapshot;
+      workspaceModules.set(settingsModuleStates(snapshot.settings.modules));
       savedSettings = JSON.stringify(data.settings);
       pending = {};
       volumeIds = {};
@@ -369,6 +381,7 @@
     } catch {
       if (!session.current()) return;
       data = null;
+      workspaceModules.set(null);
       notice = 'Could not load settings. Check your session and backend.';
     } finally {
       if (session.current()) busy = false;
@@ -469,6 +482,7 @@
       const snapshot = (await response.json()) as Snapshot;
       if (!session.current()) return;
       data = snapshot;
+      workspaceModules.set(settingsModuleStates(snapshot.settings.modules));
       savedSettings = JSON.stringify(data.settings);
       pending = {};
       volumeIds = {};
@@ -690,6 +704,7 @@
     }
     clearAdminToken();
     data = null;
+    workspaceModules.set(null);
     savedSettings = '';
     keepLists = [];
     verifiedKeep = null;
@@ -745,13 +760,18 @@
   {/if}
   <div class="settings-layout">
     <nav class="settings-pages" aria-label="Settings sections">
-      {#each settingsPages as page (page)}
-        <button
-          aria-pressed={settingsPage === page}
-          onclick={() => (settingsPage = page)}
-        >
-          {page}
-        </button>
+      {#each settingsPages as section (section)}
+        {#if section !== 'Observer' || data.settings.modules.forgeoptimize || settingsPage === 'Observer'}
+          <!-- eslint-disable svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
+          <a
+            class="settings-tab"
+            aria-current={settingsPage === section ? 'page' : undefined}
+            href={resolve('/settings') + '#' + sectionSlug(section)}
+          >
+            {section === 'Observer' ? 'ForgeOptimize Observer' : section}
+          </a>
+          <!-- eslint-enable svelte/no-navigation-without-resolve -->
+        {/if}
       {/each}
       <button onclick={lock}>Sign out</button>
     </nav>
@@ -926,7 +946,24 @@
                 Open ForgeOptimize
               </a>
             </p>
-            <h3>ForgeOptimize Observer Mode</h3>
+            <p>
+              <!-- eslint-disable svelte/no-navigation-without-resolve -- fragment appended to resolved route -->
+              <a href={resolve('/settings') + '#observer'}>
+                Configure ForgeOptimize Observer
+              </a>
+              <!-- eslint-enable svelte/no-navigation-without-resolve -->
+            </p>
+          {/if}
+        </section>
+      {:else if settingsPage === 'Observer'}
+        <section class="surface">
+          <h2>ForgeOptimize Observer Mode</h2>
+          {#if data.settings.modules.forgeoptimize}
+            <p>
+              <a href={resolve('/settings/forgeoptimize')}>
+                Open ForgeOptimize workspace
+              </a>
+            </p>
             <p>
               Enabling ForgeOptimize alone schedules zero jobs and starts zero
               writes. Observer mode is a separate per-library toggle (off by
@@ -1029,6 +1066,11 @@
                 </div>
               {/each}
             {/if}
+          {:else}
+            <p>
+              Enable ForgeOptimize in Modules and save before configuring
+              Observer.
+            </p>
           {/if}
         </section>
       {:else if settingsPage === 'Retention'}
@@ -1545,7 +1587,7 @@
       flex-direction: column;
     }
 
-    .settings-pages button {
+    .settings-pages :is(button, .settings-tab) {
       text-align: left;
     }
   }
@@ -1556,19 +1598,19 @@
     gap: 0.5rem;
     margin-top: 1rem;
   }
-  .settings-pages button:hover {
+  .settings-pages :is(button, .settings-tab):hover {
     border-color: #8b8eaa;
   }
 
-  .settings-pages button:focus-visible {
+  .settings-pages :is(button, .settings-tab):focus-visible {
     outline: 2px solid #ffd477;
     outline-offset: 2px;
   }
 
-  .settings-pages button[aria-pressed='true'] {
-    background: rgb(255 212 119 / 12%);
-    border-color: #ffd477;
-    color: #ffd477;
+  .settings-pages .settings-tab[aria-current='page'] {
+    background: #223650;
+    border-color: #b39aff;
+    color: #b39aff;
   }
   section {
     margin: 1rem 0;
@@ -1714,5 +1756,16 @@
     border: 1px solid #373a55;
     border-radius: 0.9rem;
     background: #171a30;
+  }
+  .settings-tab {
+    display: block;
+    text-decoration: none;
+    padding: 0.55rem 0.75rem;
+    border-radius: 0.5rem;
+    color: #9db0c7;
+    background: #223650;
+  }
+  .settings-tab[aria-current='page'] {
+    font-weight: 650;
   }
 </style>
